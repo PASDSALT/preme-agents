@@ -4721,4 +4721,212 @@ defmodule PremeAgents.ModelEnhancementsTest do
 
     refute Enum.any?(blk_plans, fn {assign, _, _} -> map_size(assign) == 2 end)
   end
+
+  test "iteration 17: net lifelink gain on blocks, CR 708.5 morph face_up identity, empty-board Oblivion Ring pruning, bounce token/ETB tags, Abzan Charm modal cues" do
+    test_pid = self()
+
+    mock_http = fn _u, _h, body ->
+      payload = JSON.decode!(body)
+      send(test_pid, {:v17_req, payload})
+      {qkey, qspec} = Enum.at(payload["questions"], 0)
+      first = qspec["criteria"] |> Map.keys() |> Enum.sort() |> hd()
+
+      {:ok,
+       {200, [],
+        JSON.encode!(%{
+          "usage" => %{"input_tokens" => 50},
+          "answers" => %{qkey => %{"choice" => first, "probabilities" => %{first => 1.0}}}
+        })}}
+    end
+
+    ctx = DecisionClient.new_ctx(backend: :jev, api_key: "test", http_fun: mock_http)
+
+    # 1. Lifelink block shows net positive life gain
+    bsa =
+      card(1401, "Baneslayer Angel",
+        controller_id: "seat1",
+        zone: :battlefield,
+        types: [:creature],
+        keywords: [:flying, :first_strike, :lifelink],
+        power: 5,
+        toughness: 5
+      )
+
+    thrinax =
+      card(1402, "Sprouting Thrinax",
+        controller_id: "seat2",
+        zone: :battlefield,
+        types: [:creature],
+        power: 3,
+        toughness: 3
+      )
+
+    p_blk =
+      base_proj(%{
+        active_player_id: "seat2",
+        phase: :combat,
+        step: :declare_blockers,
+        battlefield: [bsa, thrinax]
+      })
+
+    {:joint, plans} = CoordinatedDecision.plan_blockers(p_blk, [1401], [1402])
+
+    assert Enum.any?(plans, fn {_a, api, _p} ->
+             api =~ "+5 lifelink (net +5 life!)" and api =~ "FREE KILL"
+           end)
+
+    # 2. CR 708.5 face_up identity for controller's own morph creature in ModelContext & ActionDedup
+    morph_angel =
+      card(1410, nil,
+        controller_id: "seat1",
+        zone: :battlefield,
+        types: [:creature],
+        power: 2,
+        toughness: 2,
+        face_down?: true
+      )
+      |> Map.put(:face_up, %{name: "Exalted Angel", power: 4, toughness: 5})
+
+    assert ModelContext.format_object(morph_angel, true) =~ "[face-up: Exalted Angel 4/5]"
+
+    p_morph = base_proj(%{battlefield: [morph_angel]})
+
+    deduped_morph =
+      ActionDedup.dedup_legal_actions(
+        [:pass_priority, {:special_action, 1410, :turn_face_up, %{}}],
+        p_morph,
+        fn act, _ -> inspect(act) end
+      )
+
+    assert Enum.any?(deduped_morph, fn {_a, api, _p} ->
+             api =~ "Turn [#1410] face up -> Exalted Angel (4/5)!"
+           end)
+
+    # 3. Empty-board Oblivion Ring pruning
+    oring =
+      card(1415, "Oblivion Ring",
+        controller_id: "seat1",
+        zone: :hand,
+        types: [:enchantment],
+        abilities: [
+          %{id: 1, text: "When Oblivion Ring enters, exile another target nonland permanent."},
+          %{
+            id: 2,
+            text:
+              "When Oblivion Ring leaves the battlefield, return the exiled card to the battlefield under its owner's control."
+          }
+        ]
+      )
+
+    opp_land = card(1416, "Mountain", controller_id: "seat2", zone: :battlefield, types: [:land])
+
+    p_oring =
+      base_proj(%{
+        battlefield: [opp_land],
+        players: put_in(base_proj().players, ["seat1", :hand], [oring])
+      })
+
+    assert ActionDedup.prune_redundant_actions(
+             [:pass_priority, {:cast_spell, 1415, %{using: :normal}}],
+             p_oring
+           ) == [:pass_priority]
+
+    # 4. Bounce target tags: PERMANENTLY DESTROYS TOKEN vs CAUTION re-trigger ETB
+    broodmate =
+      card(1420, "Broodmate Dragon",
+        controller_id: "seat2",
+        zone: :battlefield,
+        types: [:creature],
+        power: 4,
+        toughness: 4,
+        abilities: [
+          %{
+            id: 1,
+            text:
+              "When Broodmate Dragon enters, create a 4/4 red Dragon creature token with flying."
+          }
+        ]
+      )
+
+    dragon_tok =
+      card(1421, "Dragon Token",
+        controller_id: "seat2",
+        zone: :battlefield,
+        kind: :token,
+        types: [:creature],
+        power: 4,
+        toughness: 4
+      )
+      |> Map.put(:token?, true)
+
+    jace_bounce =
+      card(1422, "Jace, the Mind Sculptor", controller_id: "seat1", zone: :stack, types: [])
+      |> Map.put(:stack_info, %{
+        kind: :activated,
+        rules_text: "Return target creature to its owner's hand."
+      })
+
+    p_bounce = base_proj(%{battlefield: [broodmate, dragon_tok], stack: [jace_bounce]})
+
+    DecisionClient.answer_prompt(
+      p_bounce,
+      %{
+        kind: :choose_targets,
+        message: "Choose target creature",
+        options: %{
+          legal_targets: [{:object, 1420}, {:object, 1421}],
+          min_targets: 1,
+          max_targets: 1
+        }
+      },
+      [],
+      ctx
+    )
+
+    assert_received {:v17_req, b_req}
+    b_vals = b_req["questions"]["target"]["criteria"] |> Map.values()
+    assert Enum.any?(b_vals, &(&1 =~ "Dragon Token" and &1 =~ "PERMANENTLY DESTROYS TOKEN"))
+
+    assert Enum.any?(
+             b_vals,
+             &(&1 =~ "Broodmate Dragon" and &1 =~ "CAUTION: bouncing lets opponent re-trigger ETB")
+           )
+
+    # 5. Abzan Charm modal cues: EXILES opp power>=3, Defender-only +1/+1 note, card advantage
+    caryatid =
+      card(1430, "Sylvan Caryatid",
+        controller_id: "seat1",
+        zone: :battlefield,
+        types: [:creature],
+        keywords: [:defender],
+        power: 0,
+        toughness: 3
+      )
+
+    p_abzan = base_proj(%{battlefield: [caryatid, broodmate]})
+
+    DecisionClient.answer_prompt(
+      p_abzan,
+      %{
+        kind: :choose_modes,
+        message: "Choose mode",
+        options: %{
+          legal_modes: [1, 2, 3],
+          modes: [
+            %{id: 1, text: "Exile target creature with power 3 or greater."},
+            %{id: 2, text: "You draw two cards and you lose 2 life."},
+            %{id: 3, text: "Distribute two +1/+1 counters among one or two target creatures."}
+          ]
+        }
+      },
+      [],
+      ctx
+    )
+
+    assert_received {:v17_req, m_req}
+    m_vals = m_req["questions"]["mode"]["criteria"] |> Map.values()
+    assert Enum.any?(m_vals, &(&1 =~ "Exile" and &1 =~ "EXILES opp: Broodmate Dragon"))
+    assert Enum.any?(m_vals, &(&1 =~ "draw two cards" and &1 =~ "strong card advantage"))
+    assert Enum.any?(m_vals, &(&1 =~ "+1/+1 counters" and &1 =~ "only control Defender creature"))
+  end
 end

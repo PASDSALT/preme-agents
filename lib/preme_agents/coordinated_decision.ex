@@ -836,8 +836,19 @@ defmodule PremeAgents.CoordinatedDecision do
         {u, t} -> "take #{u} unblocked + #{t} trample = #{u + t} total"
       end
 
-    ll_note = if lifelink_gain > 0, do: ", +#{lifelink_gain} lifelink", else: ""
     net_dmg = player_dmg - lifelink_gain
+
+    ll_note =
+      cond do
+        lifelink_gain > 0 and net_dmg < 0 ->
+          ", +#{lifelink_gain} lifelink (net +#{abs(net_dmg)} life!)"
+
+        lifelink_gain > 0 ->
+          ", +#{lifelink_gain} lifelink"
+
+        true ->
+          ""
+      end
 
     " (#{base}#{ll_note}#{format_lethal_suffix(net_dmg, life_ctx)})"
   end

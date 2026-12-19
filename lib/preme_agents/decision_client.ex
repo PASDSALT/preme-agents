@@ -3119,6 +3119,47 @@ defmodule PremeAgents.DecisionClient do
             " [no opponent targets]"
           end
 
+        match = Regex.run(~r/exile target creature with power (\d+) or greater/, down) ->
+          [_, n_str] = match
+          {n, _} = Integer.parse(n_str)
+
+          targets = Enum.filter(opp_creatures, &(is_integer(&1.power) and &1.power >= n))
+
+          if targets != [] do
+            names =
+              targets
+              |> Enum.take(3)
+              |> Enum.map_join(", ", &"#{&1.name} (#{&1.power}/#{&1.toughness})")
+
+            " [EXILES opp: #{names}!]"
+          else
+            " [no opponent targets]"
+          end
+
+        Regex.match?(~r/distribute .*?\+1\/\+1 counter/, down) ->
+          my_creatures =
+            proj
+            |> Map.get(:battlefield, [])
+            |> Enum.filter(
+              &(&1.controller_id == me and :creature in List.wrap(Map.get(&1, :types, [])))
+            )
+
+          cond do
+            my_creatures == [] ->
+              " [CAUTION: you have NO creatures — would buff opponent's creature!]"
+
+            Enum.all?(my_creatures, &(:defender in Map.get(&1, :keywords, []))) ->
+              " [NOTE: you only control Defender creature(s)]"
+
+            true ->
+              ""
+          end
+
+        Regex.match?(~r/you draw (?:two|three|\d+) cards/, down) ->
+          if not is_integer(my_life) or my_life > 5,
+            do: " [strong card advantage]",
+            else: ""
+
         true ->
           ""
       end
@@ -4379,6 +4420,10 @@ defmodule PremeAgents.DecisionClient do
                 has_self_mill_synergy?(proj, ctx) ->
               " [TARGET YOURSELF — fuels your graveyard synergy!]"
 
+            String.contains?(text, "return target") and
+                String.contains?(text, "to its owner's hand") ->
+              format_bounce_target_tag(tgt, proj)
+
             match = Regex.run(~r/gets -\d+\/-(\d+)/, text) ->
               [_, minus_t_str] = match
               {mt, _} = Integer.parse(minus_t_str)
@@ -4430,6 +4475,40 @@ defmodule PremeAgents.DecisionClient do
   end
 
   defp opponent_threat_priority_tag(_, _proj), do: ""
+
+  defp format_bounce_target_tag({:object, oid}, proj) do
+    case StateFormatter.find_object(proj, oid) do
+      %{controller_id: ctrl} = obj when ctrl != proj.viewer_id ->
+        is_token? = Map.get(obj, :token?, false) == true or Map.get(obj, :kind) == :token
+
+        has_value_etb? =
+          Enum.any?(Map.get(obj, :abilities, []), fn ab ->
+            d = ab |> Map.get(:text, "") |> to_string() |> String.trim() |> String.downcase()
+
+            String.starts_with?(d, "when ") and String.contains?(d, "enters") and
+              Enum.any?(
+                ["create ", "draw ", "destroy ", "exile ", "each opponent loses", "return "],
+                &String.contains?(d, &1)
+              )
+          end)
+
+        cond do
+          is_token? ->
+            " [PERMANENTLY DESTROYS TOKEN!]"
+
+          has_value_etb? ->
+            " [CAUTION: bouncing lets opponent re-trigger ETB!]"
+
+          true ->
+            ""
+        end
+
+      _ ->
+        ""
+    end
+  end
+
+  defp format_bounce_target_tag(_, _proj), do: ""
 
   defp engine_creature?(obj) do
     obj

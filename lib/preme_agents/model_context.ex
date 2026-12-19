@@ -1216,6 +1216,7 @@ defmodule PremeAgents.ModelContext do
         on_bf? and Map.get(obj, :damage_marked, 0) > 0,
         "dmg=#{obj.damage_marked}"
       )
+      |> maybe_add_face_up_flag(on_bf?, obj)
       |> maybe_add_flag(
         map_size(Map.get(obj, :counters, %{})) > 0,
         "ctr=#{format_obj_counters(Map.get(obj, :counters, %{}))}"
@@ -1231,6 +1232,18 @@ defmodule PremeAgents.ModelContext do
 
   defp maybe_add_flag(list, true, item), do: list ++ [item]
   defp maybe_add_flag(list, _, _item), do: list
+
+  defp maybe_add_face_up_flag(list, true, %{face_down?: true, face_up: %{name: name} = fu})
+       when is_binary(name) do
+    pt =
+      if Map.get(fu, :power) && Map.get(fu, :toughness),
+        do: " #{fu.power}/#{fu.toughness}",
+        else: ""
+
+    list ++ ["face-up: #{name}#{pt}"]
+  end
+
+  defp maybe_add_face_up_flag(list, _on_bf?, _obj), do: list
 
   defp format_graveyards(proj) do
     lines = Enum.flat_map(proj.turn_order, &format_player_graveyard(proj, &1))

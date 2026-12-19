@@ -233,6 +233,14 @@ defmodule PremeAgents.ActionDedup do
         extra = if morph_note != "", do: " — #{morph_note}", else: ""
         "Turn [##{oid}] #{name}#{stats} FACE UP#{extra}"
 
+      %{face_up: %{name: name} = fu} when is_binary(name) ->
+        stats =
+          if Map.get(fu, :power) && Map.get(fu, :toughness),
+            do: " (#{fu.power}/#{fu.toughness})",
+            else: ""
+
+        "Turn [##{oid}] face up -> #{name}#{stats}!"
+
       _ ->
         "Turn [##{oid}] face up"
     end
@@ -703,11 +711,23 @@ defmodule PremeAgents.ActionDedup do
           &String.contains?(text, &1)
         )
 
-    if pure_removal? do
-      opp_perms = Enum.filter(bf, &(&1.controller_id != ctrl))
-      not opp_has_matching_removal_target?(text, opp_perms)
-    else
-      false
+    etb_exile_enchantment? =
+      :enchantment in List.wrap(Map.get(obj, :types, [])) and
+        String.contains?(text, "when ") and
+        String.contains?(text, "enters") and
+        Regex.match?(~r/exile (?:another )?target nonland permanent/, text)
+
+    cond do
+      etb_exile_enchantment? ->
+        opp_perms = Enum.filter(bf, &(&1.controller_id != ctrl))
+        not Enum.any?(opp_perms, &(:land not in Map.get(&1, :types, [])))
+
+      pure_removal? ->
+        opp_perms = Enum.filter(bf, &(&1.controller_id != ctrl))
+        not opp_has_matching_removal_target?(text, opp_perms)
+
+      true ->
+        false
     end
   end
 
