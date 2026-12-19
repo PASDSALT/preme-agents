@@ -1095,9 +1095,11 @@ defmodule PremeAgents.DecisionClient do
       extra =
         ""
         |> then(&maybe_tag_lethal_burn(&1, act, by_id, opp_life))
-        |> then(&maybe_tag_land_sacrifice_alt_cost(&1, act, by_id, proj, opp_life))
+        |> then(&maybe_tag_land_sacrifice_alt_cost(&1, act, by_id, proj, opp_life, items))
         |> then(&maybe_tag_sweeper_value(&1, act, by_id, proj))
         |> then(&maybe_tag_draw_timing(&1, act, by_id, proj))
+        |> then(&maybe_tag_precombat_attack_bonus(&1, act, by_id, proj))
+        |> then(&maybe_tag_precombat_sac_ping(&1, act, by_id, proj, opp_life))
         |> then(&maybe_tag_unequipped_equip(&1, act, by_id))
         |> then(&maybe_tag_soft_counterspell(&1, act, by_id, opp_untapped))
         |> then(&maybe_tag_free_zero_permanent(&1, act, by_id))
@@ -1106,24 +1108,32 @@ defmodule PremeAgents.DecisionClient do
     end)
   end
 
-  defp maybe_tag_land_sacrifice_alt_cost(acc, {:cast_spell, oid, opts}, by_id, proj, opp_life)
+  defp maybe_tag_land_sacrifice_alt_cost(
+         acc,
+         {:cast_spell, oid, opts},
+         by_id,
+         proj,
+         opp_life,
+         items
+       )
        when is_map(opts) do
-    if Map.get(opts, :using) == :alternative do
-      case Map.get(by_id, oid) do
-        %{abilities: abs} when is_list(abs) ->
-          text =
-            abs |> Enum.map_join(" ", &to_string(Map.get(&1, :text, ""))) |> String.downcase()
+    case Map.get(by_id, oid) do
+      %{abilities: abs} when is_list(abs) ->
+        text =
+          abs |> Enum.map_join(" ", &to_string(Map.get(&1, :text, ""))) |> String.downcase()
 
-          if Regex.match?(~r/sacrifice .*?(?:mountain|island|swamp|plains|forest|land)/, text) do
+        dmg = extract_face_burn_damage(text)
+        is_lethal? = is_integer(opp_life) and opp_life > 0 and dmg >= opp_life
+
+        cond do
+          Map.get(opts, :using) == :alternative and
+              Regex.match?(~r/sacrifice .*?(?:mountain|island|swamp|plains|forest|land)/, text) ->
             my_lands =
               proj
               |> Map.get(:battlefield, [])
               |> Enum.count(
                 &(&1.controller_id == proj.viewer_id and :land in Map.get(&1, :types, []))
               )
-
-            dmg = extract_face_burn_damage(text)
-            is_lethal? = is_integer(opp_life) and opp_life > 0 and dmg >= opp_life
 
             cond do
               is_lethal? ->
@@ -1136,19 +1146,42 @@ defmodule PremeAgents.DecisionClient do
               true ->
                 acc <> " [sacrifices lands]"
             end
-          else
-            acc
-          end
 
-        _ ->
-          acc
-      end
-    else
-      acc
+          not is_lethal? and dmg > 0 and
+            String.contains?(
+              text,
+              "as an additional cost to cast this spell, sacrifice an artifact"
+            ) and
+            (Map.get(proj, :turn_number) || 99) <= 6 and
+            is_integer(opp_life) and opp_life >= 12 and
+              has_other_permanent_cast?(items, oid, by_id) ->
+            acc <>
+              " [sacrifices an artifact — consider developing board first or saving for lethal]"
+
+          true ->
+            acc
+        end
+
+      _ ->
+        acc
     end
   end
 
-  defp maybe_tag_land_sacrifice_alt_cost(acc, _act, _by_id, _proj, _opp_life), do: acc
+  defp maybe_tag_land_sacrifice_alt_cost(acc, _act, _by_id, _proj, _opp_life, _items), do: acc
+
+  defp has_other_permanent_cast?(items, self_oid, by_id) do
+    Enum.any?(items, fn
+      {{:cast_spell, oid, _}, _, _} when oid != self_oid -> permanent_spell?(Map.get(by_id, oid))
+      {{:cast_spell, oid}, _, _} when oid != self_oid -> permanent_spell?(Map.get(by_id, oid))
+      _ -> false
+    end)
+  end
+
+  defp permanent_spell?(%{types: types}) do
+    Enum.any?([:creature, :artifact, :enchantment, :planeswalker], &(&1 in List.wrap(types)))
+  end
+
+  defp permanent_spell?(_), do: false
 
   defp maybe_tag_sweeper_value(acc, {:cast_spell, oid, _opts}, by_id, proj),
     do: tag_sweeper_obj(acc, Map.get(by_id, oid), proj)
@@ -1179,9 +1212,13 @@ defmodule PremeAgents.DecisionClient do
 
   defp maybe_tag_sweeper_value(acc, _act, _by_id, _proj), do: acc
 
-  defp tag_sweeper_obj(acc, %{abilities: abs}, proj) when is_list(abs) do
-    text = abs |> Enum.map_join(" ", &to_string(Map.get(&1, :text, ""))) |> String.downcase()
-    tag_sweeper_text(acc, text, proj.viewer_id, proj)
+  defp tag_sweeper_obj(acc, %{types: types, abilities: abs}, proj) when is_list(abs) do
+    if :sorcery in List.wrap(types) or :instant in List.wrap(types) do
+      text = abs |> Enum.map_join(" ", &to_string(Map.get(&1, :text, ""))) |> String.downcase()
+      tag_sweeper_text(acc, text, proj.viewer_id, proj)
+    else
+      acc
+    end
   end
 
   defp tag_sweeper_obj(acc, _obj, _proj), do: acc
@@ -1251,6 +1288,43 @@ defmodule PremeAgents.DecisionClient do
   defp maybe_tag_draw_timing(acc, {:cast_spell, oid}, by_id, proj),
     do: tag_draw_timing_obj(acc, Map.get(by_id, oid), proj)
 
+  defp maybe_tag_draw_timing(acc, {:activate_ability, oid, ab_id}, by_id, proj) do
+    own_main? =
+      proj.active_player_id == proj.viewer_id and
+        proj.phase in [:precombat_main, :postcombat_main] and
+        Map.get(proj, :stack, []) == []
+
+    if own_main? do
+      case Map.get(by_id, oid) do
+        %{abilities: abs} when is_list(abs) ->
+          case Enum.find(abs, &(Map.get(&1, :id) == ab_id)) do
+            %{text: t} when is_binary(t) ->
+              down = String.downcase(t)
+
+              pure_draw_ab? =
+                String.contains?(down, "draw ") and
+                  not Enum.any?(
+                    ["damage", "destroy", "exile", "sacrifice", "sorcery", "create "],
+                    &String.contains?(down, &1)
+                  )
+
+              if pure_draw_ab? and hand_has_instant?(proj, nil),
+                do:
+                  acc <> " [instant-speed draw ability — usually better on opponent's end step]",
+                else: acc
+
+            _ ->
+              acc
+          end
+
+        _ ->
+          acc
+      end
+    else
+      acc
+    end
+  end
+
   defp maybe_tag_draw_timing(acc, _act, _by_id, _proj), do: acc
 
   defp tag_draw_timing_obj(acc, %{types: types, abilities: abs} = obj, proj)
@@ -1261,6 +1335,8 @@ defmodule PremeAgents.DecisionClient do
         Map.get(proj, :stack, []) == []
 
     if own_main? do
+      t_list = List.wrap(types)
+      kws = Map.get(obj, :keywords, [])
       text = abs |> Enum.map_join(" ", &to_string(Map.get(&1, :text, ""))) |> String.downcase()
 
       pure_draw? =
@@ -1271,10 +1347,16 @@ defmodule PremeAgents.DecisionClient do
           )
 
       cond do
-        pure_draw? and :sorcery in List.wrap(types) ->
-          acc <> " [sorcery-speed — cast on your main phase]"
+        pure_draw? and :sorcery in t_list ->
+          if proj.phase == :precombat_main and
+               (String.contains?(text, "unless you attacked this turn") or
+                  String.contains?(text, "if you attacked this turn")) do
+            acc
+          else
+            acc <> " [sorcery-speed — cast on your main phase]"
+          end
 
-        pure_draw? and :instant in List.wrap(types) ->
+        pure_draw? and :instant in t_list ->
           me = proj.viewer_id
           hand = get_in(proj, [:players, me, :hand]) || []
 
@@ -1286,19 +1368,16 @@ defmodule PremeAgents.DecisionClient do
           has_land_in_hand? = Enum.any?(hand, &(:land in Map.get(&1, :types, [])))
           not_land_starved? = has_land_in_hand? or my_lands >= 4
 
-          has_other_instant? =
-            Enum.any?(hand, fn c ->
-              c.object_id != obj.object_id and :instant in Map.get(c, :types, [])
-            end)
-
-          mv = object_mana_value(obj) || 0
-
-          if not_land_starved? and (has_other_instant? or mv >= 3) do
+          if not_land_starved? and hand_has_instant?(proj, obj.object_id) do
             acc <>
               " [instant-speed draw — usually better on opponent's end step to keep mana open]"
           else
             acc
           end
+
+        :creature in t_list and :flash in kws and :haste not in kws and
+            hand_has_instant?(proj, obj.object_id) ->
+          acc <> " [FLASH — can cast on opponent's turn/end step to keep mana open!]"
 
         true ->
           acc
@@ -1309,6 +1388,95 @@ defmodule PremeAgents.DecisionClient do
   end
 
   defp tag_draw_timing_obj(acc, _obj, _proj), do: acc
+
+  defp hand_has_instant?(proj, exclude_oid) do
+    hand = get_in(proj, [:players, proj.viewer_id, :hand]) || []
+
+    Enum.any?(hand, fn c ->
+      c.object_id != exclude_oid and :instant in List.wrap(Map.get(c, :types, []))
+    end)
+  end
+
+  defp maybe_tag_precombat_attack_bonus(acc, {:cast_spell, oid, _opts}, by_id, proj),
+    do: tag_precombat_attack_bonus_obj(acc, Map.get(by_id, oid), proj)
+
+  defp maybe_tag_precombat_attack_bonus(acc, {:cast_spell, oid}, by_id, proj),
+    do: tag_precombat_attack_bonus_obj(acc, Map.get(by_id, oid), proj)
+
+  defp maybe_tag_precombat_attack_bonus(acc, _act, _by_id, _proj), do: acc
+
+  defp tag_precombat_attack_bonus_obj(acc, %{abilities: abs}, proj) when is_list(abs) do
+    if proj.active_player_id == proj.viewer_id and proj.phase == :precombat_main and
+         Map.get(proj, :stack, []) == [] and has_ready_attacker?(proj) do
+      text = abs |> Enum.map_join(" ", &to_string(Map.get(&1, :text, ""))) |> String.downcase()
+
+      if String.contains?(text, "if you attacked this turn") or
+           String.contains?(text, "unless you attacked this turn") do
+        acc <> " [WAIT FOR POSTCOMBAT MAIN — attack first for bonus / no discard!]"
+      else
+        acc
+      end
+    else
+      acc
+    end
+  end
+
+  defp tag_precombat_attack_bonus_obj(acc, _obj, _proj), do: acc
+
+  defp has_ready_attacker?(proj) do
+    me = proj.viewer_id
+
+    proj
+    |> Map.get(:battlefield, [])
+    |> Enum.any?(fn o ->
+      o.controller_id == me and :creature in List.wrap(Map.get(o, :types, [])) and
+        not Map.get(o, :tapped?, false) and
+        :defender not in Map.get(o, :keywords, []) and
+        (not Map.get(o, :summoning_sick?, false) or :haste in Map.get(o, :keywords, []))
+    end)
+  end
+
+  defp maybe_tag_precombat_sac_ping(acc, {:activate_ability, oid, ab_id}, by_id, proj, opp_life) do
+    if proj.active_player_id == proj.viewer_id and proj.phase == :precombat_main and
+         Map.get(proj, :stack, []) == [] and (not is_integer(opp_life) or opp_life > 1) do
+      case Map.get(by_id, oid) do
+        %{controller_id: ctrl, types: types} = obj when ctrl == proj.viewer_id ->
+          kws = Map.get(obj, :keywords, [])
+
+          can_atk? =
+            :creature in List.wrap(types) and not Map.get(obj, :tapped?, false) and
+              :defender not in kws and
+              (not Map.get(obj, :summoning_sick?, false) or :haste in kws)
+
+          ab = Enum.find(Map.get(obj, :abilities, []), &(Map.get(&1, :id) == ab_id))
+          down = if ab && is_binary(Map.get(ab, :text)), do: String.downcase(ab.text), else: ""
+
+          self_sac_1dmg? =
+            can_atk? and String.contains?(down, "sacrifice ") and
+              String.contains?(down, "deals 1 damage")
+
+          opp_has_1t? =
+            proj
+            |> Map.get(:battlefield, [])
+            |> Enum.any?(fn o ->
+              o.controller_id != ctrl and :creature in List.wrap(Map.get(o, :types, [])) and
+                is_integer(o.toughness) and o.toughness - Map.get(o, :damage_marked, 0) <= 1
+            end)
+
+          if self_sac_1dmg? and not opp_has_1t?,
+            do:
+              acc <> " [sacrifices attacker — attack first or save to kill a 1-toughness threat!]",
+            else: acc
+
+        _ ->
+          acc
+      end
+    else
+      acc
+    end
+  end
+
+  defp maybe_tag_precombat_sac_ping(acc, _act, _by_id, _proj, _opp_life), do: acc
 
   defp maybe_tag_soft_counterspell(acc, {:cast_spell, oid, _opts}, by_id, opp_untapped),
     do: tag_soft_counter_obj(acc, Map.get(by_id, oid), opp_untapped)
@@ -3223,28 +3391,34 @@ defmodule PremeAgents.DecisionClient do
   defp opponent_threat_priority_tag(_, _proj), do: ""
 
   defp engine_creature?(obj) do
-    text =
-      obj
-      |> Map.get(:abilities, [])
-      |> Enum.map_join(" ", &to_string(Map.get(&1, :text, "")))
-      |> String.downcase()
+    obj
+    |> Map.get(:abilities, [])
+    |> Enum.any?(fn ab ->
+      down = ab |> Map.get(:text, "") |> to_string() |> String.trim() |> String.downcase()
 
-    Enum.any?(
-      [
-        "add {",
-        "create a ",
-        "create x ",
-        "draw a card",
-        "deals 1 damage",
-        "get +1/+1",
-        "get +2/+2",
-        "get +3/+3",
-        "whenever you cast",
-        "whenever another",
-        "at the beginning of your upkeep"
-      ],
-      &String.contains?(text, &1)
-    )
+      # Skip one-shot ETB triggers (Wall of Omens, Elvish Visionary, Dwynen's Elite, Helpful Hunter)
+      one_shot_etb? =
+        String.starts_with?(down, "when ") and String.contains?(down, "enters") and
+          not String.contains?(down, "whenever ")
+
+      not one_shot_etb? and
+        Enum.any?(
+          [
+            "add {",
+            "create a ",
+            "create x ",
+            "draw a card",
+            "deals 1 damage",
+            "get +1/+1",
+            "get +2/+2",
+            "get +3/+3",
+            "whenever you cast",
+            "whenever another",
+            "at the beginning of your upkeep"
+          ],
+          &String.contains?(down, &1)
+        )
+    end)
   end
 
   defp format_minus_toughness_target_tag({:object, oid}, proj, mt) when mt > 0 do
@@ -3280,12 +3454,13 @@ defmodule PremeAgents.DecisionClient do
       %{toughness: t} = obj when is_integer(t) ->
         rem_t = max(t - Map.get(obj, :damage_marked, 0), 0)
         pwr = Map.get(obj, :power) || 0
+        opp_ctrl? = Map.get(obj, :controller_id) != proj.viewer_id
 
         cond do
           :indestructible in Map.get(obj, :keywords, []) ->
             " [indestructible — survives damage]"
 
-          rem_t <= dmg and any_target? and pwr <= 1 and not engine_creature?(obj) ->
+          rem_t <= dmg and any_target? and opp_ctrl? and pwr <= 1 and not engine_creature?(obj) ->
             " [low-power blocker — consider burning opponent or bigger threat]"
 
           rem_t <= dmg ->

@@ -353,6 +353,42 @@ defmodule PremeAgents.CoordinatedDecision do
     not Enum.any?(counts, fn {aid, n} -> menace?(Map.get(by_id, aid)) and n == 1 end)
   end
 
+  # Prunes strictly dominated multi-blocks on non-menace, non-trample attackers
+  # where dropping a blocker still kills the attacker and loses strictly fewer
+  # blockers (e.g. double-blocking a 2/1 with two 1/1 tokens).
+  defp dominated_overblock_plan?(assignments, by_id) do
+    by_atk =
+      Enum.reduce(assignments, %{}, fn {bid, [aid]}, acc ->
+        Map.update(acc, aid, [bid], &[bid | &1])
+      end)
+
+    Enum.any?(by_atk, fn {aid, bids} ->
+      if length(bids) >= 2 do
+        atk = Map.get(by_id, aid)
+        a_kws = Map.get(atk || %{}, :keywords, [])
+        blockers = bids |> Enum.map(&Map.get(by_id, &1)) |> Enum.reject(&is_nil/1)
+
+        has_ll? = Enum.any?(blockers, &(:lifelink in Map.get(&1, :keywords, [])))
+
+        if atk != nil and not menace?(atk) and :trample not in a_kws and not has_ll? and
+             length(blockers) >= 2 do
+          {full_dies?, full_dead} = simulate_combat_outcome(atk, blockers)
+
+          full_dies? and full_dead >= 2 and
+            Enum.any?(0..(length(blockers) - 1), fn idx ->
+              sub = List.delete_at(blockers, idx)
+              {sub_dies?, sub_dead} = simulate_combat_outcome(atk, sub)
+              sub_dies? and sub_dead < full_dead
+            end)
+        else
+          false
+        end
+      else
+        false
+      end
+    end)
+  end
+
   defp build_blocker_strategy(proj, legal_pairs, attackers, by_id, attached, opts) do
     legal_by_bid = Map.new(legal_pairs)
     eligible_bids = Enum.map(legal_pairs, &elem(&1, 0))
@@ -365,6 +401,7 @@ defmodule PremeAgents.CoordinatedDecision do
         groups
         |> enumerate_blocker_assignments(legal_by_bid)
         |> Enum.filter(&menace_valid_plan?(&1, by_id))
+        |> Enum.reject(&dominated_overblock_plan?(&1, by_id))
         |> dedup_by_signature(&canonical_block_signature(&1, attackers, by_id, attached))
 
       if length(deduped_plans) <= @max_joint_options do

@@ -314,7 +314,51 @@ defmodule PremeAgents.SmartPass do
 
   defp own_top_of_stack_auto_yield?(proj, pid, top, legal) do
     if Map.get(top, :controller_id) == pid do
-      not untap_trigger_response_window?(proj, pid, top, legal)
+      not untap_trigger_response_window?(proj, pid, top, legal) and
+        not own_wipe_save_response_window?(proj, pid, top, legal)
+    else
+      false
+    end
+  end
+
+  defp own_wipe_save_response_window?(proj, pid, top, legal) do
+    info = Map.get(top, :stack_info, %{})
+
+    text =
+      String.downcase(
+        to_string(
+          Map.get(info, :rules_text) || Map.get(info, :text) ||
+            Enum.map_join(Map.get(top, :abilities, []), " ", &to_string(Map.get(&1, :text, "")))
+        )
+      )
+
+    if String.contains?(text, "destroy all") do
+      by_id = StateFormatter.index_objects(proj)
+
+      Enum.any?(legal, fn
+        {:activate_ability, oid, ab_id} ->
+          case Map.get(by_id, oid) do
+            %{controller_id: ^pid} = obj ->
+              case Enum.find(Map.get(obj, :abilities, []), &(Map.get(&1, :id) == ab_id)) do
+                %{text: ab_t} when is_binary(ab_t) ->
+                  down = String.downcase(ab_t)
+
+                  Enum.any?(
+                    ["phases out", "regenerate", "indestructible", "sacrifice "],
+                    &String.contains?(down, &1)
+                  )
+
+                _ ->
+                  false
+              end
+
+            _ ->
+              false
+          end
+
+        _ ->
+          false
+      end)
     else
       false
     end

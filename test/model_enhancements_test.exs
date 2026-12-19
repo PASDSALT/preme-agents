@@ -3510,4 +3510,220 @@ defmodule PremeAgents.ModelEnhancementsTest do
              &(&1 =~ "Jace, the Mind Sculptor" and &1 =~ "[HIGH-PRIORITY PLANESWALKER]")
            )
   end
+
+  test "iteration 14: ETB wall not tagged engine, dominated over-blocks pruned, self-wipe SmartPass response preserved, Raid/Chart postcombat deferral, Flash & Firebrand timing" do
+    test_pid = self()
+
+    # 1. Dominated multi-block pruned: 2x 1/1 Goblin Token blocking 2/1 Savannah Lions loses 2 vs 1 -> PRUNED!
+    lions =
+      card(1150, "Savannah Lions",
+        controller_id: "seat2",
+        zone: :battlefield,
+        types: [:creature],
+        power: 2,
+        toughness: 1
+      )
+
+    gob1 =
+      card(1151, "Goblin Token", zone: :battlefield, types: [:creature], power: 1, toughness: 1)
+
+    gob2 =
+      card(1152, "Goblin Token", zone: :battlefield, types: [:creature], power: 1, toughness: 1)
+
+    blk_proj =
+      base_proj(%{
+        battlefield: [lions, gob1, gob2],
+        phase: :combat,
+        step: :declare_blockers,
+        combat: %{
+          attackers: [%{attacker_id: 1150, defending: %{kind: :player, player_id: "seat1"}}]
+        }
+      })
+
+    {:joint, blk_items} = CoordinatedDecision.plan_blockers(blk_proj, [1151, 1152], [1150])
+    refute Enum.any?(blk_items, fn {asgn, _, _} -> map_size(asgn) == 2 end)
+    assert Enum.any?(blk_items, fn {asgn, _, _} -> map_size(asgn) == 1 end)
+
+    # 2. SmartPass does NOT auto-yield on your own Nevinyrral's Disk when Rainbow Efreet can phase out!
+    efreet =
+      card(1153, "Rainbow Efreet",
+        zone: :battlefield,
+        types: [:creature],
+        power: 3,
+        toughness: 1,
+        abilities: [%{id: 1, text: "{U}{U}: Rainbow Efreet phases out."}]
+      )
+
+    disk_stack =
+      card(1154, "Nevinyrral's Disk",
+        zone: :stack,
+        types: [:artifact],
+        abilities: [%{id: 1, text: "Destroy all artifacts, creatures, and enchantments."}]
+      )
+      |> Map.put(:stack_info, %{
+        kind: :activated,
+        rules_text: "Destroy all artifacts, creatures, and enchantments."
+      })
+
+    wipe_proj = base_proj(%{battlefield: [efreet], stack: [disk_stack]})
+
+    refute SmartPass.auto_pass?(
+             wipe_proj,
+             "seat1",
+             [:pass_priority, {:activate_ability, 1153, 1}],
+             true
+           )
+
+    # 3. Wall of Omens (one-shot ETB draw) is NOT tagged [HIGH-VALUE ENGINE]
+    wall =
+      card(1155, "Wall of Omens",
+        controller_id: "seat2",
+        zone: :battlefield,
+        types: [:creature],
+        power: 0,
+        toughness: 4,
+        keywords: [:defender],
+        abilities: [%{id: 1, text: "When Wall of Omens enters, draw a card."}]
+      )
+
+    bolt_stack =
+      card(1156, "Lightning Bolt",
+        zone: :stack,
+        types: [:instant],
+        abilities: [%{id: 1, text: "Lightning Bolt deals 3 damage to any target."}]
+      )
+      |> Map.put(:stack_info, %{
+        kind: :spell,
+        rules_text: "Lightning Bolt deals 3 damage to any target."
+      })
+
+    wall_proj = base_proj(%{battlefield: [wall], stack: [bolt_stack]})
+
+    DecisionClient.answer_prompt(
+      wall_proj,
+      %{
+        kind: :choose_targets,
+        message: "Choose target",
+        options: %{
+          legal_targets: [{:object, 1155}, {:player, "seat2"}],
+          min_targets: 1,
+          max_targets: 1,
+          description: "Choose target"
+        }
+      },
+      [],
+      DecisionClient.new_ctx(
+        backend: :jev,
+        api_key: "test",
+        http_fun: fn _u, _h, body ->
+          payload = JSON.decode!(body)
+          send(test_pid, {:v14_wall, payload})
+          {qkey, %{"criteria" => crit}} = Enum.at(payload["questions"], 0)
+          first = crit |> Map.keys() |> Enum.sort() |> hd()
+
+          {:ok,
+           {200, [],
+            JSON.encode!(%{
+              "usage" => %{"input_tokens" => 40},
+              "answers" => %{qkey => %{"choice" => first, "probabilities" => %{first => 1.0}}}
+            })}}
+        end
+      )
+    )
+
+    assert_received {:v14_wall, wp}
+    wvals = wp["questions"]["target"]["criteria"] |> Map.values()
+    refute Enum.any?(wvals, &(&1 =~ "Wall of Omens" and &1 =~ "HIGH-VALUE ENGINE"))
+
+    # 4. Precombat Chart a Course deferral + Flash creature + Firebrand sac-ping warning + Disk cast NOT tagged sweeper
+    firebrand =
+      card(1160, "Fanatical Firebrand",
+        zone: :battlefield,
+        types: [:creature],
+        power: 1,
+        toughness: 1,
+        keywords: [:haste],
+        abilities: [
+          %{id: 1, text: "{T}, Sacrifice Fanatical Firebrand: It deals 1 damage to any target."}
+        ]
+      )
+
+    chart =
+      card(1161, "Chart a Course",
+        zone: :hand,
+        types: [:sorcery],
+        mana_cost: %{generic: 1, U: 1},
+        abilities: [
+          %{id: 1, text: "Draw two cards. Then discard a card unless you attacked this turn."}
+        ]
+      )
+
+    cutthroat =
+      card(1162, "Brineborn Cutthroat",
+        zone: :hand,
+        types: [:creature],
+        mana_cost: %{generic: 1, U: 1},
+        power: 2,
+        toughness: 1,
+        keywords: [:flash]
+      )
+
+    disk_hand =
+      card(1163, "Nevinyrral's Disk",
+        zone: :hand,
+        types: [:artifact],
+        mana_cost: %{generic: 4},
+        abilities: [
+          %{id: 1, text: "{1}, {T}: Destroy all artifacts, creatures, and enchantments."}
+        ]
+      )
+
+    counter_hand =
+      card(1164, "Negate", zone: :hand, types: [:instant], mana_cost: %{generic: 1, U: 1})
+
+    prio_proj =
+      base_proj(%{battlefield: [firebrand, wall], phase: :precombat_main})
+      |> put_in([:players, "seat1", :hand], [chart, cutthroat, disk_hand, counter_hand])
+
+    DecisionClient.choose_action(
+      prio_proj,
+      [
+        :pass_priority,
+        {:cast_spell, 1161, %{}},
+        {:cast_spell, 1162, %{}},
+        {:cast_spell, 1163, %{}},
+        {:activate_ability, 1160, 1}
+      ],
+      [],
+      DecisionClient.new_ctx(
+        backend: :jev,
+        api_key: "test",
+        http_fun: fn _u, _h, body ->
+          payload = JSON.decode!(body)
+          send(test_pid, {:v14_prio, payload})
+          {qkey, %{"criteria" => crit}} = Enum.at(payload["questions"], 0)
+          first = crit |> Map.keys() |> Enum.sort() |> hd()
+
+          {:ok,
+           {200, [],
+            JSON.encode!(%{
+              "usage" => %{"input_tokens" => 50},
+              "answers" => %{qkey => %{"choice" => first, "probabilities" => %{first => 1.0}}}
+            })}}
+        end
+      )
+    )
+
+    assert_received {:v14_prio, pp}
+    pvals = pp["questions"]["action"]["criteria"] |> Map.values()
+    assert Enum.any?(pvals, &(&1 =~ "Chart a Course" and &1 =~ "WAIT FOR POSTCOMBAT MAIN"))
+
+    assert Enum.any?(
+             pvals,
+             &(&1 =~ "Brineborn Cutthroat" and &1 =~ "FLASH — can cast on opponent's turn")
+           )
+
+    assert Enum.any?(pvals, &(&1 =~ "Fanatical Firebrand" and &1 =~ "sacrifices attacker"))
+    refute Enum.any?(pvals, &(&1 =~ "Nevinyrral's Disk" and &1 =~ "SWEEPER:"))
+  end
 end
