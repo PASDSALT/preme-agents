@@ -1258,7 +1258,15 @@ defmodule PremeAgents.CoordinatedDecision do
             do: " [CAUTION: #{Enum.join(eaten_names, ", ")} eaten free by untapped blocker]",
             else: ""
 
-        dmg_note <> eaten_note
+        chosen_objs = chosen_ids |> Enum.map(&Map.get(by_id, &1)) |> Enum.reject(&is_nil/1)
+
+        vig_note =
+          if eaten_names == [] and chosen_objs != [] and
+               Enum.all?(chosen_objs, &(:vigilance in Map.get(&1, :keywords, []))),
+             do: " [VIGILANCE — stays untapped to block!]",
+             else: ""
+
+        dmg_note <> eaten_note <> vig_note
     end
   end
 

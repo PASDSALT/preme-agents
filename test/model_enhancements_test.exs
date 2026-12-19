@@ -297,6 +297,7 @@ defmodule PremeAgents.ModelEnhancementsTest do
             needle =
               case qkey do
                 "play_draw" -> "Play first"
+                "pay_opt" -> "Pay 2 life"
                 "choose_obj" -> "Nevinyrral"
                 "sac_obj" -> "Ornithopter"
                 "discard" -> "Island"
@@ -643,8 +644,9 @@ defmodule PremeAgents.ModelEnhancementsTest do
 
           {qkey, %{"type" => "choice", "criteria" => criteria}} ->
             {picked_key, _} =
-              Enum.find(criteria, fn {_k, desc} -> String.contains?(desc, "FOR FREE") end) ||
-                hd(Map.to_list(criteria))
+              Enum.find(criteria, fn {_k, desc} ->
+                String.contains?(desc, "FOR FREE") or String.contains?(desc, "Pay 2 life")
+              end) || hd(Map.to_list(criteria))
 
             probs =
               Map.new(criteria, fn {k, _} -> {k, if(k == picked_key, do: 0.9, else: 0.1)} end)
@@ -4524,9 +4526,9 @@ defmodule PremeAgents.ModelEnhancementsTest do
     )
 
     assert_received {:v16_req, sh_no_req}
-
-    assert sh_no_req["questions"]["pay_opt"]["instructions"] =~
-             "DECLINE to enter tapped and SAVE 2 LIFE"
+    assert sh_no_req["questions"]["pay_opt"]["type"] == "choice"
+    sh_no_vals = sh_no_req["questions"]["pay_opt"]["criteria"] |> Map.values()
+    assert Enum.any?(sh_no_vals, &(&1 =~ "SAVE 2 LIFE" and &1 =~ "RECOMMENDED"))
 
     one_drop =
       card(1315, "Kird Ape",
@@ -4550,9 +4552,8 @@ defmodule PremeAgents.ModelEnhancementsTest do
     )
 
     assert_received {:v16_req, sh_yes_req}
-
-    assert sh_yes_req["questions"]["pay_opt"]["instructions"] =~
-             "cast Kird Ape on curve right now"
+    sh_yes_vals = sh_yes_req["questions"]["pay_opt"]["criteria"] |> Map.values()
+    assert Enum.any?(sh_yes_vals, &(&1 =~ "cast Kird Ape on curve right now"))
 
     # 4. Cycling wipe caution + Plagued Rusalka non-kill caution
     vengeance =
@@ -4928,5 +4929,190 @@ defmodule PremeAgents.ModelEnhancementsTest do
     assert Enum.any?(m_vals, &(&1 =~ "Exile" and &1 =~ "EXILES opp: Broodmate Dragon"))
     assert Enum.any?(m_vals, &(&1 =~ "draw two cards" and &1 =~ "strong card advantage"))
     assert Enum.any?(m_vals, &(&1 =~ "+1/+1 counters" and &1 =~ "only control Defender creature"))
+  end
+
+  test "iteration 18: manland self-tap & fresh-manland pruning, cost-reduced spell effective-cost tags, Vigilance attacker tag" do
+    test_pid = self()
+
+    mock_http = fn _u, _h, body ->
+      payload = JSON.decode!(body)
+      send(test_pid, {:v18_req, payload})
+      {qkey, qspec} = Enum.at(payload["questions"], 0)
+      first = qspec["criteria"] |> Map.keys() |> Enum.sort() |> hd()
+
+      {:ok,
+       {200, [],
+        JSON.encode!(%{
+          "usage" => %{"input_tokens" => 50},
+          "answers" => %{qkey => %{"choice" => first, "probabilities" => %{first => 1.0}}}
+        })}}
+    end
+
+    ctx = DecisionClient.new_ctx(backend: :jev, api_key: "test", http_fun: mock_http)
+
+    # 1. Manland self-tap pruning: Celestial Colonnade ({3}{W}{U} = 5 mana) with only 5 lands
+    #    total (4 other lands + itself) is pruned; with 6 lands (5 other + itself) is kept!
+    colonnade =
+      card(1501, "Celestial Colonnade",
+        controller_id: "seat1",
+        zone: :battlefield,
+        types: [:land],
+        abilities: [
+          %{id: {:line, 1}, text: "{T}: Add {W} or {U}."},
+          %{
+            id: {:line, 2},
+            text:
+              "{3}{W}{U}: Until end of turn, Celestial Colonnade becomes a 4/4 white and blue Elemental creature with flying and vigilance. It's still a land."
+          }
+        ]
+      )
+
+    four_lands =
+      for i <- 1..4 do
+        card(1501 + i, "Island",
+          controller_id: "seat1",
+          zone: :battlefield,
+          types: [:land],
+          subtypes: ["Island"],
+          abilities: [%{id: 1, text: "{T}: Add {U}."}]
+        )
+      end
+
+    p_5lands = base_proj(%{battlefield: [colonnade | four_lands], stack: []})
+
+    assert ActionDedup.prune_redundant_actions(
+             [:pass_priority, {:activate_ability, 1501, {:line, 2}}],
+             p_5lands
+           ) == [:pass_priority]
+
+    fifth_other =
+      card(1506, "Plains",
+        controller_id: "seat1",
+        zone: :battlefield,
+        types: [:land],
+        subtypes: ["Plains"],
+        abilities: [%{id: 1, text: "{T}: Add {W}."}]
+      )
+
+    p_6lands = base_proj(%{battlefield: [colonnade, fifth_other | four_lands], stack: []})
+
+    assert {:activate_ability, 1501, {:line, 2}} in ActionDedup.prune_redundant_actions(
+             [:pass_priority, {:activate_ability, 1501, {:line, 2}}],
+             p_6lands
+           )
+
+    # 2. Cost-reduced spell tags: Thoughtcast ({4}{U} with 4 artifacts -> 1 mana), Frogmite (FREE 0-mana), Dig Through Time (Delve -> 2 mana)
+    artifacts_4 =
+      for i <- 1..4 do
+        card(1510 + i, "Seat of the Synod",
+          controller_id: "seat1",
+          zone: :battlefield,
+          types: [:artifact, :land],
+          abilities: [%{id: 1, text: "{T}: Add {U}."}]
+        )
+      end
+
+    thoughtcast =
+      card(1520, "Thoughtcast",
+        controller_id: "seat1",
+        zone: :hand,
+        types: [:sorcery],
+        mana_cost: %{generic: 4, U: 1},
+        abilities: [%{id: 1, text: "Affinity for artifacts"}, %{id: 2, text: "Draw two cards."}]
+      )
+
+    frogmite =
+      card(1521, "Frogmite",
+        controller_id: "seat1",
+        zone: :hand,
+        types: [:artifact, :creature],
+        mana_cost: %{generic: 4},
+        power: 2,
+        toughness: 2,
+        abilities: [%{id: 1, text: "Affinity for artifacts"}]
+      )
+
+    dig =
+      card(1522, "Dig Through Time",
+        controller_id: "seat1",
+        zone: :hand,
+        types: [:instant],
+        mana_cost: %{generic: 6, U: 2},
+        keywords: [:delve],
+        abilities: [%{id: 1, text: "Delve / Look at the top seven cards of your library."}]
+      )
+
+    gy_6 = for i <- 1..6, do: card(1530 + i, "Preordain", zone: :graveyard, types: [:sorcery])
+
+    p_aff =
+      base_proj(%{
+        battlefield: artifacts_4,
+        stack: [],
+        players:
+          base_proj().players
+          |> put_in(["seat1", :hand], [thoughtcast, frogmite, dig])
+          |> put_in(["seat1", :graveyard], gy_6)
+      })
+
+    DecisionClient.choose_action(
+      p_aff,
+      [
+        :pass_priority,
+        {:cast_spell, 1520, %{using: :normal}},
+        {:cast_spell, 1521, %{using: :normal}},
+        {:cast_spell, 1522, %{using: :normal}}
+      ],
+      [],
+      ctx
+    )
+
+    assert_received {:v18_req, cr_req}
+    cr_vals = cr_req["questions"]["action"]["criteria"] |> Map.values()
+    assert Enum.any?(cr_vals, &(&1 =~ "Thoughtcast" and &1 =~ "COST-REDUCED to 1 mana!"))
+
+    assert Enum.any?(
+             cr_vals,
+             &(&1 =~ "Frogmite" and &1 =~ "FREE 0-mana play via cost reduction!")
+           )
+
+    assert Enum.any?(cr_vals, &(&1 =~ "Dig Through Time" and &1 =~ "COST-REDUCED to 2 mana!"))
+
+    # 3. Vigilance attacker plan gets [VIGILANCE — stays untapped to block!]
+    col_anim =
+      card(1540, "Celestial Colonnade",
+        controller_id: "seat1",
+        zone: :battlefield,
+        types: [:land, :creature],
+        keywords: [:flying, :vigilance],
+        power: 4,
+        toughness: 4
+      )
+
+    mantis =
+      card(1541, "Mantis Rider",
+        controller_id: "seat2",
+        zone: :battlefield,
+        types: [:creature],
+        keywords: [:flying, :vigilance, :haste],
+        power: 3,
+        toughness: 3
+      )
+
+    p_vig =
+      base_proj(%{
+        phase: :combat,
+        step: :declare_attackers,
+        battlefield: [col_anim, mantis],
+        players: put_in(base_proj().players, ["seat1", :life], 2)
+      })
+
+    {:joint, atk_plans} =
+      CoordinatedDecision.plan_attackers(p_vig, [1540], [{:player, "seat2"}], fn _, _ ->
+        "seat2"
+      end)
+
+    assert Enum.any?(atk_plans, fn {_a, api, _p} ->
+             api =~ "VIGILANCE — stays untapped to block!"
+           end)
   end
 end

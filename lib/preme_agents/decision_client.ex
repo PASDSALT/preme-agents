@@ -534,6 +534,36 @@ defmodule PremeAgents.DecisionClient do
       :unaffordable ->
         {false, nil, ctx}
 
+      {:shockland_choice, mode, note} ->
+        {pay_api, decline_api} =
+          case mode do
+            :decline ->
+              {"#{pay_lbl} (enter UNTAPPED — CAUTION: #{note})",
+               "Decline (enter TAPPED — SAVE 2 LIFE! [RECOMMENDED — no spell in hand needs this mana])"}
+
+            :pay ->
+              {"#{pay_lbl} (enter UNTAPPED — #{note})",
+               "Decline (enter TAPPED — saves 2 life, delays mana by 1 turn)"}
+
+            :neutral ->
+              {"#{pay_lbl} (enter UNTAPPED so you can use this mana right now)",
+               "Decline (enter TAPPED — save 2 life)"}
+          end
+
+        items = [{true, pay_api, pay_lbl}, {false, decline_api, "Decline"}]
+
+        qspec = %{
+          proj: proj,
+          input: input,
+          qkey: "pay_opt",
+          kind: :pay_optional_cost,
+          question: "#{pay_lbl}?",
+          instructions:
+            "As #{proj.viewer_id}, should you pay 2 life for #{msg} to enter untapped, or decline to enter tapped and save 2 life?"
+        }
+
+        ask_choice(qspec, items, ctx, fallback)
+
       {:ask, extra_ctx} ->
         qspec = %{
           proj: proj,
@@ -1054,7 +1084,16 @@ defmodule PremeAgents.DecisionClient do
 
       enriched_bf =
         Enum.map(bf, fn obj ->
-          if :creature in List.wrap(Map.get(obj, :types, [])) and
+          types = List.wrap(Map.get(obj, :types, []))
+
+          is_manland? =
+            :land in types and
+              Enum.any?(Map.get(obj, :abilities, []), fn ab ->
+                d = String.downcase(to_string(Map.get(ab, :text, "")))
+                String.contains?(d, "becomes a") and String.contains?(d, "creature")
+              end)
+
+          if (:creature in types or is_manland?) and
                :haste not in Map.get(obj, :keywords, []) and
                MapSet.member?(next_sick, obj.object_id) do
             Map.put(obj, :summoning_sick?, true)
@@ -1158,7 +1197,7 @@ defmodule PremeAgents.DecisionClient do
         end
 
       String.contains?(down, "2 life") ->
-        {:ask, shockland_curve_hint(proj)}
+        shockland_curve_decision(proj)
 
       true ->
         {:ask, ""}
@@ -1167,7 +1206,7 @@ defmodule PremeAgents.DecisionClient do
 
   defp check_optional_cost_context(_proj, _cost_text), do: {:ask, ""}
 
-  defp shockland_curve_hint(proj) do
+  defp shockland_curve_decision(proj) do
     me = proj.viewer_id
     avail_now = ActionDedup.total_available_mana(proj, me)
     next_mana = avail_now + 1
@@ -1191,8 +1230,6 @@ defmodule PremeAgents.DecisionClient do
         _ -> false
       end
 
-    # Also check if viewer has a non-mana activated ability (e.g. Equip {2}) on board
-    # that costs > avail_now and <= next_mana.
     has_equip_or_ab? =
       proj
       |> Map.get(:battlefield, [])
@@ -1207,16 +1244,19 @@ defmodule PremeAgents.DecisionClient do
     cond do
       unlocked != nil ->
         {name, _mv} = unlocked
-        " Paying 2 life gives you #{next_mana} mana to cast #{name} on curve right now!"
+
+        {:shockland_choice, :pay,
+         "gives you #{next_mana} mana to cast #{name} on curve right now!"}
 
       can_double_spell? ->
-        " Paying 2 life gives you #{next_mana} mana to double-spell this turn!"
+        {:shockland_choice, :pay, "gives you #{next_mana} mana to double-spell this turn!"}
 
       has_equip_or_ab? and next_mana >= 2 ->
-        ""
+        {:shockland_choice, :neutral, ""}
 
       true ->
-        " NO spell in your hand needs this extra untapped mana right now (you already have #{avail_now} untapped mana) — DECLINE to enter tapped and SAVE 2 LIFE for free!"
+        {:shockland_choice, :decline,
+         "no spell in hand needs this extra untapped mana (you already have #{avail_now} mana)!"}
     end
   end
 
@@ -1416,6 +1456,7 @@ defmodule PremeAgents.DecisionClient do
         |> then(&maybe_tag_precombat_sac_ping(&1, act, by_id, proj, opp_life))
         |> then(&maybe_tag_unequipped_equip(&1, act, by_id))
         |> then(&maybe_tag_counterspell(&1, act, by_id, proj, opp_untapped))
+        |> then(&maybe_tag_cost_reduction(&1, act, by_id, proj))
         |> then(&maybe_tag_free_zero_permanent(&1, act, by_id))
 
       {act, api <> extra, pretty}
@@ -2214,6 +2255,79 @@ defmodule PremeAgents.DecisionClient do
   end
 
   defp maybe_tag_free_zero_permanent(acc, _act, _by_id), do: acc
+
+  # Annotate spells with cost reduction (Affinity, Delve, graveyard inst/sorc
+  # discount like Tolarian Terror/Cryptic Serpent) with their actual effective
+  # mana cost so Jev doesn't avoid casting a {U} Thoughtcast or {U}{U} Dig
+  # Through Time because of its high printed mana cost.
+  defp maybe_tag_cost_reduction(acc, {:cast_spell, oid, opts}, by_id, proj) do
+    if Map.get(opts || %{}, :using) in [nil, :normal],
+      do: tag_cost_reduction_obj(acc, Map.get(by_id, oid), proj),
+      else: acc
+  end
+
+  defp maybe_tag_cost_reduction(acc, {:cast_spell, oid}, by_id, proj),
+    do: tag_cost_reduction_obj(acc, Map.get(by_id, oid), proj)
+
+  defp maybe_tag_cost_reduction(acc, _act, _by_id, _proj), do: acc
+
+  defp tag_cost_reduction_obj(acc, %{mana_cost: mc, abilities: abs} = obj, proj)
+       when is_map(mc) and is_list(abs) do
+    generic = Map.get(mc, :generic, 0)
+
+    if is_integer(generic) and generic > 0 do
+      base_mv = object_mana_value(obj)
+      colored_mv = if is_integer(base_mv), do: base_mv - generic, else: nil
+
+      if is_integer(base_mv) and is_integer(colored_mv) do
+        me = proj.viewer_id
+        kws = Map.get(obj, :keywords, [])
+        text = abs |> Enum.map_join(" ", &to_string(Map.get(&1, :text, ""))) |> String.downcase()
+
+        discount =
+          cond do
+            String.contains?(text, "affinity for artifacts") ->
+              proj
+              |> Map.get(:battlefield, [])
+              |> Enum.count(
+                &(&1.controller_id == me and :artifact in List.wrap(Map.get(&1, :types, [])))
+              )
+
+            String.contains?(text, "for each instant and sorcery card in your graveyard") ->
+              (get_in(proj, [:players, me, :graveyard]) || [])
+              |> Enum.count(fn c ->
+                t = List.wrap(Map.get(c, :types, []))
+                :instant in t or :sorcery in t
+              end)
+
+            :delve in kws or Regex.match?(~r/\bdelve\b/, text) ->
+              length(get_in(proj, [:players, me, :graveyard]) || [])
+
+            true ->
+              0
+          end
+
+        eff_mv = colored_mv + max(generic - discount, 0)
+
+        cond do
+          discount > 0 and eff_mv == 0 ->
+            acc <> " [FREE 0-mana play via cost reduction!]"
+
+          discount > 0 and eff_mv < base_mv ->
+            acc <> " [COST-REDUCED to #{eff_mv} mana!]"
+
+          true ->
+            acc
+        end
+      else
+        acc
+      end
+    else
+      acc
+    end
+  end
+
+  defp tag_cost_reduction_obj(acc, _obj, _proj), do: acc
 
   defp soft_x_counter_hint(proj, opts, max_x) do
     obj = find_choose_x_source(proj, opts)

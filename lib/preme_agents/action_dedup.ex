@@ -527,7 +527,30 @@ defmodule PremeAgents.ActionDedup do
             Map.get(obj, :tapped?, false) and
               (opp_empty_main_or_end? or not sac_outlet?)
 
-          already_active? or opp_empty_main_or_end? or own_post_attack_useless? or tapped_useless?
+          ab_down =
+            case Enum.find(Map.get(obj, :abilities, []), &(Map.get(&1, :id) == ab_id)) do
+              %{text: t} when is_binary(t) -> String.downcase(t)
+              _ -> ""
+            end
+
+          # Animating a manland when you don't have enough OTHER mana (excluding
+          # the manland itself) forces it to tap itself to pay its own activation
+          # cost, turning it into a tapped creature that cannot attack or block.
+          anim_cost_mv = parse_activation_mana_value(ab_down)
+          avail = total_available_mana(proj, obj.controller_id)
+
+          self_tap_useless? =
+            not sac_outlet? and not Map.get(obj, :tapped?, false) and anim_cost_mv > 0 and
+              avail >= anim_cost_mv and avail - 1 < anim_cost_mv and
+              not String.contains?(ab_down, "untap")
+
+          fresh_sick_useless? =
+            not sac_outlet? and active_pid == obj.controller_id and
+              Map.get(obj, :summoning_sick?, false) and
+              not String.contains?(ab_down, "haste")
+
+          already_active? or opp_empty_main_or_end? or own_post_attack_useless? or
+            tapped_useless? or self_tap_useless? or fresh_sick_useless?
         else
           false
         end
@@ -538,6 +561,23 @@ defmodule PremeAgents.ActionDedup do
   end
 
   defp redundant_manland_animation?(_action, _by_id, _stack_abilities, _proj), do: false
+
+  defp parse_activation_mana_value(ab_down) when is_binary(ab_down) do
+    cost_part =
+      case String.split(ab_down, ":", parts: 2) do
+        [c, _] -> c
+        _ -> ""
+      end
+
+    Regex.scan(~r/\{([^}]+)\}/, cost_part)
+    |> Enum.reduce(0, fn [_, sym], acc ->
+      cond do
+        sym in ["t", "q", "x", "y", "z"] -> acc
+        Regex.match?(~r/^\d+$/, sym) -> acc + String.to_integer(sym)
+        true -> acc + 1
+      end
+    end)
+  end
 
   defp becomes_artifact_with_sac_outlet?(obj, ab_id, by_id) do
     ab_text =
