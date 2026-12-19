@@ -412,17 +412,41 @@ defmodule PremeAgents.DecisionClient do
   defp dispatch_prompt(:choose_kicker, proj, _prompt, opts, input, ctx, fallback) do
     cost = Map.get(opts, :kicker_cost_text, "kicker")
 
-    qspec = %{
-      proj: proj,
-      input: input,
-      qkey: "kicker",
-      kind: :kicker,
-      question: "Pay kicker (#{cost})?",
-      instructions: "Should you pay the kicker cost (#{cost})?",
-      labels: {"Pay kicker", "Cast normally"}
-    }
+    case check_kicker_affordability(proj, cost) do
+      {:unaffordable, _avail, _needed} ->
+        {false, nil, ctx}
 
-    ask_noul(qspec, ctx, fallback)
+      {:affordable, avail, needed} ->
+        hint =
+          if Map.get(ctx, :tactical_hints?, true),
+            do: " (You have #{avail} mana available; casting kicked costs #{needed} total mana.)",
+            else: ""
+
+        qspec = %{
+          proj: proj,
+          input: input,
+          qkey: "kicker",
+          kind: :kicker,
+          question: "Pay kicker (#{cost})?",
+          instructions: "Should you pay the kicker cost (#{cost})?#{hint}",
+          labels: {"Pay kicker", "Cast normally"}
+        }
+
+        ask_noul(qspec, ctx, fallback)
+
+      :unknown ->
+        qspec = %{
+          proj: proj,
+          input: input,
+          qkey: "kicker",
+          kind: :kicker,
+          question: "Pay kicker (#{cost})?",
+          instructions: "Should you pay the kicker cost (#{cost})?",
+          labels: {"Pay kicker", "Cast normally"}
+        }
+
+        ask_noul(qspec, ctx, fallback)
+    end
   end
 
   defp dispatch_prompt(:choose_buyback, proj, prompt, opts, input, ctx, fallback) do
@@ -928,6 +952,68 @@ defmodule PremeAgents.DecisionClient do
   end
 
   # --- Specialized Prompt Handlers ---
+
+  defp check_kicker_affordability(proj, cost_text) when is_binary(cost_text) do
+    trimmed = String.trim(cost_text)
+
+    with true <- Regex.match?(~r/^(\{[^}]+\})+$/, trimmed),
+         kicker_mv when is_integer(kicker_mv) <- parse_mana_text_mv(trimmed),
+         [top | _] <- Map.get(proj, :stack, []),
+         true <- not has_cost_reduction_text?(top),
+         base_mv when is_integer(base_mv) <- object_mana_value(top) do
+      avail = ActionDedup.total_available_mana(proj, proj.viewer_id)
+      needed = base_mv + kicker_mv
+
+      if avail < needed,
+        do: {:unaffordable, avail, needed},
+        else: {:affordable, avail, needed}
+    else
+      _ -> :unknown
+    end
+  end
+
+  defp check_kicker_affordability(_proj, _cost_text), do: :unknown
+
+  defp parse_mana_text_mv(text) do
+    tokens = Regex.scan(~r/\{([^}]+)\}/, text)
+
+    Enum.reduce_while(tokens, 0, fn [_, sym], acc ->
+      cond do
+        sym in ["X", "Y", "Z"] ->
+          {:halt, nil}
+
+        Regex.match?(~r/^\d+$/, sym) ->
+          {:cont, acc + String.to_integer(sym)}
+
+        true ->
+          {:cont, acc + 1}
+      end
+    end)
+  end
+
+  defp object_mana_value(%{mana_cost: cost}) when is_map(cost) and map_size(cost) > 0 do
+    Enum.reduce_while(cost, 0, fn
+      {:X, _}, _acc -> {:halt, nil}
+      {_k, n}, acc when is_integer(n) -> {:cont, acc + n}
+      _, acc -> {:cont, acc}
+    end)
+  end
+
+  defp object_mana_value(_), do: nil
+
+  defp has_cost_reduction_text?(obj) do
+    text =
+      obj
+      |> Map.get(:abilities, [])
+      |> Enum.map_join(" ", &to_string(Map.get(&1, :text, "")))
+      |> Kernel.<>(" ")
+      |> Kernel.<>(to_string(get_in(obj, [:stack_info, :rules_text]) || ""))
+      |> String.downcase()
+
+    Enum.any?(["affinity", "convoke", "delve", "improvise", "costs {", "cost {"], fn kw ->
+      String.contains?(text, kw)
+    end)
+  end
 
   defp enrich_may_description(raw_desc, proj) do
     if String.length(to_string(raw_desc)) < 28 do
@@ -2573,13 +2659,15 @@ defmodule PremeAgents.DecisionClient do
       subtypes = Map.get(land, :subtypes, [])
 
       basic =
-        Enum.reduce(subtypes, MapSet.new(), fn
-          :Plains, s -> MapSet.put(s, "W")
-          :Island, s -> MapSet.put(s, "U")
-          :Swamp, s -> MapSet.put(s, "B")
-          :Mountain, s -> MapSet.put(s, "R")
-          :Forest, s -> MapSet.put(s, "G")
-          _, s -> s
+        Enum.reduce(subtypes, MapSet.new(), fn sub, s ->
+          case to_string(sub) do
+            "Plains" -> MapSet.put(s, "W")
+            "Island" -> MapSet.put(s, "U")
+            "Swamp" -> MapSet.put(s, "B")
+            "Mountain" -> MapSet.put(s, "R")
+            "Forest" -> MapSet.put(s, "G")
+            _ -> s
+          end
         end)
 
       ab_text =
@@ -2634,13 +2722,25 @@ defmodule PremeAgents.DecisionClient do
 
           many ->
             tactical? = Map.get(ctx, :tactical_hints?, true)
+            reanimate_ctx? = graveyard_return_target_context?(legal, desc, proj)
+
+            best_gy_tgt =
+              if tactical? and reanimate_ctx?,
+                do: best_graveyard_creature_target(many, proj),
+                else: nil
 
             items =
               many
               |> Enum.take(@max_choice_options)
               |> Enum.map(fn {tgt, n} ->
-                {tgt, describe_target_with_count(tgt, n, proj, untap_ctx?, tactical?),
-                 pretty_target(tgt, proj)}
+                api_desc = describe_target_with_count(tgt, n, proj, untap_ctx?, tactical?)
+
+                api_desc =
+                  if best_gy_tgt != nil and tgt == best_gy_tgt,
+                    do: api_desc <> " [STRONGEST REANIMATION TARGET]",
+                    else: api_desc
+
+                {tgt, api_desc, pretty_target(tgt, proj)}
               end)
 
             qspec = %{
@@ -2649,7 +2749,7 @@ defmodule PremeAgents.DecisionClient do
               qkey: "target",
               kind: :targets,
               question: "Choose target",
-              instructions: target_instructions(desc, untap_ctx?)
+              instructions: target_instructions(desc, untap_ctx?, reanimate_ctx? and tactical?)
             }
 
             {picked, trace, ctx} =
@@ -2727,13 +2827,91 @@ defmodule PremeAgents.DecisionClient do
       end
   end
 
-  defp target_instructions(desc, true) do
+  defp graveyard_return_target_context?(legal, desc, proj) do
+    down_desc = String.downcase(to_string(desc))
+
+    not String.contains?(down_desc, "exile") and
+      legal != [] and
+      Enum.all?(legal, fn
+        {:object, oid} ->
+          case StateFormatter.find_object(proj, oid) do
+            %{zone: :graveyard} = obj ->
+              (Map.get(obj, :owner_id) || Map.get(obj, :controller_id)) == proj.viewer_id
+
+            _ ->
+              false
+          end
+
+        _ ->
+          false
+      end)
+  end
+
+  defp best_graveyard_creature_target(deduped, proj) do
+    scored =
+      deduped
+      |> Enum.flat_map(fn {{:object, oid} = tgt, _n} ->
+        case StateFormatter.find_object(proj, oid) do
+          %{types: types} = obj ->
+            if :creature in List.wrap(types),
+              do: [{tgt, graveyard_creature_impact(obj)}],
+              else: []
+
+          _ ->
+            []
+        end
+      end)
+
+    case Enum.sort_by(scored, &elem(&1, 1), :desc) do
+      [{top_tgt, top_score}, {_second_tgt, second_score} | _] when top_score > second_score + 2 ->
+        top_tgt
+
+      _ ->
+        nil
+    end
+  end
+
+  defp graveyard_creature_impact(obj) do
+    p = if is_integer(obj.power), do: obj.power, else: 0
+    t = if is_integer(obj.toughness), do: obj.toughness, else: 0
+    mv = object_mana_value(obj) || 0
+
+    kws = Map.get(obj, :keywords, [])
+
+    kw_bonus =
+      Enum.count(kws, fn k ->
+        k in [
+          :flying,
+          :double_strike,
+          :indestructible,
+          :trample,
+          :lifelink,
+          :menace,
+          :first_strike,
+          :vigilance,
+          :hexproof,
+          :ward,
+          :deathtouch,
+          :haste
+        ]
+      end) * 2
+
+    p + t + mv + kw_bonus
+  end
+
+  defp target_instructions(desc, true, _reanimate?) do
     "Choose the best target (#{desc}). Prefer YOUR TAPPED lands or tapped creatures you want to untap (untapping an already-untapped permanent or opponent's land does nothing useful)."
   end
 
-  defp target_instructions(desc, false) do
+  defp target_instructions(desc, false, true) do
+    "GRAVEYARD RETURN / REANIMATION (#{desc}): Choose the BIGGEST, HIGHEST-VALUE threat or permanent in your graveyard to bring back (strongly prefer massive finishers with high power/toughness and strong keywords over small early creatures)."
+  end
+
+  defp target_instructions(desc, false, false) do
     "Choose the best target (#{desc}). Kill, bounce, counter, or burn OPPONENT threats or the OPPONENT; buff or protect YOUR own creatures. Never target YOURSELF (YOU) or YOUR own creatures with damage, removal, bounce, or counterspells unless there is a specific synergy."
   end
+
+  defp target_instructions(desc, untap?), do: target_instructions(desc, untap?, false)
 
   defp describe_target_with_count(tgt, n, proj, untap_ctx?, tactical? \\ false) do
     base = describe_target(tgt, proj)
@@ -4013,9 +4191,19 @@ defmodule PremeAgents.DecisionClient do
          attempt
        )
        when attempt < 5 do
-    Process.sleep(retry_after_ms(resp_headers, attempt))
-    err = {:http, 429, String.slice(to_string(resp_body), 0, 120)}
-    call_api(input, questions, bump_retry(ctx, err), attempt + 1)
+    retry_sec = Enum.find_value(resp_headers, &parse_retry_after_header/1)
+    err = {:http, 429, String.slice(to_string(resp_body), 0, 160)}
+
+    if is_integer(retry_sec) and retry_sec > 60 do
+      # Daily/long quota exhaustion (e.g. Retry-After: 50000s): fail fast instead of hanging!
+      {:error, err, bump_api_error(ctx, err)}
+    else
+      wait_ms =
+        if is_integer(retry_sec), do: retry_sec * 1_000, else: min(attempt * 5_000, 20_000)
+
+      Process.sleep(wait_ms)
+      call_api(input, questions, bump_retry(ctx, err), attempt + 1)
+    end
   end
 
   defp handle_api_response(
@@ -4112,13 +4300,6 @@ defmodule PremeAgents.DecisionClient do
       pruned = Enum.filter(win, fn {ts, _t} -> ts > cutoff end)
       %{st | window: [{now, tokens} | pruned]}
     end)
-  end
-
-  defp retry_after_ms(resp_headers, attempt) do
-    case Enum.find_value(resp_headers, &parse_retry_after_header/1) do
-      sec when is_integer(sec) -> sec * 1_000
-      nil -> min(attempt * 5_000, 20_000)
-    end
   end
 
   defp parse_retry_after_header({k, v}) do

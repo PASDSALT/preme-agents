@@ -101,7 +101,7 @@ Both decks are validated against PREME's supported card pool, which is loaded on
 
 To watch saved `.json.gz` games in PREME TV, point `PREME_TV_REPLAYS_DIR` at an absolute directory containing trusted recordings; the viewer uses its existing catalog and art for recognized cards. Replays can contain private hands, prompts, provider output, and imported card text, so keep generated games and card data local. **Only load trusted replay files**, because decoding restores Elixir terms including atoms.
 
-Run formatting and the test suite (22 tests across 4 files):
+Run formatting and the test suite (32 tests across 4 files):
 
 ```sh
 mix format --check-formatted

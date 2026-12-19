@@ -2833,4 +2833,185 @@ defmodule PremeAgents.ModelEnhancementsTest do
 
     assert atk_choice == %{}
   end
+
+  test "iteration 11: unaffordable kicker auto-declines, graveyard reanimation highlights biggest threat, daily-quota 429 fails fast" do
+    test_pid = self()
+
+    # 1. Unaffordable kicker auto-declines without calling the API (prevents cancelled casts)
+    swamp1 =
+      card(1090, "Swamp",
+        zone: :battlefield,
+        types: [:land],
+        subtypes: ["Swamp"],
+        abilities: [%{id: 1, text: "{T}: Add {B}."}]
+      )
+
+    nullpriest_stack =
+      card(1094, "Nullpriest of Oblivion",
+        zone: :stack,
+        types: [:creature],
+        mana_cost: %{generic: 1, B: 1},
+        abilities: [%{id: 1, text: "Kicker {3}{B}"}]
+      )
+
+    # Only 4 untapped swamps -> cannot pay {1}{B} + {3}{B} = 6 mana
+    proj_poor =
+      base_proj(%{
+        battlefield: [
+          swamp1,
+          %{swamp1 | object_id: 1091},
+          %{swamp1 | object_id: 1092},
+          %{swamp1 | object_id: 1093}
+        ],
+        stack: [nullpriest_stack]
+      })
+
+    {kick_poor, _trace, ctx_poor} =
+      DecisionClient.answer_prompt(
+        proj_poor,
+        %{kind: :choose_kicker, message: "Pay kicker?", options: %{kicker_cost_text: "{3}{B}"}},
+        [],
+        DecisionClient.new_ctx(
+          backend: :jev,
+          api_key: "test",
+          http_fun: fn _u, _h, _b -> flunk("should not call API when kicker is unaffordable") end
+        )
+      )
+
+    assert kick_poor == false
+    assert ctx_poor.stats.api_calls == 0
+
+    # With 6 untapped swamps -> affordable, calls API with mana hint
+    proj_rich =
+      %{
+        proj_poor
+        | battlefield:
+            proj_poor.battlefield ++ [%{swamp1 | object_id: 1095}, %{swamp1 | object_id: 1096}]
+      }
+
+    {kick_rich, _trace, ctx_rich} =
+      DecisionClient.answer_prompt(
+        proj_rich,
+        %{kind: :choose_kicker, message: "Pay kicker?", options: %{kicker_cost_text: "{3}{B}"}},
+        [],
+        DecisionClient.new_ctx(
+          backend: :jev,
+          api_key: "test",
+          http_fun: fn _u, _h, body ->
+            payload = JSON.decode!(body)
+            send(test_pid, {:kicker_payload, payload})
+
+            {:ok,
+             {200, [],
+              JSON.encode!(%{
+                "usage" => %{"input_tokens" => 40},
+                "answers" => %{"kicker" => %{"probability" => 0.8}}
+              })}}
+          end
+        )
+      )
+
+    assert kick_rich == true
+    assert ctx_rich.stats.api_calls == 1
+    assert_received {:kicker_payload, kp}
+
+    assert kp["questions"]["kicker"]["instructions"] =~
+             "6 mana available; casting kicked costs 6 total mana"
+
+    # 2. Graveyard reanimation targets highlight biggest threat and give reanimation instructions
+    sire =
+      card(1100, "Sire of Seven Deaths",
+        zone: :graveyard,
+        types: [:creature],
+        mana_cost: %{generic: 7},
+        power: 7,
+        toughness: 7,
+        keywords: [:first_strike, :vigilance, :menace, :trample, :lifelink, :reach]
+      )
+
+    small_priest =
+      card(1101, "Nullpriest of Oblivion",
+        zone: :graveyard,
+        types: [:creature],
+        mana_cost: %{generic: 1, B: 1},
+        power: 2,
+        toughness: 1,
+        keywords: [:lifelink, :menace]
+      )
+
+    gy_proj =
+      base_proj(%{battlefield: [swamp1]})
+      |> put_in([:players, "seat1", :graveyard], [sire, small_priest])
+
+    DecisionClient.answer_prompt(
+      gy_proj,
+      %{
+        kind: :choose_targets,
+        message: "Choose target for Nullpriest of Oblivion's trigger.",
+        options: %{
+          legal_targets: [{:object, 1100}, {:object, 1101}],
+          min_targets: 1,
+          max_targets: 1,
+          description: "Choose target"
+        }
+      },
+      [],
+      DecisionClient.new_ctx(
+        backend: :jev,
+        api_key: "test",
+        http_fun: fn _u, _h, body ->
+          payload = JSON.decode!(body)
+          send(test_pid, {:reanim_payload, payload})
+          {qkey, %{"criteria" => crit}} = Enum.at(payload["questions"], 0)
+          first = crit |> Map.keys() |> Enum.sort() |> hd()
+
+          {:ok,
+           {200, [],
+            JSON.encode!(%{
+              "usage" => %{"input_tokens" => 50},
+              "answers" => %{qkey => %{"choice" => first, "probabilities" => %{first => 1.0}}}
+            })}}
+        end
+      )
+    )
+
+    assert_received {:reanim_payload, rp}
+    assert rp["questions"]["target"]["instructions"] =~ "GRAVEYARD RETURN / REANIMATION"
+    reanim_vals = rp["questions"]["target"]["criteria"] |> Map.values()
+
+    assert Enum.any?(
+             reanim_vals,
+             &(&1 =~ "Sire of Seven Deaths" and &1 =~ "[STRONGEST REANIMATION TARGET]")
+           )
+
+    refute Enum.any?(
+             reanim_vals,
+             &(&1 =~ "Nullpriest of Oblivion" and &1 =~ "[STRONGEST REANIMATION TARGET]")
+           )
+
+    # 3. HTTP 429 with huge Retry-After (>60s daily quota) fails fast without sleeping or retrying
+    t0 = System.monotonic_time(:millisecond)
+
+    {_act, _trace, ctx_429} =
+      DecisionClient.choose_action(
+        base_proj(%{battlefield: [swamp1]}),
+        [:pass_priority, {:play_land, 10}],
+        [],
+        DecisionClient.new_ctx(
+          backend: :gemini,
+          api_key: "test",
+          http_fun: fn _u, _h, _b ->
+            {:ok,
+             {429, [{~c"retry-after", ~c"50758"}],
+              ~s({"error":{"message":"Daily quota exceeded"}})}}
+          end
+        )
+      )
+
+    elapsed = System.monotonic_time(:millisecond) - t0
+    assert elapsed < 1_000
+    assert ctx_429.stats.retries == 0
+    assert ctx_429.stats.api_errors == 1
+    assert ctx_429.stats.fallbacks == 1
+  end
 end
