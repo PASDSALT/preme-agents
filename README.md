@@ -1,10 +1,39 @@
 # PREME Agents
 
-Run two-player games on the [PREME rules engine](https://github.com/PASDSALT/preme), compare local and hosted players, and save games for PREME TV. The library runs in a plain Elixir process. It has no Phoenix dependency.
+**PREME Agents** is a headless game runner and decision-model harness for [PREME](https://github.com/PASDSALT/preme) (Pat's Really Excellent Magic Engine). It pits AI decision models and local heuristic bots against each other in full two-player *Magic: The Gathering* games directly on the rules engine—without a web server or UI—and optionally saves every board state, prompt, and option probability into self-contained replay files for [PREME TV](https://preme.dev).
 
-## Play a game
+The library runs in a plain Elixir process with no Phoenix dependency, and includes two synthetic 60-card decks so you can play games, record replays, and run the test suite immediately without downloading card data or configuring API keys.
 
-Use Elixir 1.20, Erlang/OTP 29 and Git. From this checkout, run
+> **Note:** PREME Agents is a headless runner and model client, not a web UI or card database. Playing with real *Magic: The Gathering* cards requires a locally prepared [PREME](https://github.com/PASDSALT/preme) checkout, and hosted AI players require your own provider API keys.
+
+## Why this exists
+
+A rules engine like [PREME](https://github.com/PASDSALT/preme) enforces what moves are legal, and [PREME Oracle](https://github.com/PASDSALT/preme-oracle) checks isolated rules scenarios—but neither plays full games by itself.
+
+Connecting AI models to a real *Magic: The Gathering* engine turns out to be a hard problem of its own:
+
+- **Hidden information.** An acting player may only see its own hand, public zones, and cards it has legally observed—never the opponent's hidden hand—even while a spectator replay shows both hands face-up.
+- **Decision shaping.** Naive wrappers struggle on real Magic boards. Holding two copies of the same card splits probability mass across identical options; evaluating each creature independently produces incoherent attack or block plans; and querying a model on every empty phase transition burns dozens of wasted API calls per turn.
+- **Inspectable comparisons without a web app.** Comparing models, running multi-game series, or debugging surprising plays requires capturing the exact prompt, legal options, and calibrated probabilities behind every choice—without coupling the game runner to a Phoenix server.
+
+PREME Agents pulls that entire decision layer—player observations, action pruning, coordinated combat and library choices, smart priority passing, provider clients, and lossless replay recording—into one standalone Elixir library shared by CLI runs, PREME's playtest invariant checker, and [PREME TV](https://preme.dev).
+
+## How it works
+
+On each turn, PREME Agents drives `Preme.Engine` through four layers:
+
+- **Player-scoped observations ([`ModelContext`](lib/preme_agents/model_context.ex)).** Builds a rules-legal text view from `Preme.Projection.for_player/2`—public zones, your hand, untapped mana sources, recent plays, open decklists, and a legal notepad of opponent cards previously revealed—keeping the opponent's hidden hand strictly separate from model input.
+- **Decision shaping ([`ActionDedup`](lib/preme_agents/action_dedup.ex), [`CoordinatedDecision`](lib/preme_agents/coordinated_decision.ex), [`SmartPass`](lib/preme_agents/smart_pass.ex)).** Deduplicates functionally identical legal actions so probability mass isn't split across duplicate copies; groups multi-part choices (attackers, blockers, scry/surveil, and top-of-library ordering) into coordinated plans; and optionally auto-passes quiet empty-stack steps so models are only called when a real decision exists.
+- **Pluggable players ([`DecisionClient`](lib/preme_agents/decision_client.ex)).** Each seat independently chooses a local `:heuristic` bot, TypeSafe **Jev** (`:jev`), or Google **Gemini Decisions** (`:gemini`). Every decision returns a structured trace recording the exact prompt, candidate options, and probabilities or scores, with automatic fallback to the heuristic bot on provider errors.
+- **Lossless replays ([`Recorder`](lib/preme_agents/recorder.ex), [`BroadcastProjection`](lib/preme_agents/broadcast_projection.ex), [`Replay`](lib/preme_agents/replay.ex)).** When recording is enabled, every beat—open-hands spectator state, intermediate frames, event logs, and decision traces—is written to a gzipped JSON file (`.json.gz`) that can be inspected with `zcat ... | jq .` or loaded into PREME TV. Without `--record`, playback frames are discarded as the game progresses.
+
+## Try it
+
+Requires Elixir 1.20, Erlang/OTP 29, and Git.
+
+### Play a quick game (no API keys or card downloads needed)
+
+From the repository root, install locked dependencies and run a game or a three-game series:
 
 ```sh
 mix deps.get --check-locked
@@ -12,38 +41,50 @@ mix preme.play --seed 43
 mix preme.play --seed 43 --games 3 --record tmp/series.json.gz
 ```
 
-The default players use local heuristics even when API keys are present. The two synthetic 60-card decks exercise mana, casting and combat without downloading card data. The three-game run saves `series-g1.json.gz` through `series-g3.json.gz` under `tmp/` and increments the seed each game. Existing recordings are protected against accidental overwrites.
+Example output:
 
-Without `--record`, the runner discards playback frames as the game progresses. Each result reports the winning seat, turn and decision counts, provider calls, errors, fallbacks and termination reason. Inspect the termination reason before scoring a draw. Turn and step limits can also end a game.
-
-## Use your own decks
-
-Prepare [PREME at the pinned revision](https://github.com/PASDSALT/preme/tree/f0b2a0e97ae522dda32ace4934599b2352f21306) separately. Follow its local card import instructions, including the oracle submodule and `scripts/data.sh`. Pass the path to that checkout, which contains `data/` and the expanded `templates/`.
-
-```sh
-mix preme.play --preme ../preme --deck1 tmp/first.txt --deck2 tmp/second.yaml \
-  --seed 81 --record tmp/game.json.gz
+```text
+Game 1 seed=43 winner=seat1 turns=14 decisions=42 calls=0 errors=0 fallbacks=0 end=normal
 ```
 
-You can set `PREME_ROOT` instead of passing `--preme`. A text deck uses one quantity and card name per line. Parsing stops at the sideboard. YAML decks require `name`, `by`, and a `cards` list with `card` and `count` fields. Both decks must validate against the supported card pool. The runner loads the pool once per batch.
+The default seats use the local heuristic player even when API keys are set in your environment. The two built-in synthetic 60-card decks exercise mana, casting, and combat without downloading any card data. Multi-game runs increment the seed each game and write `series-g1.json.gz` through `series-g3.json.gz` under `tmp/`, refusing to overwrite existing files.
 
-## Choose players
+Each summary line reports the winning seat, turn and decision counts, provider API calls, errors, heuristic fallbacks, and termination reason (`end=`). Inspect the termination reason before scoring a draw—turn and step limits (`--max-turns`, `--max-steps`) can also end a game.
 
-Each seat accepts `heuristic`, `jev` or `gemini`. The CLI requires a key for each hosted provider you select.
+### Play with hosted decision models
+
+Each seat (`--p1` and `--p2`) accepts `heuristic`, `jev`, or `gemini`. Selecting a hosted provider requires its API key:
 
 | Player | Environment variable | Default model |
 | --- | --- | --- |
-| Jev | `JEV_KEY` or `TYPESAFE_API_KEY` | `jev-latest` |
-| Gemini | `GEMINI_API_KEY` | `gemini-decision-2` |
+| Heuristic (`heuristic`) | *(none)* | Local built-in bot |
+| TypeSafe Jev (`jev`) | `JEV_KEY` or `TYPESAFE_API_KEY` | `jev-latest` |
+| Google Gemini Decisions (`gemini`) | `GEMINI_API_KEY` | `gemini-decision-2` |
 
 ```sh
 mix preme.play --p1 jev --p2 gemini --seed 43 --record tmp/decisions.json.gz
 mix help preme.play
 ```
 
-Hosted requests can cost money. Each model receives the acting player's view, recent filtered events, and both open decklists. The spectator view includes both hands and stays separate from the decision input. Set `--p1-model` or `--p2-model` to override a provider model. A fixed seed controls game randomness but cannot guarantee repeatable hosted responses. The client can fall back to a heuristic on errors.
+Hosted requests can cost money. Each model receives only the acting player's legal view, recent filtered events, and both open decklists—the open-hands spectator view stays separate from model inputs. Use `--p1-model` or `--p2-model` to override a provider's default model, and `--no-smart-pass` to disable priority auto-passing. A fixed `--seed` controls game randomness (such as shuffling) but cannot guarantee identical responses from hosted models. On API errors, the client can fall back to the local heuristic so a match finishes cleanly.
 
-## Use the library
+### Play with real cards and your own decks
+
+To run games with real *Magic: The Gathering* cards, prepare [PREME at the pinned revision](https://github.com/PASDSALT/preme/tree/f0b2a0e97ae522dda32ace4934599b2352f21306) separately by following its local card import instructions (initializing its oracle submodule and running `scripts/data.sh`). Then pass the path to that checkout—which holds `data/` and the expanded `templates/`—via `--preme` or `PREME_ROOT`:
+
+```sh
+mix preme.play --preme ../preme --deck1 tmp/first.txt --deck2 tmp/second.yaml \
+  --seed 81 --record tmp/game.json.gz
+```
+
+Two deck formats are supported:
+
+- **Plain text (`.txt`):** one `<count> <card name>` entry per line; parsing stops at the sideboard.
+- **YAML (`.yaml`):** requires `name`, `by`, and a `cards` list of `{card, count}` entries.
+
+Both decks are validated against PREME's supported card pool, which is loaded once per batch.
+
+### Use as an Elixir library
 
 ```elixir
 {a, b, setup} = PremeAgents.Demo.setup()
@@ -52,19 +93,36 @@ Hosted requests can cost money. Each model receives the acting player's view, re
 {:ok, _bytes} = PremeAgents.Replay.save!(replay, "tmp/watch.json.gz")
 ```
 
-For local cards, replace the first line with `{:ok, {a, b, setup}} = PremeAgents.load(root, path1, path2)`. Pass an `:on_progress` callback to observe decisions. To use PREME's playtest and invariant checks, pass `policy_mod: PremeAgents.Policy` and `policy_ctx: PremeAgents.Policy.new_ctx()` to `Preme.Playtest.Runner.play_game/3`. The [integration tests](test/headless_test.exs) give a complete example.
+- For local cards, replace the first line with `{:ok, {a, b, setup}} = PremeAgents.load(root, path1, path2)`.
+- Pass an `:on_progress` callback to observe decisions as they happen.
+- To run these players inside PREME's own playtest and invariant checker, pass `policy_mod: PremeAgents.Policy` and `policy_ctx: PremeAgents.Policy.new_ctx()` to `Preme.Playtest.Runner.play_game/3` (do not log `policy_ctx` directly, as it can hold API credentials). See [test/headless_test.exs](test/headless_test.exs) for a complete example.
 
-## Watch and test
+### Watch recordings and run tests
 
-Point PREME TV's `PREME_TV_REPLAYS_DIR` at an absolute directory containing trusted recordings. The player uses the existing TV catalog and art for recognized cards. Replays may contain private hands, prompts, provider output and imported card text. Keep generated games and card data local. Only load trusted replay files because decoding restores Elixir terms, including atoms.
+To watch saved `.json.gz` games in PREME TV, point `PREME_TV_REPLAYS_DIR` at an absolute directory containing trusted recordings; the viewer uses its existing catalog and art for recognized cards. Replays can contain private hands, prompts, provider output, and imported card text, so keep generated games and card data local. **Only load trusted replay files**, because decoding restores Elixir terms including atoms.
+
+Run formatting and the test suite (22 tests across 4 files):
 
 ```sh
 mix format --check-formatted
 mix test --warnings-as-errors
 ```
 
-Tests use synthetic inputs and simulated provider responses. No model keys or card imports are needed.
+Tests use synthetic decks and simulated provider responses, requiring no API keys or card downloads.
 
-## License
+## Where to start
 
-The [MIT License](LICENSE) covers the original code and tests. Third-party card data, artwork, rules, and hosted services remain subject to their own terms. PREME Agents is an independent project unaffiliated with Wizards of the Coast or Scryfall.
+- [CLI task (`mix preme.play`)](lib/mix/tasks/preme.play.ex) — argument parsing, batch seeding, and summary output.
+- [PremeAgents](lib/preme_agents.ex) and [Recorder](lib/preme_agents/recorder.ex) — top-level API (`load/3`, `play/3`, `record/3`) and game loop.
+- [DecisionClient](lib/preme_agents/decision_client.ex) and [Policy](lib/preme_agents/policy.ex) — Jev, Gemini, and heuristic players plus the `Preme.Playtest.Policy` adapter.
+- [ModelContext](lib/preme_agents/model_context.ex), [ActionDedup](lib/preme_agents/action_dedup.ex), [CoordinatedDecision](lib/preme_agents/coordinated_decision.ex), and [SmartPass](lib/preme_agents/smart_pass.ex) — observation formatting, action deduplication, joint choices, and priority auto-passing.
+- [Replay](lib/preme_agents/replay.ex), [Codec](lib/preme_agents/replay/codec.ex), and [BroadcastProjection](lib/preme_agents/broadcast_projection.ex) — open-hands broadcast views and `.json.gz` replay persistence.
+- [Decks](lib/preme_agents/decks.ex) and [Demo](lib/preme_agents/demo.ex) — local deck parsing/validation and built-in synthetic 60-card decks.
+
+## Unofficial notice, license, and dependencies
+
+PREME Agents is an unofficial, independent project. Wizards of the Coast and Scryfall do not sponsor or endorse it. *Magic: The Gathering* and associated materials belong to their respective owners.
+
+The [MIT License](LICENSE) covers the original code, tests, and documentation in this repository. It grants no rights to third-party card data, artwork, rules, or hosted model services, which remain subject to their own terms.
+
+Mix fetches [preme](https://github.com/PASDSALT/preme) (MIT, pinned at `f0b2a0e`), [yaml_elixir](https://hex.pm/packages/yaml_elixir) (MIT), and its transitive dependency [yamerl](https://hex.pm/packages/yamerl) (BSD 2-Clause) separately. Each dependency carries its own license.
