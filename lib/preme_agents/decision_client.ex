@@ -1108,85 +1108,175 @@ defmodule PremeAgents.DecisionClient do
       proj.active_player_id == proj.viewer_id and
         proj.phase in [:precombat_main, :postcombat_main]
 
-    if own_main? do
-      by_id = StateFormatter.index_objects(proj)
-      hand = get_in(proj, [:players, proj.viewer_id, :hand]) || []
+    opp_end_step? =
+      proj.active_player_id != proj.viewer_id and
+        (proj.step || proj.phase) == :end_step and
+        Map.get(proj, :stack, []) == []
 
-      has_pw_act? =
-        Enum.any?(items, fn
-          {{:activate_ability, oid, _}, _, _} ->
-            :planeswalker in Map.get(Map.get(by_id, oid) || %{}, :types, [])
+    cond do
+      own_main? ->
+        own_main_tactical_cues(items, proj)
 
-          _ ->
-            false
-        end)
+      opp_end_step? ->
+        opp_end_step_tactical_cues(items, proj)
 
-      has_unequipped_or_free? =
-        Enum.any?(items, fn
-          {_act, api, _} ->
-            String.contains?(api, "[currently unequipped]")
+      true ->
+        ""
+    end
+  end
 
-          _ ->
-            false
-        end) or
-          Enum.any?(items, fn
-            {{:cast_spell, oid, _}, _, _} -> zero_mana_permanent?(Map.get(by_id, oid))
-            {{:cast_spell, oid}, _, _} -> zero_mana_permanent?(Map.get(by_id, oid))
-            _ -> false
-          end)
+  defp opp_end_step_tactical_cues(items, proj) do
+    by_id = StateFormatter.index_objects(proj)
 
-      holding_reactive? =
-        Enum.any?(hand, fn card ->
-          :instant in Map.get(card, :types, []) and
-            Enum.any?(Map.get(card, :abilities, []), fn ab ->
-              d = String.downcase(to_string(Map.get(ab, :text, "")))
-              String.contains?(d, "counter target") or String.contains?(d, "destroy target")
-            end)
-        end)
+    has_end_step_value? =
+      Enum.any?(items, fn
+        {{:cast_spell, oid, _}, _, _} ->
+          end_step_value_spell?(Map.get(by_id, oid))
 
-      has_instant_draw_or_flash? =
-        Enum.any?(items, fn
-          {{:cast_spell, oid, _}, _, _} ->
-            instant_draw_or_flash?(Map.get(by_id, oid))
+        {{:cast_spell, oid}, _, _} ->
+          end_step_value_spell?(Map.get(by_id, oid))
 
-          {{:cast_spell, oid}, _, _} ->
-            instant_draw_or_flash?(Map.get(by_id, oid))
+        {{:activate_ability, oid, ab_id}, _, _} ->
+          end_step_value_ability?(Map.get(by_id, oid), ab_id)
 
-          {{:activate_ability, oid, ab_id}, _, _} ->
-            instant_draw_ability?(Map.get(by_id, oid), ab_id)
+        _ ->
+          false
+      end)
 
-          _ ->
-            false
-        end)
-
-      ""
-      |> then(
-        &if(has_pw_act?,
-          do:
-            &1 <>
-              " Activate planeswalkers on your main phase (card-draw/selection loyalty abilities build strong advantage when the board is stable).",
-          else: &1
-        )
-      )
-      |> then(
-        &if(has_unequipped_or_free?,
-          do:
-            &1 <>
-              " Deploy {0}-cost permanents and equip unequipped Equipment before combat when safe.",
-          else: &1
-        )
-      )
-      |> then(
-        &if(holding_reactive? and has_instant_draw_or_flash?,
-          do:
-            &1 <>
-              " Prefer passing to hold up counters/removal and cast instant-speed draw or flash spells on the opponent's end step.",
-          else: &1
-        )
-      )
+    if has_end_step_value? do
+      " OPPONENT'S END STEP (your lands untap next!): Spend leftover mana NOW on instant-speed draw/cantrips, flash creatures, cycling, or value activations rather than letting mana go to waste."
     else
       ""
     end
+  end
+
+  defp end_step_value_spell?(obj) do
+    instant_draw_or_flash?(obj) or
+      (is_map(obj) and :instant in Map.get(obj, :types, []) and
+         extract_face_burn_damage(
+           Enum.map_join(Map.get(obj, :abilities, []), " ", &to_string(Map.get(&1, :text, "")))
+         ) > 0)
+  end
+
+  defp end_step_value_ability?(obj, ab_id) do
+    instant_draw_ability?(obj, ab_id) or
+      (is_map(obj) and
+         case Enum.find(Map.get(obj, :abilities, []), &(Map.get(&1, :id) == ab_id)) do
+           %{text: t} when is_binary(t) ->
+             d = String.downcase(t)
+
+             (String.contains?(d, "cycling") or String.contains?(d, "create ")) and
+               not String.contains?(d, "only as a sorcery")
+
+           _ ->
+             false
+         end)
+  end
+
+  defp own_main_tactical_cues(items, proj) do
+    by_id = StateFormatter.index_objects(proj)
+    hand = get_in(proj, [:players, proj.viewer_id, :hand]) || []
+
+    has_pw_act? =
+      Enum.any?(items, fn
+        {{:activate_ability, oid, _}, _, _} ->
+          :planeswalker in Map.get(Map.get(by_id, oid) || %{}, :types, [])
+
+        _ ->
+          false
+      end)
+
+    has_unequipped_or_free? =
+      Enum.any?(items, fn
+        {_act, api, _} ->
+          String.contains?(api, "[currently unequipped]")
+
+        _ ->
+          false
+      end) or
+        Enum.any?(items, fn
+          {{:cast_spell, oid, _}, _, _} -> zero_mana_permanent?(Map.get(by_id, oid))
+          {{:cast_spell, oid}, _, _} -> zero_mana_permanent?(Map.get(by_id, oid))
+          _ -> false
+        end)
+
+    holding_reactive? =
+      Enum.any?(hand, fn card ->
+        :instant in Map.get(card, :types, []) and
+          Enum.any?(Map.get(card, :abilities, []), fn ab ->
+            d = String.downcase(to_string(Map.get(ab, :text, "")))
+            String.contains?(d, "counter target") or String.contains?(d, "destroy target")
+          end)
+      end)
+
+    has_instant_draw_or_flash? =
+      Enum.any?(items, fn
+        {{:cast_spell, oid, _}, _, _} ->
+          instant_draw_or_flash?(Map.get(by_id, oid))
+
+        {{:cast_spell, oid}, _, _} ->
+          instant_draw_or_flash?(Map.get(by_id, oid))
+
+        {{:activate_ability, oid, ab_id}, _, _} ->
+          instant_draw_ability?(Map.get(by_id, oid), ab_id)
+
+        _ ->
+          false
+      end)
+
+    land_objs =
+      items
+      |> Enum.flat_map(fn
+        {{:play_land, oid}, _, _} -> [Map.get(by_id, oid)]
+        {{:play_land, oid, _}, _, _} -> [Map.get(by_id, oid)]
+        _ -> []
+      end)
+      |> Enum.reject(&is_nil/1)
+
+    has_tap_and_untapped_lands? =
+      Enum.any?(land_objs, &enters_tapped_land?/1) and
+        Enum.any?(land_objs, &(not enters_tapped_land?(&1)))
+
+    ""
+    |> then(
+      &if(has_tap_and_untapped_lands?,
+        do:
+          &1 <>
+            " Play an untapped land if you need mana to cast a spell this turn; otherwise play an enters-tapped land now while your mana is free.",
+        else: &1
+      )
+    )
+    |> then(
+      &if(has_pw_act?,
+        do:
+          &1 <>
+            " Activate planeswalkers on your main phase (card-draw/selection loyalty abilities build strong advantage when the board is stable).",
+        else: &1
+      )
+    )
+    |> then(
+      &if(has_unequipped_or_free?,
+        do:
+          &1 <>
+            " Deploy {0}-cost permanents and equip unequipped Equipment before combat when safe.",
+        else: &1
+      )
+    )
+    |> then(
+      &if(holding_reactive? and has_instant_draw_or_flash?,
+        do:
+          &1 <>
+            " Prefer passing to hold up counters/removal and cast instant-speed draw or flash spells on the opponent's end step.",
+        else: &1
+      )
+    )
+  end
+
+  defp enters_tapped_land?(obj) do
+    Enum.any?(Map.get(obj, :abilities, []), fn ab ->
+      d = String.downcase(to_string(Map.get(ab, :text, "")))
+      String.contains?(d, "enters tapped") or String.contains?(d, "enters the battlefield tapped")
+    end)
   end
 
   defp zero_mana_permanent?(%{types: types, mana_cost: cost}) when is_map(cost) do
@@ -2926,6 +3016,10 @@ defmodule PremeAgents.DecisionClient do
           p_pass = Map.get(probs, raw_key) || 0.0
           stack_nonempty? = Map.get(proj, :stack, []) != []
 
+          opp_end_step? =
+            proj.active_player_id != proj.viewer_id and
+              (proj.step || proj.phase) == :end_step
+
           non_pass =
             indexed
             |> Enum.filter(fn {_k, val, _api, _pretty} -> val != :pass_priority end)
@@ -2936,11 +3030,16 @@ defmodule PremeAgents.DecisionClient do
           case Enum.max_by(non_pass, &elem(&1, 2), fn -> {nil, nil, 0.0} end) do
             {best_k, best_val, best_p} when is_binary(best_k) and p_pass > 0.0 ->
               override? =
-                if stack_nonempty? do
-                  p_pass < 0.50 and non_pass_sum > p_pass and best_p >= 0.18
-                else
-                  p_pass <= 0.42 and non_pass_sum > p_pass and best_p >= 0.25 and
-                    not own_main_cantrip_while_reactive?(best_val, proj)
+                cond do
+                  stack_nonempty? ->
+                    p_pass < 0.50 and non_pass_sum > p_pass and best_p >= 0.18
+
+                  opp_end_step? ->
+                    p_pass < 0.50 and non_pass_sum > p_pass and best_p >= 0.22
+
+                  true ->
+                    p_pass <= 0.42 and non_pass_sum > p_pass and best_p >= 0.25 and
+                      not own_main_cantrip_while_reactive?(best_val, proj)
                 end
 
               if override?, do: best_k, else: raw_key

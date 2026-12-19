@@ -2194,5 +2194,77 @@ defmodule PremeAgents.ModelEnhancementsTest do
              [:pass_priority, {:cast_spell, 1028, %{}}],
              empty_opp_hand
            ) == [:pass_priority]
+
+    # 5. Opponent end-step mana utilization cue & tapland/untapped land sequencing cue
+    opt =
+      card(1029, "Opt",
+        zone: :hand,
+        types: [:instant],
+        abilities: [%{id: 1, text: "Scry 1. Draw a card."}]
+      )
+
+    tapland =
+      card(1030, "Dismal Backwater",
+        zone: :hand,
+        types: [:land],
+        abilities: [
+          %{id: 1, text: "Dismal Backwater enters tapped."},
+          %{id: 2, text: "{T}: Add {U} or {B}."}
+        ]
+      )
+
+    island =
+      card(1031, "Island",
+        zone: :hand,
+        types: [:land],
+        subtypes: ["Island"],
+        abilities: [%{id: 1, text: "{T}: Add {U}."}]
+      )
+
+    test_pid = self()
+
+    capture_http = fn _url, _headers, body ->
+      payload = JSON.decode!(body)
+      send(test_pid, {:captured_payload, payload})
+      {qkey, %{"criteria" => crit}} = Enum.at(payload["questions"], 0)
+      first = crit |> Map.keys() |> Enum.sort() |> hd()
+
+      {:ok,
+       {200, [],
+        JSON.encode!(%{
+          "usage" => %{"input_tokens" => 50},
+          "answers" => %{qkey => %{"choice" => first, "probabilities" => %{first => 1.0}}}
+        })}}
+    end
+
+    ctx = DecisionClient.new_ctx(backend: :jev, api_key: "test", http_fun: capture_http)
+
+    opp_end_proj =
+      base_proj(%{active_player_id: "seat2", phase: :ending, step: :end_step, stack: []})
+      |> put_in([:players, "seat1", :hand], [opt])
+
+    DecisionClient.choose_action(
+      opp_end_proj,
+      [:pass_priority, {:cast_spell, 1029, %{}}],
+      [],
+      ctx
+    )
+
+    assert_received {:captured_payload, end_payload}
+    assert end_payload["questions"]["action"]["instructions"] =~ "OPPONENT'S END STEP"
+
+    tap_proj =
+      base_proj(%{active_player_id: "seat1", phase: :precombat_main, step: :precombat_main})
+      |> put_in([:players, "seat1", :hand], [tapland, island])
+
+    DecisionClient.choose_action(
+      tap_proj,
+      [:pass_priority, {:play_land, 1030}, {:play_land, 1031}],
+      [],
+      ctx
+    )
+
+    assert_received {:captured_payload, tap_payload}
+    assert tap_payload["questions"]["action"]["instructions"] =~ "enters-tapped land"
   end
 end
