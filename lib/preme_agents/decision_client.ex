@@ -876,6 +876,11 @@ defmodule PremeAgents.DecisionClient do
     else
       items = Enum.map(min_x..max_x, &{&1, "X = #{&1}", "X = #{&1}"})
 
+      x_counter_hint =
+        if Map.get(ctx, :tactical_hints?, true),
+          do: soft_x_counter_hint(proj, opts, max_x),
+          else: ""
+
       qspec = %{
         proj: proj,
         input: input,
@@ -883,7 +888,8 @@ defmodule PremeAgents.DecisionClient do
         kind: :choose_x,
         question: Map.get(prompt, :message) || "Choose value for X",
         instructions:
-          "What value of X should you choose? You have #{avail} total mana available#{cost_note}, so maximum affordable X is #{max_x}."
+          "What value of X should you choose? You have #{avail} total mana available#{cost_note}, so maximum affordable X is #{max_x}." <>
+            x_counter_hint
       }
 
       ask_choice(qspec, items, ctx, fallback)
@@ -978,6 +984,10 @@ defmodule PremeAgents.DecisionClient do
     me = proj.viewer_id
     opp_id = Enum.find(Map.get(proj, :turn_order, []), &(&1 != me))
     opp_life = if opp_id, do: get_in(proj, [:players, opp_id, :life]), else: nil
+
+    opp_untapped =
+      if opp_id, do: StateFormatter.count_untapped_mana_sources(proj, opp_id), else: nil
+
     by_id = StateFormatter.index_objects(proj)
 
     Enum.map(items, fn {act, api, pretty} ->
@@ -985,9 +995,85 @@ defmodule PremeAgents.DecisionClient do
         ""
         |> then(&maybe_tag_lethal_burn(&1, act, by_id, opp_life))
         |> then(&maybe_tag_unequipped_equip(&1, act, by_id))
+        |> then(&maybe_tag_soft_counterspell(&1, act, by_id, opp_untapped))
+        |> then(&maybe_tag_free_zero_permanent(&1, act, by_id))
 
       {act, api <> extra, pretty}
     end)
+  end
+
+  defp maybe_tag_soft_counterspell(acc, {:cast_spell, oid, _opts}, by_id, opp_untapped),
+    do: tag_soft_counter_obj(acc, Map.get(by_id, oid), opp_untapped)
+
+  defp maybe_tag_soft_counterspell(acc, {:cast_spell, oid}, by_id, opp_untapped),
+    do: tag_soft_counter_obj(acc, Map.get(by_id, oid), opp_untapped)
+
+  defp maybe_tag_soft_counterspell(acc, _act, _by_id, _opp_untapped), do: acc
+
+  defp tag_soft_counter_obj(acc, %{abilities: abs}, opp_untapped)
+       when is_list(abs) and is_integer(opp_untapped) do
+    text = abs |> Enum.map_join(" ", &to_string(Map.get(&1, :text, ""))) |> String.downcase()
+
+    case Regex.run(~r/counter target .*? unless its controller pays \{(\d+)\}/, text) do
+      [_, tax_str] ->
+        case Integer.parse(tax_str) do
+          {tax, ""} when opp_untapped >= tax ->
+            acc <> " [NOTE: opp has #{opp_untapped} untapped mana and CAN pay {#{tax}}]"
+
+          {tax, ""} ->
+            acc <>
+              " [HARD COUNTER — opp only has #{opp_untapped} untapped mana, CANNOT pay {#{tax}}!]"
+
+          _ ->
+            acc
+        end
+
+      _ ->
+        acc
+    end
+  end
+
+  defp tag_soft_counter_obj(acc, _obj, _opp_untapped), do: acc
+
+  defp maybe_tag_free_zero_permanent(acc, {:cast_spell, oid, opts}, by_id) do
+    if Map.get(opts || %{}, :using) in [nil, :normal] and
+         zero_mana_permanent?(Map.get(by_id, oid)),
+       do: acc <> " [FREE 0-mana play]",
+       else: acc
+  end
+
+  defp maybe_tag_free_zero_permanent(acc, {:cast_spell, oid}, by_id) do
+    if zero_mana_permanent?(Map.get(by_id, oid)), do: acc <> " [FREE 0-mana play]", else: acc
+  end
+
+  defp maybe_tag_free_zero_permanent(acc, _act, _by_id), do: acc
+
+  defp soft_x_counter_hint(proj, opts, max_x) do
+    obj = find_choose_x_source(proj, opts)
+
+    text =
+      if is_map(obj) do
+        obj
+        |> Map.get(:abilities, [])
+        |> Enum.map_join(" ", &to_string(Map.get(&1, :text, "")))
+        |> String.downcase()
+      else
+        ""
+      end
+
+    if String.contains?(text, "counter target") and String.contains?(text, "pays {x}") do
+      opp_id = Enum.find(Map.get(proj, :turn_order, []), &(&1 != proj.viewer_id))
+      opp_u = if opp_id, do: StateFormatter.count_untapped_mana_sources(proj, opp_id), else: 0
+      needed = opp_u + 1
+
+      if needed <= max_x do
+        " Opponent has #{opp_u} untapped mana — choosing X = #{needed} guarantees countering their spell!"
+      else
+        " Opponent has #{opp_u} untapped mana — even max X = #{max_x} can be paid by opponent."
+      end
+    else
+      ""
+    end
   end
 
   defp maybe_tag_lethal_burn(acc, {:cast_spell, oid, _opts}, by_id, opp_life),
@@ -2360,11 +2446,13 @@ defmodule PremeAgents.DecisionClient do
             {[only], nil, ctx}
 
           many ->
+            tactical? = Map.get(ctx, :tactical_hints?, true)
+
             items =
               many
               |> Enum.take(@max_choice_options)
               |> Enum.map(fn {tgt, n} ->
-                {tgt, describe_target_with_count(tgt, n, proj, untap_ctx?),
+                {tgt, describe_target_with_count(tgt, n, proj, untap_ctx?, tactical?),
                  pretty_target(tgt, proj)}
               end)
 
@@ -2460,27 +2548,120 @@ defmodule PremeAgents.DecisionClient do
     "Choose the best target (#{desc}). Kill, bounce, counter, or burn OPPONENT threats or the OPPONENT; buff or protect YOUR own creatures. Never target YOURSELF (YOU) or YOUR own creatures with damage, removal, bounce, or counterspells unless there is a specific synergy."
   end
 
-  defp describe_target_with_count(tgt, n, proj, untap_ctx?) do
+  defp describe_target_with_count(tgt, n, proj, untap_ctx?, tactical? \\ false) do
     base = describe_target(tgt, proj)
 
     base =
-      if untap_ctx? do
-        case tgt do
-          {:object, oid} ->
-            case StateFormatter.find_object(proj, oid) do
-              %{tapped?: false} -> base <> " [ALREADY UNTAPPED]"
-              _ -> base
-            end
+      cond do
+        untap_ctx? ->
+          case tgt do
+            {:object, oid} ->
+              case StateFormatter.find_object(proj, oid) do
+                %{tapped?: false} -> base <> " [ALREADY UNTAPPED]"
+                _ -> base
+              end
 
-          _ ->
-            base
-        end
-      else
-        base
+            _ ->
+              base
+          end
+
+        tactical? ->
+          base <> target_effect_outcome_tag(tgt, proj)
+
+        true ->
+          base
       end
 
     if n > 1, do: "#{base} (#{n} identical copies)", else: base
   end
+
+  defp target_effect_outcome_tag(tgt, proj) do
+    case Map.get(proj, :stack, []) do
+      [top | _] ->
+        info = Map.get(top, :stack_info, %{})
+
+        text =
+          String.downcase(
+            to_string(
+              Map.get(info, :rules_text) || Map.get(info, :text) ||
+                Enum.map_join(
+                  Map.get(top, :abilities, []),
+                  " ",
+                  &to_string(Map.get(&1, :text, ""))
+                )
+            )
+          )
+
+        cond do
+          match = Regex.run(~r/gets -\d+\/-(\d+)/, text) ->
+            [_, minus_t_str] = match
+            {mt, _} = Integer.parse(minus_t_str)
+            format_minus_toughness_target_tag(tgt, proj, mt)
+
+          match = Regex.run(~r/deals (\d+) damage/, text) ->
+            [_, dmg_str] = match
+            {dmg, _} = Integer.parse(dmg_str)
+            format_damage_target_tag(tgt, proj, dmg)
+
+          true ->
+            ""
+        end
+
+      _ ->
+        ""
+    end
+  end
+
+  defp format_minus_toughness_target_tag({:object, oid}, proj, mt) when mt > 0 do
+    case StateFormatter.find_object(proj, oid) do
+      %{toughness: t} = obj when is_integer(t) ->
+        rem_t = max(t - Map.get(obj, :damage_marked, 0), 0)
+
+        if rem_t <= mt,
+          do: " [KILLS IT!]",
+          else: " [does NOT kill — survives at #{rem_t - mt} toughness]"
+
+      _ ->
+        ""
+    end
+  end
+
+  defp format_minus_toughness_target_tag(_, _, _), do: ""
+
+  defp format_damage_target_tag({:player, pid}, proj, dmg) when dmg > 0 do
+    if pid != proj.viewer_id do
+      life = get_in(proj, [:players, pid, :life])
+
+      if is_integer(life) and life > 0 and dmg >= life,
+        do: " [LETHAL — WINS THE GAME!]",
+        else: ""
+    else
+      ""
+    end
+  end
+
+  defp format_damage_target_tag({:object, oid}, proj, dmg) when dmg > 0 do
+    case StateFormatter.find_object(proj, oid) do
+      %{toughness: t} = obj when is_integer(t) ->
+        rem_t = max(t - Map.get(obj, :damage_marked, 0), 0)
+
+        cond do
+          :indestructible in Map.get(obj, :keywords, []) ->
+            " [indestructible — survives damage]"
+
+          rem_t <= dmg ->
+            " [KILLS IT!]"
+
+          true ->
+            " [does NOT kill — survives with #{dmg} dmg]"
+        end
+
+      _ ->
+        ""
+    end
+  end
+
+  defp format_damage_target_tag(_, _, _), do: ""
 
   defp answer_sequential_targets(proj, input, legal, count, desc, untap_ctx?, ctx, fallback) do
     init = {:ok, [], [], legal, [], %{latency_ms: 0, input_tokens: 0, prompt_requests: []}, ctx}
@@ -3043,6 +3224,39 @@ defmodule PremeAgents.DecisionClient do
                 end
 
               if override?, do: best_k, else: raw_key
+
+            _ ->
+              raw_key
+          end
+
+        _ ->
+          raw_key
+      end
+    else
+      raw_key
+    end
+  end
+
+  defp maybe_resolve_pass_vote_split(raw_key, kind, indexed, by_key, probs, ctx, _proj)
+       when kind in [:attackers, :blockers] and is_map(probs) do
+    if Map.get(ctx, :anti_vote_split?, true) and (ctx.temperature || 0.0) <= 0.0 do
+      case Map.get(by_key, raw_key) do
+        {val, _} when is_map(val) and map_size(val) == 0 ->
+          p_passive = Map.get(probs, raw_key) || 0.0
+          min_best = if kind == :attackers, do: 0.22, else: 0.20
+
+          active =
+            indexed
+            |> Enum.filter(fn {_k, v, _api, _p} -> is_map(v) and map_size(v) > 0 end)
+            |> Enum.map(fn {k, _v, _api, _p} -> {k, Map.get(probs, k) || 0.0} end)
+
+          active_sum = Enum.reduce(active, 0.0, fn {_k, p}, acc -> acc + p end)
+
+          case Enum.max_by(active, &elem(&1, 1), fn -> {nil, 0.0} end) do
+            {best_k, best_p}
+            when is_binary(best_k) and p_passive > 0.0 and p_passive < 0.45 and
+                   active_sum > 0.55 and best_p >= min_best ->
+              best_k
 
             _ ->
               raw_key

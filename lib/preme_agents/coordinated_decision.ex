@@ -1100,7 +1100,7 @@ defmodule PremeAgents.CoordinatedDecision do
       chosen_ids
       |> Enum.map(&Map.get(by_id, &1))
       |> Enum.filter(fn atk ->
-        atk != nil and not Enum.any?(ctx.opp_untapped_blockers, &legal_block?(&1, atk))
+        atk != nil and attacker_unblockable_now?(atk, ctx.opp_untapped_blockers)
       end)
       |> Enum.reduce(0, fn atk, acc -> acc + unblocked_combat_damage(atk) end)
 
@@ -1117,8 +1117,39 @@ defmodule PremeAgents.CoordinatedDecision do
         " — CAUTION: leaves you open to lethal crackback at #{ctx.my_life} life"
 
       true ->
-        ""
+        evasive_note =
+          if unblockable_pwr > 0 and ctx.opp_untapped_blockers != [],
+            do: " [#{unblockable_pwr} guaranteed evasive dmg]",
+            else: ""
+
+        eaten_names =
+          chosen_ids
+          |> Enum.map(&Map.get(by_id, &1))
+          |> Enum.filter(fn atk ->
+            atk != nil and not menace?(atk) and
+              eaten_free_by_untapped_blocker?(atk, ctx.opp_untapped_blockers)
+          end)
+          |> Enum.map(&short_creature_name(&1, &1.object_id))
+          |> Enum.uniq()
+
+        eaten_note =
+          if eaten_names != [],
+            do: " [CAUTION: #{Enum.join(eaten_names, ", ")} eaten free by untapped blocker]",
+            else: ""
+
+        evasive_note <> eaten_note
     end
+  end
+
+  defp attacker_unblockable_now?(atk, opp_blockers) do
+    legal_cnt = Enum.count(opp_blockers, &legal_block?(&1, atk))
+    if menace?(atk), do: legal_cnt < 2, else: legal_cnt == 0
+  end
+
+  defp eaten_free_by_untapped_blocker?(atk, opp_blockers) do
+    Enum.any?(opp_blockers, fn blk ->
+      legal_block?(blk, atk) and simulate_combat_outcome(atk, [blk]) == {true, 0}
+    end)
   end
 
   defp crackback_lethal_warning?(chosen_ids, by_id, ctx) do

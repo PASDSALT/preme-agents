@@ -2267,4 +2267,222 @@ defmodule PremeAgents.ModelEnhancementsTest do
     assert_received {:captured_payload, tap_payload}
     assert tap_payload["questions"]["action"]["instructions"] =~ "enters-tapped land"
   end
+
+  test "Iteration 8: attacker free-eat/evasive annotations, target kill/lethal math, soft counterspell open-mana math, and combat anti-vote-splitting" do
+    # 1. Attacker plan flags free eat vs untapped larger blocker and guaranteed evasive damage
+    bear =
+      card(1040, "Grizzly Bears",
+        zone: :battlefield,
+        controller_id: "seat1",
+        types: [:creature],
+        power: 2,
+        toughness: 2
+      )
+
+    flyer =
+      card(1041, "Mantis Rider",
+        zone: :battlefield,
+        controller_id: "seat1",
+        types: [:creature],
+        power: 3,
+        toughness: 3,
+        keywords: [:flying, :vigilance]
+      )
+
+    opp_rhino =
+      card(1042, "Siege Rhino",
+        zone: :battlefield,
+        controller_id: "seat2",
+        types: [:creature],
+        power: 4,
+        toughness: 5
+      )
+
+    {:joint, atk_items} =
+      CoordinatedDecision.plan_attackers(
+        base_proj(%{battlefield: [bear, flyer, opp_rhino]}),
+        [1040, 1041],
+        [{:player, "seat2"}],
+        fn _, _ -> "seat2" end,
+        tactical_hints?: true
+      )
+
+    assert Enum.any?(atk_items, fn {_a, api, _p} -> api =~ "3 guaranteed evasive dmg" end)
+    assert Enum.any?(atk_items, fn {_a, api, _p} -> api =~ "Grizzly Bears eaten free" end)
+
+    # 2. Soft counterspell (Force Spike / Mana Leak) tags whether opponent can pay
+    spike =
+      card(1043, "Force Spike",
+        zone: :hand,
+        types: [:instant],
+        mana_cost: %{U: 1},
+        abilities: [%{id: 1, text: "Counter target spell unless its controller pays {1}."}]
+      )
+
+    opp_spell = %{
+      object_id: 1044,
+      name: "Soltari Monk",
+      controller_id: "seat2",
+      kind: :spell,
+      stack_info: %{kind: :spell},
+      abilities: []
+    }
+
+    opp_plains =
+      card(1045, "Plains",
+        zone: :battlefield,
+        controller_id: "seat2",
+        types: [:land],
+        subtypes: ["Plains"],
+        tapped?: false,
+        abilities: [%{id: 1, text: "{T}: Add {W}."}]
+      )
+
+    test_pid = self()
+
+    cap_http = fn _url, _headers, body ->
+      payload = JSON.decode!(body)
+      send(test_pid, {:v8_payload, payload})
+      {qkey, %{"criteria" => crit}} = Enum.at(payload["questions"], 0)
+      first = crit |> Map.keys() |> Enum.sort() |> hd()
+
+      {:ok,
+       {200, [],
+        JSON.encode!(%{
+          "usage" => %{"input_tokens" => 50},
+          "answers" => %{qkey => %{"choice" => first, "probabilities" => %{first => 1.0}}}
+        })}}
+    end
+
+    ctx = DecisionClient.new_ctx(backend: :jev, api_key: "test", http_fun: cap_http)
+
+    # Opponent tapped out -> HARD COUNTER!
+    proj_tapped =
+      base_proj(%{battlefield: [%{opp_plains | tapped?: true}], stack: [opp_spell]})
+      |> put_in([:players, "seat1", :hand], [spike])
+
+    DecisionClient.choose_action(
+      proj_tapped,
+      [:pass_priority, {:cast_spell, 1043, %{}}],
+      [],
+      ctx
+    )
+
+    assert_received {:v8_payload, p_hard}
+
+    assert Enum.any?(
+             Map.values(p_hard["questions"]["action"]["criteria"]),
+             &(&1 =~ "HARD COUNTER")
+           )
+
+    # Opponent has 1 untapped Plains -> CAN pay {1}
+    proj_open =
+      base_proj(%{battlefield: [opp_plains], stack: [opp_spell]})
+      |> put_in([:players, "seat1", :hand], [spike])
+
+    DecisionClient.choose_action(
+      proj_open,
+      [:pass_priority, {:cast_spell, 1043, %{}}],
+      [],
+      ctx
+    )
+
+    assert_received {:v8_payload, p_open}
+
+    assert Enum.any?(
+             Map.values(p_open["questions"]["action"]["criteria"]),
+             &(&1 =~ "CAN pay {1}")
+           )
+
+    # 3. Target kill/lethal math on Lightning Bolt (3 dmg)
+    bolt_stk = %{
+      object_id: 1046,
+      name: "Lightning Bolt",
+      controller_id: "seat1",
+      kind: :spell,
+      stack_info: %{kind: :spell, rules_text: "Lightning Bolt deals 3 damage to any target."},
+      abilities: []
+    }
+
+    opp_gob =
+      card(1047, "Goblin Guide",
+        zone: :battlefield,
+        controller_id: "seat2",
+        types: [:creature],
+        power: 2,
+        toughness: 2
+      )
+
+    bolt_proj =
+      base_proj(%{battlefield: [opp_rhino, opp_gob], stack: [bolt_stk]})
+      |> put_in([:players, "seat2", :life], 3)
+
+    DecisionClient.answer_prompt(
+      bolt_proj,
+      %{
+        kind: :choose_targets,
+        message: "Choose target",
+        options: %{
+          legal_targets: [{:object, 1042}, {:object, 1047}, {:player, "seat2"}],
+          min_targets: 1,
+          max_targets: 1
+        }
+      },
+      [],
+      ctx
+    )
+
+    assert_received {:v8_payload, p_tgt}
+    tgt_vals = Map.values(p_tgt["questions"]["target"]["criteria"])
+    assert Enum.any?(tgt_vals, &(&1 =~ "Goblin Guide" and &1 =~ "KILLS IT!"))
+    assert Enum.any?(tgt_vals, &(&1 =~ "Siege Rhino" and &1 =~ "does NOT kill"))
+    assert Enum.any?(tgt_vals, &(&1 =~ "seat2" and &1 =~ "LETHAL — WINS THE GAME!"))
+
+    # 4. Combat anti-vote-splitting overrides "Hold back all" at 0.42 vs 0.58 split attacks
+    atk_split_http = fn _url, _headers, body ->
+      payload = JSON.decode!(body)
+      {qkey, %{"criteria" => crit}} = Enum.at(payload["questions"], 0)
+
+      probs =
+        Map.new(crit, fn {k, d} ->
+          cond do
+            d =~ "Do not attack" -> {k, 0.42}
+            d =~ "5 total power" -> {k, 0.28}
+            d =~ "Mantis Rider" -> {k, 0.18}
+            true -> {k, 0.12}
+          end
+        end)
+
+      {hold_k, _} = Enum.find(crit, fn {_k, d} -> d =~ "Do not attack" end)
+
+      {:ok,
+       {200, [],
+        JSON.encode!(%{
+          "usage" => %{"input_tokens" => 60},
+          "answers" => %{qkey => %{"choice" => hold_k, "probabilities" => probs}}
+        })}}
+    end
+
+    ctx_atk =
+      DecisionClient.new_ctx(
+        backend: :jev,
+        api_key: "test",
+        http_fun: atk_split_http,
+        anti_vote_split?: true
+      )
+
+    {atk_ans, _tr, _} =
+      DecisionClient.answer_prompt(
+        base_proj(%{battlefield: [bear, flyer]}),
+        %{
+          kind: :declare_attackers,
+          message: "Declare attackers",
+          options: %{candidates: [1040, 1041], valid_targets: [{:player, "seat2"}]}
+        },
+        [],
+        ctx_atk
+      )
+
+    assert map_size(atk_ans) == 2
+  end
 end
