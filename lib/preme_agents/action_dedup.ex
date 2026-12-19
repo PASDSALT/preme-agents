@@ -12,12 +12,21 @@ defmodule PremeAgents.ActionDedup do
   alias Preme.Playtest.StateFormatter
   alias PremeAgents.ModelContext
 
+  @max_action_ability_len 360
+
   @doc """
-  Removes redundant self-animation activations on lands that are already
-  creatures or already have the exact same animation ability on the stack
-  (e.g. stacking `Blinkmoth Nexus`'s `{1}` animate 3× in a row), and removes
-  no-op Equipment `Equip` activations when the Equipment is already attached
-  to the controller's only creature.
+  Removes strictly dominated / no-op actions from priority choices:
+
+    * Redundant self-animation activations on lands that are already creatures,
+      already have the same animation on the stack, are tapped with no sacrifice
+      outlet, or on the opponent's empty-stack main/end steps.
+    * No-op Equipment `Equip` activations when already attached to the
+      controller's only creature.
+    * Nonbasic land destruction (`Wasteland`, `Tectonic Edge`) when the
+      opponent controls zero nonbasic lands.
+    * Pure counterspells when there is no opponent spell on the stack.
+    * Temporary combat-only pump/regenerate activations on the opponent's
+      empty-stack main/end steps.
 
   Preserves any ability that mentions `whenever`, `target`, `counter`, `draw`,
   `damage`, or `life` so multi-trigger/targeted/value abilities are never pruned.
@@ -26,11 +35,15 @@ defmodule PremeAgents.ActionDedup do
   def prune_redundant_actions(actions, proj) when is_list(actions) and is_map(proj) do
     bf = Map.get(proj, :battlefield, [])
     bf_by_id = Map.new(bf, &{&1.object_id, &1})
+    all_by_id = StateFormatter.index_objects(proj)
     stack_abilities = pending_stack_abilities(proj)
 
     Enum.reject(actions, fn act ->
-      redundant_manland_animation?(act, bf_by_id, stack_abilities) or
-        redundant_equipment_reequip?(act, bf_by_id, bf)
+      redundant_manland_animation?(act, bf_by_id, stack_abilities, proj) or
+        redundant_equipment_reequip?(act, bf_by_id, bf) or
+        pointless_nonbasic_land_destruction?(act, bf_by_id, bf) or
+        pointless_self_counterspell?(act, all_by_id, proj) or
+        pointless_opp_main_combat_ability?(act, bf_by_id, proj)
     end)
   end
 
@@ -63,8 +76,9 @@ defmodule PremeAgents.ActionDedup do
   end
 
   @doc """
-  Returns total available mana for `pid`: untapped mana sources plus mana
-  currently floating in `pid`'s mana pool.
+  Returns total available mana for `pid`: untapped mana sources (accounting for
+  multi-mana tribal producers like `Elvish Archdruid` and `Heritage Druid`),
+  sacrifice mana potential (like `Skirk Prospector`), and floating mana pool.
   """
   @spec total_available_mana(map(), String.t()) :: non_neg_integer()
   def total_available_mana(proj, pid) when is_map(proj) and (is_binary(pid) or is_atom(pid)) do
@@ -78,7 +92,21 @@ defmodule PremeAgents.ActionDedup do
         _ -> 0
       end
 
-    sources + pool_total
+    profile = ModelContext.analyze_mana_sources(proj, pid)
+    sac_extra = estimate_sac_mana_upper_bound(proj, pid, profile.sac)
+    rich_total = profile.regular_total + Map.get(profile, :bonus_total, 0) + sac_extra
+
+    max(sources + pool_total, rich_total)
+  end
+
+  defp estimate_sac_mana_upper_bound(_proj, _pid, []), do: 0
+
+  defp estimate_sac_mana_upper_bound(proj, pid, _sac) do
+    proj
+    |> Map.get(:battlefield, [])
+    |> Enum.count(fn obj ->
+      obj.controller_id == pid and :creature in Map.get(obj, :types, [])
+    end)
   end
 
   @doc """
@@ -113,7 +141,7 @@ defmodule PremeAgents.ActionDedup do
     |> Enum.reverse()
     |> Enum.map(fn key ->
       {rep, count} = Map.fetch!(groups, key)
-      base_api = StateFormatter.describe_legal_action(rep, proj)
+      base_api = describe_action_rich(rep, proj, by_id)
 
       api_desc =
         base_api
@@ -122,6 +150,110 @@ defmodule PremeAgents.ActionDedup do
 
       pretty = pretty_fun.(rep, proj)
       {rep, api_desc, pretty}
+    end)
+  end
+
+  @doc """
+  Deduplicates functionally identical `{:object, oid}` targets (while keeping
+  `{:player, pid}` targets and distinct permanents separate), returning
+  `{representative_target, count}` pairs in first-seen order.
+  """
+  @spec dedup_targets([term()], map()) :: [{term(), pos_integer()}]
+  def dedup_targets(targets, proj) when is_list(targets) do
+    by_id = StateFormatter.index_objects(proj)
+    attached_map = attachments_by_host(proj)
+
+    {groups, order_rev} =
+      Enum.reduce(targets, {%{}, []}, fn tgt, {acc, order} ->
+        key = target_equivalence_key(tgt, by_id, attached_map)
+
+        if Map.has_key?(acc, key) do
+          {Map.update!(acc, key, fn {rep, n} -> {rep, n + 1} end), order}
+        else
+          {Map.put(acc, key, {tgt, 1}), [key | order]}
+        end
+      end)
+
+    order_rev
+    |> Enum.reverse()
+    |> Enum.map(&Map.fetch!(groups, &1))
+  end
+
+  defp target_equivalence_key({:player, pid}, _by_id, _att), do: {:player, pid}
+
+  defp target_equivalence_key({:object, oid}, by_id, att) when is_integer(oid),
+    do: {:object, object_equivalence_key(Map.get(by_id, oid), oid, att)}
+
+  defp target_equivalence_key(other, _by_id, _att), do: {:other, other}
+
+  defp describe_action_rich({:activate_ability, oid, ab_id}, _proj, by_id) do
+    obj = Map.get(by_id, oid)
+    name = (obj && obj.name) || "##{oid}"
+    ab_text = find_full_ability_text(obj, ab_id)
+    "Activate #{name} [##{oid}]: #{ab_text}"
+  end
+
+  defp describe_action_rich({:cast_spell, oid, opts} = act, proj, by_id) when is_map(opts) do
+    obj = Map.get(by_id, oid)
+    using = Map.get(opts, :using) || Map.get(opts, :method) || :normal
+
+    case {using, obj} do
+      {:morph, %{name: name} = o} ->
+        morph_note = extract_matching_ability(o, "morph")
+        extra = if morph_note != "", do: " (#{morph_note})", else: ""
+        "Cast [##{oid}] #{name} FACE-DOWN via Morph for {3} as 2/2 creature#{extra}"
+
+      {:alternative, %{name: name} = o} ->
+        alt_note = extract_matching_ability(o, "rather than pay")
+        extra = if alt_note != "", do: " — #{alt_note}", else: ""
+        "Cast [##{oid}] #{name} via alternative cost (0 mana)#{extra}"
+
+      {:suspend, %{name: name} = o} ->
+        susp_note = extract_matching_ability(o, "suspend")
+        extra = if susp_note != "", do: " — #{susp_note}", else: ""
+        "Suspend [##{oid}] #{name}#{extra}"
+
+      _ ->
+        StateFormatter.describe_legal_action(act, proj)
+    end
+  end
+
+  defp describe_action_rich({:special_action, oid, :turn_face_up, _opts}, _proj, by_id) do
+    case Map.get(by_id, oid) do
+      %{name: name} = obj when is_binary(name) ->
+        morph_note = extract_matching_ability(obj, "morph")
+        stats = if obj.power && obj.toughness, do: " (#{obj.power}/#{obj.toughness})", else: ""
+        extra = if morph_note != "", do: " — #{morph_note}", else: ""
+        "Turn [##{oid}] #{name}#{stats} FACE UP#{extra}"
+
+      _ ->
+        "Turn [##{oid}] face up"
+    end
+  end
+
+  defp describe_action_rich(act, proj, _by_id),
+    do: StateFormatter.describe_legal_action(act, proj)
+
+  defp find_full_ability_text(nil, ab_id), do: inspect(ab_id)
+
+  defp find_full_ability_text(obj, ab_id) do
+    case Enum.find(Map.get(obj, :abilities, []), &(Map.get(&1, :id) == ab_id)) do
+      %{text: text} when is_binary(text) and text != "" ->
+        if String.length(text) > @max_action_ability_len,
+          do: String.slice(text, 0, @max_action_ability_len - 1) <> "…",
+          else: text
+
+      _ ->
+        inspect(ab_id)
+    end
+  end
+
+  defp extract_matching_ability(obj, needle) do
+    obj
+    |> Map.get(:abilities, [])
+    |> Enum.find_value("", fn ab ->
+      text = Map.get(ab, :text) || ""
+      if String.contains?(String.downcase(text), needle), do: text
     end)
   end
 
@@ -355,19 +487,161 @@ defmodule PremeAgents.ActionDedup do
     end)
   end
 
-  defp redundant_manland_animation?({:activate_ability, oid, ab_id}, by_id, stack_abilities) do
+  defp redundant_manland_animation?({:activate_ability, oid, ab_id}, by_id, stack_abilities, proj) do
     case Map.get(by_id, oid) do
       %{zone: :battlefield, types: types} = obj ->
-        :land in types and
-          (:creature in types or MapSet.member?(stack_abilities, {oid, ab_id})) and
-          pure_self_animation?(obj, ab_id)
+        if :land in types and pure_self_animation?(obj, ab_id) do
+          already_active? =
+            :creature in types or MapSet.member?(stack_abilities, {oid, ab_id})
+
+          opp_empty_main_or_end? =
+            Map.get(proj, :stack, []) == [] and
+              Map.get(proj, :active_player_id) != obj.controller_id and
+              Map.get(proj, :phase) in [:precombat_main, :postcombat_main, :ending]
+
+          tapped_useless? =
+            Map.get(obj, :tapped?, false) and
+              (opp_empty_main_or_end? or not becomes_artifact_with_sac_outlet?(obj, ab_id, by_id))
+
+          already_active? or opp_empty_main_or_end? or tapped_useless?
+        else
+          false
+        end
 
       _ ->
         false
     end
   end
 
-  defp redundant_manland_animation?(_action, _by_id, _stack_abilities), do: false
+  defp redundant_manland_animation?(_action, _by_id, _stack_abilities, _proj), do: false
+
+  defp becomes_artifact_with_sac_outlet?(obj, ab_id, by_id) do
+    ab_text =
+      case Enum.find(Map.get(obj, :abilities, []), &(Map.get(&1, :id) == ab_id)) do
+        %{text: t} when is_binary(t) -> String.downcase(t)
+        _ -> ""
+      end
+
+    String.contains?(ab_text, "artifact") and
+      Enum.any?(Map.values(by_id), fn other ->
+        other.controller_id == obj.controller_id and
+          Enum.any?(Map.get(other, :abilities, []), fn ab ->
+            String.contains?(String.downcase(Map.get(ab, :text, "")), "sacrifice an artifact")
+          end)
+      end)
+  end
+
+  defp pointless_nonbasic_land_destruction?({:activate_ability, oid, ab_id}, by_id, bf) do
+    case Map.get(by_id, oid) do
+      %{zone: :battlefield, controller_id: ctrl} = obj ->
+        ab_text =
+          case Enum.find(Map.get(obj, :abilities, []), &(Map.get(&1, :id) == ab_id)) do
+            %{text: t} when is_binary(t) -> String.downcase(t)
+            _ -> ""
+          end
+
+        String.contains?(ab_text, "destroy target nonbasic land") and
+          not Enum.any?(bf, fn perm ->
+            perm.controller_id != ctrl and
+              :land in Map.get(perm, :types, []) and
+              :basic not in Map.get(perm, :supertypes, [])
+          end)
+
+      _ ->
+        false
+    end
+  end
+
+  defp pointless_nonbasic_land_destruction?(_act, _by_id, _bf), do: false
+
+  defp pointless_self_counterspell?({:cast_spell, oid, _opts}, all_by_id, proj) do
+    check_self_counterspell(Map.get(all_by_id, oid), proj)
+  end
+
+  defp pointless_self_counterspell?({:cast_spell, oid}, all_by_id, proj) do
+    check_self_counterspell(Map.get(all_by_id, oid), proj)
+  end
+
+  defp pointless_self_counterspell?(_act, _all_by_id, _proj), do: false
+
+  defp check_self_counterspell(%{controller_id: ctrl} = obj, proj) do
+    pure_counterspell?(obj) and not has_opponent_spell_on_stack?(proj, ctrl)
+  end
+
+  defp check_self_counterspell(%{owner_id: owner} = obj, proj) do
+    pure_counterspell?(obj) and not has_opponent_spell_on_stack?(proj, owner)
+  end
+
+  defp check_self_counterspell(_, _proj), do: false
+
+  defp pure_counterspell?(obj) do
+    abs = Map.get(obj, :abilities, [])
+
+    abs != [] and
+      Enum.any?(abs, fn ab ->
+        down = ab |> Map.get(:text, "") |> String.downcase()
+        String.contains?(down, "counter target") and String.contains?(down, "spell")
+      end) and
+      not Enum.any?(abs, fn ab ->
+        down = ab |> Map.get(:text, "") |> String.downcase()
+
+        String.contains?(down, "choose one") or String.contains?(down, "choose two") or
+          String.contains?(down, "destroy ") or String.contains?(down, "exile ") or
+          String.contains?(down, "deals ") or String.contains?(down, "return target permanent")
+      end)
+  end
+
+  defp has_opponent_spell_on_stack?(proj, caster_id) do
+    proj
+    |> Map.get(:stack, [])
+    |> Enum.any?(fn item ->
+      item.controller_id != caster_id and
+        Map.get(item, :kind) != :ability and
+        get_in(item, [:stack_info, :kind]) not in [:triggered, :activated]
+    end)
+  end
+
+  defp pointless_opp_main_combat_ability?({:activate_ability, oid, ab_id}, by_id, proj) do
+    if Map.get(proj, :stack, []) != [] or
+         Map.get(proj, :phase) not in [:precombat_main, :postcombat_main, :ending] do
+      false
+    else
+      case Map.get(by_id, oid) do
+        %{zone: :battlefield, controller_id: ctrl} = obj ->
+          ctrl != Map.get(proj, :active_player_id) and pure_temp_combat_buff_or_regen?(obj, ab_id)
+
+        _ ->
+          false
+      end
+    end
+  end
+
+  defp pointless_opp_main_combat_ability?(_act, _by_id, _proj), do: false
+
+  defp pure_temp_combat_buff_or_regen?(obj, ab_id) do
+    case Enum.find(Map.get(obj, :abilities, []), &(Map.get(&1, :id) == ab_id)) do
+      %{text: text} when is_binary(text) ->
+        down = String.downcase(text)
+
+        pure_regen? =
+          String.contains?(down, "regenerate ") and
+            not String.contains?(down, "draw") and
+            not String.contains?(down, "damage") and
+            not String.contains?(down, "counter")
+
+        pure_pump? =
+          String.contains?(down, "gets +") and String.contains?(down, "until end of turn") and
+            not Enum.any?(
+              ["draw", "damage", "life", "counter", "destroy", "exile", "sacrifice", "discard"],
+              &String.contains?(down, &1)
+            )
+
+        pure_regen? or pure_pump?
+
+      _ ->
+        false
+    end
+  end
 
   defp pure_self_animation?(obj, ab_id) do
     case Enum.find(Map.get(obj, :abilities, []), &(Map.get(&1, :id) == ab_id)) do

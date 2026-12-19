@@ -436,7 +436,9 @@ defmodule PremeAgents.Recorder do
   end
 
   defp auto_pay_step(state, pid, prompt, frames, logs, events) do
-    case try_auto_pay(state.engine_state, pid) do
+    exclude_oid = manland_self_animation_oid(state)
+
+    case try_auto_pay(state.engine_state, pid, exclude_oid) do
       {:ok, next_gs, raw_events} ->
         {state, frame, step_logs, step_events} = commit_transition(state, next_gs, raw_events)
         {:ok, state, frames ++ [frame], logs ++ step_logs, events ++ step_events}
@@ -445,6 +447,19 @@ defmodule PremeAgents.Recorder do
         maybe_cancel_unpayable_prompt(state, pid, prompt, frames, logs, events)
     end
   end
+
+  defp manland_self_animation_oid(%{
+         last_decision_action: {:activate_ability, oid, _ab_id},
+         projection: proj
+       })
+       when is_integer(oid) do
+    case Enum.find(Map.get(proj, :battlefield, []), &(&1.object_id == oid)) do
+      %{types: types} -> if(:land in types, do: oid, else: nil)
+      _ -> nil
+    end
+  end
+
+  defp manland_self_animation_oid(_state), do: nil
 
   defp maybe_cancel_unpayable_prompt(state, pid, prompt, frames, logs, events) do
     engine_prompt = Map.get(state.engine_state, :pending_prompt)
@@ -476,8 +491,23 @@ defmodule PremeAgents.Recorder do
     %{state | cancelled_actions: MapSet.put(state.cancelled_actions, action)}
   end
 
-  defp try_auto_pay(engine_state, pid) do
-    case PaymentPlanner.auto_pay(engine_state, pid, sources: :auto) do
+  defp try_auto_pay(engine_state, pid, exclude_oid \\ nil)
+
+  defp try_auto_pay(engine_state, pid, exclude_oid) when is_integer(exclude_oid) do
+    filter = fn obj, _chars, _ab -> obj.object_id != exclude_oid end
+
+    case try_auto_pay_with_opts(engine_state, pid, source_filter: filter) do
+      {:ok, _, _} = ok -> ok
+      :error -> try_auto_pay_with_opts(engine_state, pid, [])
+    end
+  end
+
+  defp try_auto_pay(engine_state, pid, _exclude_oid) do
+    try_auto_pay_with_opts(engine_state, pid, [])
+  end
+
+  defp try_auto_pay_with_opts(engine_state, pid, extra_opts) do
+    case PaymentPlanner.auto_pay(engine_state, pid, Keyword.put(extra_opts, :sources, :auto)) do
       {:ok, ns, evs} ->
         {:ok, ns, evs}
 
@@ -485,7 +515,11 @@ defmodule PremeAgents.Recorder do
         {:ok, ns, evs}
 
       {:error, _} ->
-        case PaymentPlanner.auto_pay(engine_state, pid, sources: :all_sources) do
+        case PaymentPlanner.auto_pay(
+               engine_state,
+               pid,
+               Keyword.put(extra_opts, :sources, :all_sources)
+             ) do
           {:ok, ns, evs} -> {:ok, ns, evs}
           {:awaiting_input, _np, _npr, ns, evs} -> {:ok, ns, evs}
           _ -> :error
@@ -660,6 +694,9 @@ defmodule PremeAgents.Recorder do
   end
 
   defp build_decision_ctx(seat_spec, opp_spec, store, opts) do
+    pacers = Keyword.get(opts, :pacers, %{})
+    pacer_pid = Map.get(pacers, seat_spec.backend) || Keyword.get(opts, :pacer_pid)
+
     DecisionClient.new_ctx(
       backend: seat_spec.backend,
       model: seat_spec.model,
@@ -673,6 +710,7 @@ defmodule PremeAgents.Recorder do
       opponent_deck_strategy: ModelContext.deck_strategy(opp_spec.deck),
       card_store: store,
       temperature: Keyword.get(opts, :temperature, 0.0),
+      pacer_pid: pacer_pid,
       http_fun: Keyword.get(opts, :http_fun)
     )
   end

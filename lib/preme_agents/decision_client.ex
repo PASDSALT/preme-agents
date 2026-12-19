@@ -207,6 +207,17 @@ defmodule PremeAgents.DecisionClient do
 
       {chosen, trace, next_ctx}
     else
+      land_hint =
+        if proj.active_player_id == proj.viewer_id and
+             proj.phase in [:precombat_main, :postcombat_main] and
+             Enum.any?(items, fn {act, _, _} ->
+               match?({:play_land, _}, act) or match?({:play_land, _, _}, act)
+             end) do
+          " You still have your FREE land drop available this turn — playing a land is almost always right."
+        else
+          ""
+        end
+
       qspec = %{
         proj: proj,
         input: ModelContext.format_view(proj, ctx, recent_events),
@@ -218,7 +229,8 @@ defmodule PremeAgents.DecisionClient do
             "Which legal action should you take right now? Prefer playing lands and casting threats on your main phase; " <>
             "cast removal, burn, counterspells, or use pinging abilities when they kill a threat (including damaged creatures), counter an important spell, deal lethal, or pressure the opponent's life total in an aggressive/burn deck; " <>
             "do not cast board wipes when you control the only creatures or are already ahead on board, and do not tap painlands for colored mana if the life loss kills you; " <>
-            "otherwise pass priority rather than wasting reactive instants with no good target."
+            "otherwise pass priority rather than wasting reactive instants with no good target." <>
+            land_hint
       }
 
       ask_choice(qspec, items, ctx, fn c ->
@@ -323,7 +335,8 @@ defmodule PremeAgents.DecisionClient do
   end
 
   defp dispatch_prompt(:confirm_may, proj, prompt, opts, input, ctx, fallback) do
-    desc = Map.get(opts, :description) || Map.get(prompt, :message) || "optional effect"
+    raw_desc = Map.get(opts, :description) || Map.get(prompt, :message) || "optional effect"
+    desc = enrich_may_description(raw_desc, proj)
 
     qspec = %{
       proj: proj,
@@ -332,7 +345,7 @@ defmodule PremeAgents.DecisionClient do
       kind: :confirm_may,
       question: desc,
       instructions:
-        "As #{proj.viewer_id}, should you choose YES for: #{desc}? Choose YES whenever the optional effect gives you free value, a blocker, a card, or board advantage.",
+        "As #{proj.viewer_id}, should you choose YES for: #{desc}? Choose YES whenever the optional effect damages the opponent, gives you free value, a blocker, a card, or board advantage.",
       labels: {"Yes", "No"}
     }
 
@@ -834,6 +847,14 @@ defmodule PremeAgents.DecisionClient do
     end
   end
 
+  defp dispatch_prompt(:order_triggers, proj, _prompt, opts, input, ctx, fallback) do
+    answer_order_triggers(proj, input, opts, ctx, fallback)
+  end
+
+  defp dispatch_prompt(:assign_combat_damage, proj, _prompt, opts, input, ctx, fallback) do
+    answer_assign_combat_damage(proj, input, opts, ctx, fallback)
+  end
+
   defp dispatch_prompt(kind, proj, prompt, _opts, _input, ctx, fallback) do
     desc = Map.get(prompt, :message) || format_kind(kind)
     fallback_with_trace(proj, kind, desc, ctx, fallback)
@@ -841,14 +862,49 @@ defmodule PremeAgents.DecisionClient do
 
   # --- Specialized Prompt Handlers ---
 
+  defp enrich_may_description(raw_desc, proj) do
+    if String.length(to_string(raw_desc)) < 28 do
+      case Map.get(proj, :stack, []) do
+        [top | _] ->
+          info = Map.get(top, :stack_info, %{})
+          src = top.name || Map.get(info, :source_name)
+          rules = Map.get(info, :rules_text) || Map.get(info, :text)
+
+          cond do
+            is_binary(src) and is_binary(rules) and rules != "" -> "#{src}: #{rules}"
+            is_binary(src) -> "#{src}: #{raw_desc}"
+            true -> raw_desc
+          end
+
+        _ ->
+          raw_desc
+      end
+    else
+      raw_desc
+    end
+  end
+
   defp ask_mulligan_decision(proj, opts, input, ctx, fallback) do
-    mull_n = Map.get(opts, :mulligan_count, 0)
-    keep_cards = max(7 - mull_n, 0)
+    mull_n = Map.get(opts, :mulligans_taken) || Map.get(opts, :mulligan_count, 0)
+    keep_cards = Map.get(opts, :hand_size) || max(7 - mull_n, 0)
+    next_keep = max(keep_cards - 1, 0)
+
+    seat_role =
+      if List.first(Map.get(proj, :turn_order, [])) == proj.viewer_id,
+        do: "on the PLAY (going first)",
+        else: "on the DRAW (going second, drawing on turn 1)"
 
     question =
       if mull_n == 0,
         do: "Keep opening 7-card hand?",
-        else: "Keep hand (keeping #{keep_cards} after mulligan ##{mull_n})?"
+        else: "Keep #{keep_cards}-card hand (after mulligan ##{mull_n})?"
+
+    mull_caution =
+      if keep_cards <= 5,
+        do:
+          " You are already down to #{keep_cards} cards — only mulligan again if this hand has 0 lands or cannot cast anything.",
+        else:
+          " Keep hands with 2-4 lands that cast your colors on curve; mulligan 0-1 land hands or 5+ land hands without early action."
 
     qspec = %{
       proj: proj,
@@ -857,9 +913,9 @@ defmodule PremeAgents.DecisionClient do
       kind: :mulligan,
       question: question,
       instructions:
-        "You have taken #{mull_n} mulligans so far (you would keep #{keep_cards} cards). " <>
-          "Should you KEEP this opening hand? Keep hands with 2-4 lands that cast your colors on curve; mulligan 0-1 land hands or 5+ land hands without early action.",
-      labels: {"Keep (#{keep_cards} cards)", "Mulligan"}
+        "You are #{seat_role}. You have taken #{mull_n} mulligan#{plural(mull_n)} so far; keeping leaves you with #{keep_cards} card#{plural(keep_cards)}, while mulliganing again drops you to #{next_keep} card#{plural(next_keep)}. " <>
+          "Should you KEEP this opening hand?" <> mull_caution,
+      labels: {"Keep (#{keep_cards} cards)", "Mulligan (to #{next_keep})"}
     }
 
     {keep?, trace, ctx} =
@@ -869,6 +925,289 @@ defmodule PremeAgents.DecisionClient do
       end)
 
     {if(keep?, do: :keep, else: :mulligan), trace, ctx}
+  end
+
+  # --- Order Simultaneous Triggers ---
+
+  defp answer_order_triggers(proj, input, opts, ctx, fallback) do
+    ids = Map.get(opts, :trigger_ids, [])
+    triggers = Map.get(opts, :triggers, [])
+
+    if length(ids) <= 1 do
+      {ids, nil, ctx}
+    else
+      by_id = Map.new(triggers, &{Map.get(&1, :id), &1})
+
+      entries =
+        Enum.map(ids, fn tid ->
+          t = Map.get(by_id, tid, %{})
+          src = Map.get(t, :source_name) || "Trigger ##{tid}"
+          txt = Map.get(t, :text) || ""
+          sig = {src, txt, Map.get(t, :modes)}
+          label = if txt != "", do: "#{src} (#{String.slice(txt, 0, 80)})", else: src
+          {tid, src, label, sig}
+        end)
+
+      unique_sigs = entries |> Enum.map(&elem(&1, 3)) |> Enum.uniq()
+
+      cond do
+        length(unique_sigs) <= 1 ->
+          {ids, nil, ctx}
+
+        length(entries) in 2..3 ->
+          # Each permutation represents RESOLUTION order (first listed resolves FIRST).
+          # Engine stacks in push order (last pushed resolves FIRST), so we reverse!
+          perms =
+            entries
+            |> trigger_permutations()
+            |> dedup_trigger_perms()
+
+          if length(perms) <= 1 do
+            {ids, nil, ctx}
+          else
+            items =
+              Enum.map(perms, fn res_order ->
+                push_ids = res_order |> Enum.map(&elem(&1, 0)) |> Enum.reverse()
+
+                api =
+                  "Resolve first -> last: " <> Enum.map_join(res_order, " THEN ", &elem(&1, 2))
+
+                pretty = "Resolve: " <> Enum.map_join(res_order, " → ", &elem(&1, 1))
+                {push_ids, api, pretty}
+              end)
+
+            qspec = %{
+              proj: proj,
+              input: input,
+              qkey: "order_triggers",
+              kind: :order_triggers,
+              question: "Order simultaneous triggers",
+              instructions:
+                "Choose the order in which these simultaneous triggered abilities should RESOLVE (first listed resolves first)."
+            }
+
+            ask_choice(qspec, items, ctx, fallback)
+          end
+
+        true ->
+          {ids, nil, ctx}
+      end
+    end
+  end
+
+  defp trigger_permutations([]), do: [[]]
+
+  defp trigger_permutations(list) do
+    for elem <- list, rest <- trigger_permutations(List.delete(list, elem)), do: [elem | rest]
+  end
+
+  defp dedup_trigger_perms(perms) do
+    {kept_rev, _seen} =
+      Enum.reduce(perms, {[], MapSet.new()}, fn perm, {acc, seen} ->
+        sig = Enum.map(perm, &elem(&1, 3))
+
+        if MapSet.member?(seen, sig),
+          do: {acc, seen},
+          else: {[perm | acc], MapSet.put(seen, sig)}
+      end)
+
+    Enum.reverse(kept_rev)
+  end
+
+  # --- Assign Combat Damage (Trample & Multi-Blocker) ---
+
+  defp answer_assign_combat_damage(proj, input, opts, ctx, fallback) do
+    attackers = Map.get(opts, :attackers, %{})
+
+    if map_size(attackers) == 0 do
+      {%{}, nil, ctx}
+    else
+      by_id = StateFormatter.index_objects(proj)
+
+      {result_map, last_trace, next_ctx} =
+        attackers
+        |> Enum.sort_by(&elem(&1, 0))
+        |> Enum.reduce({%{}, nil, ctx}, fn {aid, spec}, {acc, prev_trace, c} ->
+          plans = build_damage_plans(aid, spec, proj, by_id)
+
+          case plans do
+            [] ->
+              {acc, prev_trace, c}
+
+            [{only_dist, _api, _pretty}] ->
+              {Map.put(acc, aid, only_dist), prev_trace, c}
+
+            many ->
+              a_label = StateFormatter.short_obj_label(Map.get(by_id, aid), aid)
+
+              qspec = %{
+                proj: proj,
+                input: input,
+                qkey: "dmg_#{aid}",
+                kind: :assign_combat_damage,
+                question: "Assign combat damage for #{pretty_obj_name(Map.get(by_id, aid), aid)}",
+                instructions:
+                  "Choose how #{a_label} assigns its #{spec.power} combat damage. " <>
+                    "Prefer assigning lethal to blockers and trampling excess damage to the opponent, or killing the highest-value blockers."
+              }
+
+              {dist, trace, c2} =
+                ask_choice(qspec, many, c, fn c_fb ->
+                  {fb_map, c3} = fallback.(c_fb)
+                  {Map.get(fb_map, aid, elem(hd(many), 0)), c3}
+                end)
+
+              {Map.put(acc, aid, dist), trace || prev_trace, c2}
+          end
+        end)
+
+      {result_map, last_trace, next_ctx}
+    end
+  end
+
+  defp build_damage_plans(_aid, spec, proj, by_id) do
+    power = Map.get(spec, :power, 0)
+    blockers = Map.get(spec, :blockers, [])
+    trample? = Map.get(spec, :trample?, false) == true
+    attack_target = Map.get(spec, :attack_target)
+    lethal_map = Map.get(spec, :lethal, %{})
+
+    cond do
+      blockers == [] ->
+        if attack_target,
+          do: [{%{attack_target => power}, "Deal #{power} to target", "Deal #{power}"}],
+          else: [{%{}, "No damage", "No damage"}]
+
+      length(blockers) == 1 and trample? and not is_nil(attack_target) ->
+        [b] = blockers
+        l = min(Map.get(lethal_map, b, power), power)
+        excess = max(power - l, 0)
+        b_name = pretty_obj_name(Map.get(by_id, b), b)
+        t_name = pretty_target(attack_target, proj)
+
+        if excess > 0 do
+          trample_dist = %{b => l, attack_target => excess}
+          all_blk_dist = %{b => power, attack_target => 0}
+
+          [
+            {trample_dist,
+             "Deal lethal (#{l}) to #{b_name} and trample #{excess} damage to #{t_name}",
+             "#{l} to #{b_name}, trample #{excess}"},
+            {all_blk_dist,
+             "Deal all #{power} damage to #{b_name} (0 trample to #{t_name} — plays around toughness pump)",
+             "All #{power} to #{b_name}"}
+          ]
+        else
+          [
+            {%{b => power, attack_target => 0}, "Deal #{power} to #{b_name}",
+             "#{power} to #{b_name}"}
+          ]
+        end
+
+      true ->
+        build_multi_blocker_damage_plans(
+          power,
+          blockers,
+          trample?,
+          attack_target,
+          lethal_map,
+          proj,
+          by_id
+        )
+    end
+  end
+
+  defp build_multi_blocker_damage_plans(
+         power,
+         blockers,
+         trample?,
+         attack_target,
+         lethal_map,
+         proj,
+         by_id
+       ) do
+    # Enumerate distinct kill-priority orderings (cap at 6 for >=4 blockers)
+    orderings =
+      if length(blockers) <= 3 do
+        trigger_permutations(blockers)
+      else
+        Enum.map(blockers, fn first -> [first | List.delete(blockers, first)] end) |> Enum.take(6)
+      end
+
+    raw_dists =
+      Enum.map(orderings, fn order ->
+        greedy_damage_dist(order, power, lethal_map, trample?, attack_target)
+      end)
+
+    # Deduplicate identical distributions
+    {unique_dists_rev, _seen} =
+      Enum.reduce(raw_dists, {[], MapSet.new()}, fn dist, {acc, seen} ->
+        if MapSet.member?(seen, dist),
+          do: {acc, seen},
+          else: {[dist | acc], MapSet.put(seen, dist)}
+      end)
+
+    unique_dists_rev
+    |> Enum.reverse()
+    |> Enum.map(fn dist ->
+      {api, pretty} = format_damage_dist(dist, blockers, attack_target, lethal_map, proj, by_id)
+      {dist, api, pretty}
+    end)
+  end
+
+  defp greedy_damage_dist(order, power, lethal_map, trample?, attack_target) do
+    base = Map.new(order, &{&1, 0})
+
+    base =
+      if trample? and not is_nil(attack_target), do: Map.put(base, attack_target, 0), else: base
+
+    {dist, rem_pwr} =
+      Enum.reduce(order, {base, power}, fn bid, {acc, rem_p} ->
+        if rem_p <= 0 do
+          {acc, 0}
+        else
+          need = Map.get(lethal_map, bid, rem_p)
+          assign = min(rem_p, need)
+          {Map.put(acc, bid, assign), rem_p - assign}
+        end
+      end)
+
+    cond do
+      rem_pwr <= 0 ->
+        dist
+
+      trample? and not is_nil(attack_target) ->
+        Map.put(dist, attack_target, rem_pwr)
+
+      true ->
+        first = hd(order)
+        Map.update!(dist, first, &(&1 + rem_pwr))
+    end
+  end
+
+  defp format_damage_dist(dist, blockers, attack_target, lethal_map, proj, by_id) do
+    blk_parts =
+      Enum.map(blockers, fn bid ->
+        dmg = Map.get(dist, bid, 0)
+        lethal = Map.get(lethal_map, bid, 1)
+        name = pretty_obj_name(Map.get(by_id, bid), bid)
+        tag = if dmg >= lethal, do: " (lethal)", else: ""
+        {"#{dmg} to #{name}#{tag}", "#{dmg}→#{name}"}
+      end)
+
+    trample_amt = if attack_target, do: Map.get(dist, attack_target, 0), else: 0
+
+    parts =
+      if trample_amt > 0 do
+        t_name = pretty_target(attack_target, proj)
+        blk_parts ++ [{"trample #{trample_amt} to #{t_name}", "trample #{trample_amt}"}]
+      else
+        blk_parts
+      end
+
+    api = "Assign damage: " <> Enum.map_join(parts, ", ", &elem(&1, 0))
+    pretty = Enum.map_join(parts, ", ", &elem(&1, 1))
+    {api, pretty}
   end
 
   defp answer_choose_modes(proj, input, opts, ctx, fallback) do
@@ -1277,6 +1616,9 @@ defmodule PremeAgents.DecisionClient do
       max_k == 1 and min_k in [0, 1] ->
         answer_single_card_choice(spec, cards, min_k == 0, ctx, fallback)
 
+      min_k == max_k and min_k in 2..3 ->
+        answer_sequential_card_choices(spec, cards, min_k, ctx, fallback)
+
       true ->
         score_spec = %{
           proj: spec.proj,
@@ -1288,6 +1630,81 @@ defmodule PremeAgents.DecisionClient do
         }
 
         pick_k_by_score(score_spec, cards, {min_k, max_k}, ctx, fallback)
+    end
+  end
+
+  defp answer_sequential_card_choices(spec, cards, count, ctx, fallback) do
+    proj = spec.proj
+    verb = Map.get(spec, :verb, "Choose")
+
+    init = {:ok, [], [], cards, [], %{latency_ms: 0, input_tokens: 0, prompt_requests: []}, ctx}
+
+    result =
+      Enum.reduce_while(1..count, init, fn step_idx,
+                                           {:ok, chosen_ids, chosen_names, remaining, subs_rev,
+                                            meta_acc, c} ->
+        deduped = ActionDedup.dedup_cards(remaining, proj)
+
+        case deduped do
+          [{only, _}] ->
+            oid = card_id(only)
+            name = pretty_card(only, proj)
+            next_rem = Enum.reject(remaining, &(card_id(&1) == oid))
+
+            {:cont,
+             {:ok, chosen_ids ++ [oid], chosen_names ++ [name], next_rem, subs_rev, meta_acc, c}}
+
+          many ->
+            step_input = append_committed(spec.input, "CARDS", chosen_names)
+
+            step_inst =
+              "#{spec.single_instructions} (Pick ##{step_idx} of #{count}.)"
+
+            raw_opts =
+              many
+              |> Enum.take(@max_choice_options)
+              |> Enum.map(fn {card_obj, n} ->
+                {card_id(card_obj), describe_card_with_count(card_obj, n, proj),
+                 "#{verb} #{pretty_card(card_obj, proj)}"}
+              end)
+
+            case run_single_combat_step(
+                   step_input,
+                   "#{spec.qkey}_#{step_idx}",
+                   step_inst,
+                   "Pick ##{step_idx} of #{count}",
+                   verb,
+                   raw_opts,
+                   c
+                 ) do
+              {:ok, picked_oid, sub, call_meta, c2} ->
+                picked_obj = Enum.find(remaining, &(card_id(&1) == picked_oid))
+                picked_name = pretty_card(picked_obj || picked_oid, proj)
+                next_rem = Enum.reject(remaining, &(card_id(&1) == picked_oid))
+
+                {:cont,
+                 {:ok, chosen_ids ++ [picked_oid], chosen_names ++ [picked_name], next_rem,
+                  [sub | subs_rev], merge_call_meta(meta_acc, call_meta), c2}}
+
+              {:error, reason, c2} ->
+                {:halt, {:error, reason, c2}}
+            end
+        end
+      end)
+
+    case result do
+      {:ok, chosen_ids, chosen_names, _rem, subs_rev, call_meta, c2} ->
+        headline = "#{verb} " <> Enum.join(chosen_names, ", ")
+
+        trace =
+          base_trace(proj, c2, spec.kind, headline, spec.question, :probability, call_meta)
+          |> Map.put(:sub_decisions, Enum.reverse(subs_rev))
+
+        {chosen_ids, trace, c2}
+
+      {:error, reason, c2} ->
+        {ans, c3} = fallback.(c2)
+        {ans, build_fallback_trace(proj, c3, spec.kind, spec.question, inspect(reason)), c3}
     end
   end
 
@@ -1426,10 +1843,12 @@ defmodule PremeAgents.DecisionClient do
   end
 
   defp answer_choose_targets(proj, input, opts, ctx, fallback) do
-    legal = Map.get(opts, :legal_targets, [])
+    raw_legal = Map.get(opts, :legal_targets, [])
     min_t = Map.get(opts, :min_targets, 1)
     max_t = Map.get(opts, :max_targets, 1)
     desc = Map.get(opts, :description, "Choose target")
+    legal = filter_noop_equip_target(raw_legal, proj)
+    untap_ctx? = untap_target_context?(desc, proj)
 
     cond do
       legal == [] ->
@@ -1439,34 +1858,49 @@ defmodule PremeAgents.DecisionClient do
         {[hd(legal)], nil, ctx}
 
       min_t == 1 and max_t == 1 ->
-        items =
-          legal
-          |> Enum.take(@max_choice_options)
-          |> Enum.map(&{&1, describe_target(&1, proj), pretty_target(&1, proj)})
+        deduped = ActionDedup.dedup_targets(legal, proj)
 
-        qspec = %{
-          proj: proj,
-          input: input,
-          qkey: "target",
-          kind: :targets,
-          question: "Choose target",
-          instructions:
-            "Choose the best target (#{desc}). Kill or disrupt opponent threats; buff or protect your own."
-        }
+        case deduped do
+          [{only, _}] ->
+            {[only], nil, ctx}
 
-        {picked, trace, ctx} =
-          ask_choice(qspec, items, ctx, fn c ->
-            {[first | _], c2} = fallback.(c)
-            {first, c2}
-          end)
+          many ->
+            items =
+              many
+              |> Enum.take(@max_choice_options)
+              |> Enum.map(fn {tgt, n} ->
+                {tgt, describe_target_with_count(tgt, n, proj, untap_ctx?),
+                 pretty_target(tgt, proj)}
+              end)
 
-        {[picked], trace, ctx}
+            qspec = %{
+              proj: proj,
+              input: input,
+              qkey: "target",
+              kind: :targets,
+              question: "Choose target",
+              instructions: target_instructions(desc, untap_ctx?)
+            }
+
+            {picked, trace, ctx} =
+              ask_choice(qspec, items, ctx, fn c ->
+                {[first | _], c2} = fallback.(c)
+                {first, c2}
+              end)
+
+            {[picked], trace, ctx}
+        end
+
+      min_t == max_t and min_t in 2..3 ->
+        answer_sequential_targets(proj, input, legal, min_t, desc, untap_ctx?, ctx, fallback)
 
       true ->
         items =
           legal
           |> Enum.take(40)
-          |> Enum.map(&{&1, describe_target(&1, proj), pretty_target(&1, proj)})
+          |> Enum.map(
+            &{&1, describe_target_with_count(&1, 1, proj, untap_ctx?), pretty_target(&1, proj)}
+          )
 
         pick_targets_by_score(
           proj,
@@ -1477,6 +1911,157 @@ defmodule PremeAgents.DecisionClient do
           ctx,
           fallback
         )
+    end
+  end
+
+  defp filter_noop_equip_target(legal, proj) when length(legal) > 1 do
+    case Map.get(proj, :stack, []) do
+      [%{stack_info: %{source: %{object_id: src_oid}} = info} | _] ->
+        txt = String.downcase(to_string(Map.get(info, :rules_text) || Map.get(info, :text) || ""))
+
+        if String.starts_with?(String.trim(txt), "equip") do
+          case StateFormatter.find_object(proj, src_oid) do
+            %{attached_to: host_id} when is_integer(host_id) ->
+              filtered = Enum.reject(legal, &(&1 == {:object, host_id}))
+              if filtered != [], do: filtered, else: legal
+
+            _ ->
+              legal
+          end
+        else
+          legal
+        end
+
+      _ ->
+        legal
+    end
+  end
+
+  defp filter_noop_equip_target(legal, _proj), do: legal
+
+  defp untap_target_context?(desc, proj) do
+    down_desc = String.downcase(to_string(desc))
+
+    String.contains?(down_desc, "untap") or
+      case Map.get(proj, :stack, []) do
+        [top | _] ->
+          info = Map.get(top, :stack_info, %{})
+
+          txt =
+            String.downcase(to_string(Map.get(info, :rules_text) || Map.get(info, :text) || ""))
+
+          String.contains?(txt, "untap")
+
+        _ ->
+          false
+      end
+  end
+
+  defp target_instructions(desc, true) do
+    "Choose the best target (#{desc}). Prefer YOUR TAPPED lands or tapped creatures you want to untap (untapping an already-untapped permanent or opponent's land does nothing useful)."
+  end
+
+  defp target_instructions(desc, false) do
+    "Choose the best target (#{desc}). Kill or disrupt opponent threats; buff or protect your own."
+  end
+
+  defp describe_target_with_count(tgt, n, proj, untap_ctx?) do
+    base = describe_target(tgt, proj)
+
+    base =
+      if untap_ctx? do
+        case tgt do
+          {:object, oid} ->
+            case StateFormatter.find_object(proj, oid) do
+              %{tapped?: false} -> base <> " [ALREADY UNTAPPED]"
+              _ -> base
+            end
+
+          _ ->
+            base
+        end
+      else
+        base
+      end
+
+    if n > 1, do: "#{base} (#{n} identical copies)", else: base
+  end
+
+  defp answer_sequential_targets(proj, input, legal, count, desc, untap_ctx?, ctx, fallback) do
+    init = {:ok, [], [], legal, [], %{latency_ms: 0, input_tokens: 0, prompt_requests: []}, ctx}
+
+    result =
+      Enum.reduce_while(1..count, init, fn step_idx,
+                                           {:ok, chosen_tgts, chosen_names, remaining, subs_rev,
+                                            meta_acc, c} ->
+        deduped = ActionDedup.dedup_targets(remaining, proj)
+
+        case deduped do
+          [{only, _}] ->
+            name = pretty_target(only, proj)
+            next_rem = List.delete(remaining, only)
+
+            {:cont,
+             {:ok, chosen_tgts ++ [only], chosen_names ++ [name], next_rem, subs_rev, meta_acc, c}}
+
+          many ->
+            step_input = append_committed(input, "TARGETS", chosen_names)
+
+            step_inst =
+              "#{target_instructions(desc, untap_ctx?)} (Target ##{step_idx} of #{count}.)"
+
+            raw_opts =
+              many
+              |> Enum.take(@max_choice_options)
+              |> Enum.map(fn {tgt, n} ->
+                {tgt, describe_target_with_count(tgt, n, proj, untap_ctx?),
+                 pretty_target(tgt, proj)}
+              end)
+
+            case run_single_combat_step(
+                   step_input,
+                   "tgt_#{step_idx}",
+                   step_inst,
+                   "Target ##{step_idx} of #{count}",
+                   "Target",
+                   raw_opts,
+                   c
+                 ) do
+              {:ok, picked_tgt, sub, call_meta, c2} ->
+                picked_name = pretty_target(picked_tgt, proj)
+                next_rem = List.delete(remaining, picked_tgt)
+
+                {:cont,
+                 {:ok, chosen_tgts ++ [picked_tgt], chosen_names ++ [picked_name], next_rem,
+                  [sub | subs_rev], merge_call_meta(meta_acc, call_meta), c2}}
+
+              {:error, reason, c2} ->
+                {:halt, {:error, reason, c2}}
+            end
+        end
+      end)
+
+    case result do
+      {:ok, chosen_tgts, chosen_names, _rem, subs_rev, call_meta, c2} ->
+        headline = "Target " <> Enum.join(chosen_names, ", ")
+
+        trace =
+          base_trace(
+            proj,
+            c2,
+            :targets,
+            headline,
+            "Choose targets (#{desc})",
+            :probability,
+            call_meta
+          )
+          |> Map.put(:sub_decisions, Enum.reverse(subs_rev))
+
+        {chosen_tgts, trace, c2}
+
+      {:error, reason, c2} ->
+        {ans, c3} = fallback.(c2)
+        {ans, build_fallback_trace(proj, c3, :targets, "Choose targets", inspect(reason)), c3}
     end
   end
 
@@ -2577,23 +3162,23 @@ defmodule PremeAgents.DecisionClient do
   defp pretty_target(other, _proj), do: inspect(other)
 
   defp describe_card(%{object_id: _} = card, _proj),
-    do: StateFormatter.format_object(card, Map.get(card, :zone) == :battlefield)
+    do: ModelContext.format_object(card, Map.get(card, :zone) == :battlefield)
 
   defp describe_card(oid, proj) when is_integer(oid) do
     case StateFormatter.find_object(proj, oid) do
       nil -> "Card ##{oid}"
-      obj -> StateFormatter.format_object(obj, Map.get(obj, :zone) == :battlefield)
+      obj -> ModelContext.format_object(obj, Map.get(obj, :zone) == :battlefield)
     end
   end
 
   defp describe_card_without_cost(%{object_id: _} = card, _proj) do
-    card |> Map.put(:mana_cost, nil) |> StateFormatter.format_object(false)
+    card |> Map.put(:mana_cost, nil) |> ModelContext.format_object(false)
   end
 
   defp describe_card_without_cost(oid, proj) when is_integer(oid) do
     case StateFormatter.find_object(proj, oid) do
       nil -> "Card ##{oid}"
-      obj -> obj |> Map.put(:mana_cost, nil) |> StateFormatter.format_object(false)
+      obj -> obj |> Map.put(:mana_cost, nil) |> ModelContext.format_object(false)
     end
   end
 
@@ -2680,7 +3265,7 @@ defmodule PremeAgents.DecisionClient do
 
       obj ->
         owner_tag = if obj.controller_id == proj.viewer_id, do: "YOUR", else: "OPP's"
-        "#{owner_tag} #{StateFormatter.format_object(obj, obj.zone == :battlefield)}"
+        "#{owner_tag} #{ModelContext.format_object(obj, obj.zone == :battlefield)}"
     end
   end
 

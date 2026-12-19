@@ -17,6 +17,7 @@ defmodule PremeAgents.SmartPass do
   full priority.
   """
 
+  alias Preme.Playtest.StateFormatter
   alias PremeAgents.ActionDedup
 
   @quiet_empty_stack_steps [
@@ -61,6 +62,19 @@ defmodule PremeAgents.SmartPass do
         options: %{trigger_ids: [only]}
       }),
       do: {:ok, [only]}
+
+  def trivial_prompt_answer(%{
+        kind: :order_triggers,
+        options: %{trigger_ids: ids, triggers: triggers}
+      })
+      when is_list(ids) and is_list(triggers) and length(ids) >= 2 do
+    sigs =
+      Enum.map(triggers, fn t ->
+        {Map.get(t, :source_name), Map.get(t, :text), Map.get(t, :modes)}
+      end)
+
+    if length(Enum.uniq(sigs)) <= 1, do: {:ok, ids}, else: :none
+  end
 
   def trivial_prompt_answer(%{
         kind: :choose_replacement,
@@ -118,14 +132,101 @@ defmodule PremeAgents.SmartPass do
   end
 
   defp smart_pass_step?(proj, pid, legal) do
-    stack_empty? = Map.get(proj, :stack, []) == []
+    stack = Map.get(proj, :stack, [])
     step = Map.get(proj, :step)
 
-    stack_empty? and :pass_priority in legal and
-      (step in @quiet_empty_stack_steps or
-         (step == :end_step and Map.get(proj, :active_player_id) == pid) or
-         (step in [:declare_attackers, :declare_blockers] and
-            no_attackers?(Map.get(proj, :combat))))
+    cond do
+      :pass_priority not in legal ->
+        false
+
+      stack == [] ->
+        quiet_empty_stack_step?(proj, pid, step, legal)
+
+      true ->
+        own_top_of_stack_auto_yield?(proj, pid, hd(stack), legal)
+    end
+  end
+
+  defp quiet_empty_stack_step?(proj, pid, :upkeep, legal) do
+    if Map.get(proj, :active_player_id) == pid and has_upkeep_only_ability?(proj, legal) do
+      false
+    else
+      true
+    end
+  end
+
+  defp quiet_empty_stack_step?(proj, pid, step, _legal) do
+    step in @quiet_empty_stack_steps or
+      (step == :end_step and Map.get(proj, :active_player_id) == pid) or
+      (step in [:declare_attackers, :declare_blockers] and
+         no_attackers?(Map.get(proj, :combat)))
+  end
+
+  defp has_upkeep_only_ability?(proj, legal) do
+    by_id = StateFormatter.index_objects(proj)
+
+    Enum.any?(legal, fn
+      {:activate_ability, oid, ab_id} ->
+        case Map.get(by_id, oid) do
+          %{abilities: abs} ->
+            Enum.any?(abs, fn ab ->
+              Map.get(ab, :id) == ab_id and
+                String.contains?(String.downcase(Map.get(ab, :text, "")), "during your upkeep")
+            end)
+
+          _ ->
+            false
+        end
+
+      _ ->
+        false
+    end)
+  end
+
+  defp own_top_of_stack_auto_yield?(proj, pid, top, legal) do
+    if Map.get(top, :controller_id) == pid do
+      not untap_trigger_response_window?(proj, pid, top, legal)
+    else
+      false
+    end
+  end
+
+  defp untap_trigger_response_window?(proj, pid, top, legal) do
+    info = Map.get(top, :stack_info, %{})
+    text = String.downcase(to_string(Map.get(info, :rules_text) || Map.get(info, :text) || ""))
+
+    if String.contains?(text, "untap") do
+      by_id = StateFormatter.index_objects(proj)
+
+      Enum.any?(legal, fn
+        {:activate_ability, oid, ab_id} ->
+          case Map.get(by_id, oid) do
+            %{controller_id: ^pid, tapped?: false} = obj ->
+              has_tap_ability?(obj, ab_id)
+
+            _ ->
+              false
+          end
+
+        _ ->
+          false
+      end)
+    else
+      false
+    end
+  end
+
+  defp has_tap_ability?(obj, ab_id) do
+    case Enum.find(Map.get(obj, :abilities, []), &(Map.get(&1, :id) == ab_id)) do
+      %{text: t} when is_binary(t) ->
+        case String.split(t, ":", parts: 2) do
+          [cost, _] -> String.contains?(cost, "{T}")
+          _ -> false
+        end
+
+      _ ->
+        false
+    end
   end
 
   defp no_attackers?(nil), do: true

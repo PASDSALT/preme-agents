@@ -689,12 +689,12 @@ defmodule PremeAgents.ModelEnhancementsTest do
              &(&1 =~ "FOR FREE" and not (&1 =~ "{B}{R}{G}"))
            )
 
-    # 2. Jace Brainstorm put-back explains cards LEAVE your hand and uses "Put back" verb
+    # 2. Jace Brainstorm put-back uses sequential conditioned choices & explains cards LEAVE your hand
     h1 = card(510, "Plains", zone: :hand, types: [:land])
     h2 = card(511, "Jace, the Mind Sculptor", zone: :hand, types: [:planeswalker])
     h3 = card(512, "Baneslayer Angel", zone: :hand, types: [:creature])
 
-    {_ids, bs_trace, ctx} =
+    {bs_ids, bs_trace, ctx} =
       DecisionClient.answer_prompt(
         base_proj(),
         %{
@@ -707,9 +707,13 @@ defmodule PremeAgents.ModelEnhancementsTest do
         ctx
       )
 
+    assert length(bs_ids) == 2
+    assert length(Enum.uniq(bs_ids)) == 2
     assert bs_trace.headline =~ "Put back "
-    assert_received {:prompt_payload, bs_payload}
-    assert bs_payload["questions"]["c_510"]["instructions"] =~ "LEAVE your hand"
+    assert_received {:prompt_payload, bs_payload_1}
+    assert bs_payload_1["questions"]["choose_obj_1"]["instructions"] =~ "LEAVE your hand"
+    assert_received {:prompt_payload, bs_payload_2}
+    assert bs_payload_2["input"] =~ "ALREADY COMMITTED CARDS"
 
     # 3. Decree of Justice {X}{X}{2}{W}{W} with 6 lands caps X at 1 (never offers unaffordable X = 2..6)
     decree =
@@ -940,5 +944,351 @@ defmodule PremeAgents.ModelEnhancementsTest do
 
     assert ActionDedup.prune_unpayable_unsure([:pass_priority | unsure], unsure, proj_cd, "seat1") ==
              [:pass_priority]
+  end
+
+  test "Iteration 1: mulligan counts, combat damage trample/multi-block, trigger ordering, symmetric attackers, target dedup, and SmartPass refinements" do
+    test_pid = self()
+
+    http_fun = fn _endpoint, _headers, body ->
+      decoded = JSON.decode!(body)
+      send(test_pid, {:iter1_req, decoded})
+
+      answers =
+        Map.new(decoded["questions"], fn
+          {qkey, %{"type" => "noul"}} ->
+            {qkey, %{"noul" => 0.72}}
+
+          {qkey, %{"type" => "choice", "criteria" => criteria}} ->
+            {picked_key, _} =
+              Enum.find(criteria, fn {_k, desc} -> String.contains?(desc, "trample 3") end) ||
+                Enum.min_by(criteria, &elem(&1, 0))
+
+            probs =
+              Map.new(criteria, fn {k, _} ->
+                {k, if(k == picked_key, do: 0.9, else: 0.1 / max(map_size(criteria) - 1, 1))}
+              end)
+
+            {qkey, %{"choice" => picked_key, "probabilities" => probs}}
+        end)
+
+      {:ok, {200, [], JSON.encode!(%{"answers" => answers, "usage" => %{"input_tokens" => 150}})}}
+    end
+
+    ctx = DecisionClient.new_ctx(backend: :gemini, api_key: "k", http_fun: http_fun)
+
+    # 1. Mulligan reads :mulligans_taken & :hand_size and reports PLAY/DRAW accurately
+    mull_proj = base_proj(%{turn_number: 0, turn_order: ["seat2", "seat1"]})
+
+    {:keep, mull_trace, ctx} =
+      DecisionClient.answer_prompt(
+        mull_proj,
+        %{
+          kind: :mulligan_decision,
+          message: "Keep 6-card hand or take a mulligan?",
+          options: %{choices: [:keep, :mulligan], mulligans_taken: 1, hand_size: 6}
+        },
+        [],
+        ctx
+      )
+
+    assert mull_trace.headline == "Keep (6 cards)"
+    assert_received {:iter1_req, mull_payload}
+    mull_inst = mull_payload["questions"]["keep_hand"]["instructions"]
+    assert mull_inst =~ "on the DRAW"
+    assert mull_inst =~ "1 mulligan"
+    assert mull_inst =~ "6 cards"
+    assert mull_inst =~ "5 cards"
+
+    # 2. :assign_combat_damage handles Trample overflow properly (no 0-trample heuristic fallback!)
+    rhino =
+      card(901, "Siege Rhino",
+        zone: :battlefield,
+        types: [:creature],
+        power: 4,
+        toughness: 5,
+        keywords: [:trample]
+      )
+
+    monk =
+      card(902, "Monk Token",
+        zone: :battlefield,
+        controller_id: "seat2",
+        types: [:creature],
+        power: 1,
+        toughness: 1
+      )
+
+    dmg_proj = base_proj(%{battlefield: [rhino, monk]})
+
+    {dmg_ans, dmg_trace, ctx} =
+      DecisionClient.answer_prompt(
+        dmg_proj,
+        %{
+          kind: :assign_combat_damage,
+          message: "Assign combat damage.",
+          options: %{
+            attackers: %{
+              901 => %{
+                power: 4,
+                blockers: [902],
+                trample?: true,
+                attack_target: {:player, "seat2"},
+                lethal: %{902 => 1}
+              }
+            }
+          }
+        },
+        [],
+        ctx
+      )
+
+    assert dmg_trace.fallback? == false
+    assert dmg_ans == %{901 => %{902 => 1, {:player, "seat2"} => 3}}
+    assert_received {:iter1_req, _}
+
+    # 3. :order_triggers auto-orders identical triggers and routes distinct triggers to model
+    assert {:ok, [1, 2]} ==
+             SmartPass.trivial_prompt_answer(%{
+               kind: :order_triggers,
+               options: %{
+                 trigger_ids: [1, 2],
+                 triggers: [
+                   %{
+                     id: 1,
+                     source_name: "Kessig Flamebreather",
+                     text: "Deals 1 damage",
+                     modes: []
+                   },
+                   %{
+                     id: 2,
+                     source_name: "Kessig Flamebreather",
+                     text: "Deals 1 damage",
+                     modes: []
+                   }
+                 ]
+               }
+             })
+
+    {trig_order, trig_trace, ctx} =
+      DecisionClient.answer_prompt(
+        base_proj(),
+        %{
+          kind: :order_triggers,
+          message: "Order triggers",
+          options: %{
+            trigger_ids: [10, 20],
+            triggers: [
+              %{
+                id: 10,
+                source_name: "Monastery Mentor",
+                text: "Create a 1/1 Monk token",
+                modes: []
+              },
+              %{id: 20, source_name: "Monastery Swiftspear", text: "Prowess", modes: []}
+            ]
+          }
+        },
+        [],
+        ctx
+      )
+
+    assert trig_trace.fallback? == false
+    assert Enum.sort(trig_order) == [10, 20]
+    assert_received {:iter1_req, _}
+
+    # 4. Target deduplication collapses identical opponent creatures
+    ape1 =
+      card(910, "Kird Ape",
+        zone: :battlefield,
+        controller_id: "seat2",
+        types: [:creature],
+        power: 2,
+        toughness: 3
+      )
+
+    ape2 =
+      card(911, "Kird Ape",
+        zone: :battlefield,
+        controller_id: "seat2",
+        types: [:creature],
+        power: 2,
+        toughness: 3
+      )
+
+    tgt_proj = base_proj(%{battlefield: [ape1, ape2]})
+
+    {_tgts, tgt_trace, _ctx} =
+      DecisionClient.answer_prompt(
+        tgt_proj,
+        %{
+          kind: :choose_targets,
+          message: "Choose target",
+          options: %{
+            legal_targets: [{:object, 910}, {:object, 911}, {:player, "seat2"}],
+            min_targets: 1,
+            max_targets: 1,
+            description: "Deal 3 damage to any target"
+          }
+        },
+        [],
+        ctx
+      )
+
+    assert length(tgt_trace.options) == 2
+    assert_received {:iter1_req, tgt_payload}
+
+    assert Enum.any?(
+             Map.values(tgt_payload["questions"]["target"]["criteria"]),
+             &(&1 =~ "2 identical copies")
+           )
+
+    # 5. CoordinatedDecision deduplicates symmetric attackers & reports trample damage accurately
+    chief1 =
+      card(920, "Goblin Chieftain",
+        zone: :battlefield,
+        controller_id: "seat2",
+        types: [:creature],
+        power: 3,
+        toughness: 3
+      )
+
+    chief2 =
+      card(921, "Goblin Chieftain",
+        zone: :battlefield,
+        controller_id: "seat2",
+        types: [:creature],
+        power: 3,
+        toughness: 3
+      )
+
+    vis =
+      card(922, "Elvish Visionary",
+        zone: :battlefield,
+        controller_id: "seat1",
+        types: [:creature],
+        power: 1,
+        toughness: 1
+      )
+
+    blk_proj = base_proj(%{battlefield: [chief1, chief2, vis]})
+
+    {:joint, blk_plans} = CoordinatedDecision.plan_blockers(blk_proj, [922], [920, 921])
+
+    # Only 2 unique plans: No blocks OR block one Chieftain (not 3 with duplicate Chieftain options!)
+    assert length(blk_plans) == 2
+
+    # Trample overflow shown in block plan description
+    trample_proj = base_proj(%{battlefield: [rhino, monk]})
+    {:joint, trample_plans} = CoordinatedDecision.plan_blockers(trample_proj, [902], [901])
+    assert Enum.any?(trample_plans, fn {_m, api, _p} -> api =~ "take 3 trample" end)
+
+    # 6. ActionDedup prunes Wasteland with 0 opp nonbasics & pure counterspell with 0 opp spells on stack
+    wasteland =
+      card(930, "Wasteland",
+        zone: :battlefield,
+        types: [:land],
+        abilities: [%{id: :w, text: "{T}, Sacrifice Wasteland: Destroy target nonbasic land."}]
+      )
+
+    opp_plains =
+      card(931, "Plains",
+        zone: :battlefield,
+        controller_id: "seat2",
+        types: [:land],
+        supertypes: [:basic]
+      )
+
+    cspell =
+      card(932, "Counterspell",
+        zone: :hand,
+        types: [:instant],
+        abilities: [%{id: :c, text: "Counter target spell."}]
+      )
+
+    own_stack_spell = %{
+      object_id: 933,
+      name: "Tolarian Terror",
+      controller_id: "seat1",
+      kind: :spell,
+      stack_info: %{kind: :spell}
+    }
+
+    prune_proj =
+      base_proj(%{battlefield: [wasteland, opp_plains], stack: [own_stack_spell]})
+      |> put_in([:players, "seat1", :hand], [cspell])
+
+    assert ActionDedup.prune_redundant_actions(
+             [:pass_priority, {:activate_ability, 930, :w}, {:cast_spell, 932, %{}}],
+             prune_proj
+           ) == [:pass_priority]
+
+    # 7. ModelContext reports Elvish Archdruid tribal mana, opponent untapped mana, and activate_ability source names
+    archdruid =
+      card(940, "Elvish Archdruid",
+        zone: :battlefield,
+        types: [:creature],
+        subtypes: ["Elf", "Druid"],
+        abilities: [%{id: 1, text: "{T}: Add {G} for each Elf you control."}]
+      )
+
+    elf2 =
+      card(941, "Llanowar Elves",
+        zone: :battlefield,
+        types: [:creature],
+        subtypes: ["Elf", "Druid"],
+        tapped?: true
+      )
+
+    elf3 =
+      card(942, "Nettle Sentinel",
+        zone: :battlefield,
+        types: [:creature],
+        subtypes: ["Elf", "Warrior"],
+        tapped?: true
+      )
+
+    elf_proj = base_proj(%{battlefield: [archdruid, elf2, elf3]})
+
+    assert ModelContext.format_untapped_mana(elf_proj, "seat1") == "3 (3G)"
+    assert ActionDedup.total_available_mana(elf_proj, "seat1") >= 3
+
+    ev_view =
+      ModelContext.format_view(
+        elf_proj,
+        %{},
+        [
+          %{type: :turn_started, turn_number: 4},
+          %{type: :activate_ability, player_id: "seat1", source: %{name: "Elvish Archdruid"}}
+        ]
+      )
+
+    assert ev_view =~ "seat1 activated Elvish Archdruid"
+    assert ev_view =~ "Turn 6 (YOUR TURN)"
+    assert ev_view =~ "seat2 (OPP): life=18 hand=5 lib=48 gy=1 untapped=0"
+
+    # 8. SmartPass keeps upkeep open for Eternal Dragon and auto-yields own non-untap stack items
+    dragon_gy =
+      card(950, "Eternal Dragon",
+        zone: :graveyard,
+        types: [:creature],
+        abilities: [
+          %{
+            id: :ret,
+            text:
+              "{3}{W}{W}: Return Eternal Dragon from your graveyard to your hand. Activate only during your upkeep."
+          }
+        ]
+      )
+
+    upkeep_proj =
+      base_proj(%{phase: :beginning, step: :upkeep, stack: []})
+      |> put_in([:players, "seat1", :graveyard], [dragon_gy])
+
+    refute SmartPass.auto_pass?(
+             upkeep_proj,
+             "seat1",
+             [:pass_priority, {:activate_ability, 950, :ret}],
+             true
+           )
   end
 end

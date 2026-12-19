@@ -66,10 +66,106 @@ defmodule PremeAgents.CoordinatedDecision do
     end
   end
 
+  def plan_attackers(proj, candidates, valid_targets, target_desc_fun)
+      when is_list(valid_targets) and length(valid_targets) >= 2 do
+    by_id = StateFormatter.index_objects(proj)
+    attached = ActionDedup.attachments_by_host(proj)
+    groups = group_symmetric_ids(candidates, by_id, attached)
+    choices_per_creature = length(valid_targets) + 1
+
+    total_combos =
+      Enum.reduce(groups, 1, fn ids, acc ->
+        acc * combinations_with_replacement_count(choices_per_creature, length(ids))
+      end)
+
+    if total_combos <= @max_joint_options do
+      items =
+        groups
+        |> enumerate_multi_target_attacks(valid_targets)
+        |> Enum.map(fn assignments ->
+          {api, pretty} =
+            format_multi_target_attack_plan(
+              assignments,
+              valid_targets,
+              target_desc_fun,
+              proj,
+              by_id
+            )
+
+          {assignments, api, pretty}
+        end)
+
+      {:joint, items}
+    else
+      {:sequential, sort_creatures_strongest_first(candidates, by_id)}
+    end
+  end
+
   def plan_attackers(proj, candidates, _valid_targets, _target_desc_fun) do
     by_id = StateFormatter.index_objects(proj)
     {:sequential, sort_creatures_strongest_first(candidates, by_id)}
   end
+
+  defp enumerate_multi_target_attacks(groups, valid_targets) do
+    choices = [nil | valid_targets]
+
+    Enum.reduce(groups, [%{}], fn group, acc_plans ->
+      group_multisets = multiset_choices(choices, length(group))
+
+      for plan <- acc_plans, chosen_targets <- group_multisets do
+        group
+        |> Enum.zip(chosen_targets)
+        |> Enum.reduce(plan, fn
+          {_aid, nil}, p -> p
+          {aid, tgt}, p -> Map.put(p, aid, tgt)
+        end)
+      end
+    end)
+  end
+
+  defp format_multi_target_attack_plan(
+         assignments,
+         _valid_targets,
+         _target_desc_fun,
+         _proj,
+         _by_id
+       )
+       when map_size(assignments) == 0 do
+    {"Do not attack (hold all creatures back to block)", "Hold back all"}
+  end
+
+  defp format_multi_target_attack_plan(assignments, valid_targets, target_desc_fun, proj, by_id) do
+    by_tgt =
+      Enum.group_by(assignments, fn {_aid, tgt} -> tgt end, fn {aid, _tgt} -> aid end)
+
+    parts =
+      valid_targets
+      |> Enum.filter(&Map.has_key?(by_tgt, &1))
+      |> Enum.map(fn tgt ->
+        aids = Map.fetch!(by_tgt, tgt)
+        objs = Enum.map(aids, &{&1, Map.get(by_id, &1)})
+        pwr = Enum.reduce(objs, 0, fn {_id, o}, acc -> acc + creature_power(o) end)
+
+        api_names =
+          Enum.map_join(objs, ", ", fn {id, o} -> StateFormatter.short_obj_label(o, id) end)
+
+        pretty_names = format_compact_names(objs)
+        tgt_api = target_desc_fun.(tgt, proj)
+        tgt_pretty = short_attack_target_name(tgt, by_id)
+        {"#{api_names} -> #{tgt_api} (#{pwr} power)", "#{pretty_names} → #{tgt_pretty}"}
+      end)
+
+    api = "Attack: " <> Enum.map_join(parts, "; ", &elem(&1, 0))
+    pretty = "Attack: " <> Enum.map_join(parts, ", ", &elem(&1, 1))
+    {api, pretty}
+  end
+
+  defp short_attack_target_name({:player, pid}, _by_id), do: to_string(pid)
+
+  defp short_attack_target_name({:object, oid}, by_id),
+    do: short_creature_name(Map.get(by_id, oid), oid)
+
+  defp short_attack_target_name(other, _by_id), do: inspect(other)
 
   defp format_attack_plan([], _all_count, _target_desc, _by_id) do
     {"Do not attack (hold all creatures back to block)", "Hold back all"}
@@ -147,16 +243,27 @@ defmodule PremeAgents.CoordinatedDecision do
     groups = group_symmetric_blockers(eligible_bids, legal_by_bid, by_id, attached)
     total_combos = count_blocker_combos(groups, legal_by_bid)
 
-    if total_combos <= @max_joint_options do
-      items =
+    if total_combos <= 64 do
+      deduped_plans =
         groups
         |> enumerate_blocker_assignments(legal_by_bid)
-        |> Enum.map(fn assignments ->
-          {api, pretty} = format_block_plan(assignments, attackers, by_id)
-          {assignments, api, pretty}
-        end)
+        |> dedup_by_signature(&canonical_block_signature(&1, attackers, by_id, attached))
 
-      {:joint, items}
+      if length(deduped_plans) <= @max_joint_options do
+        items =
+          Enum.map(deduped_plans, fn assignments ->
+            {api, pretty} = format_block_plan(assignments, attackers, by_id)
+            {assignments, api, pretty}
+          end)
+
+        {:joint, items}
+      else
+        ordered =
+          legal_pairs
+          |> Enum.sort_by(fn {bid, _} -> -creature_stat_rank(Map.get(by_id, bid)) end)
+
+        {:sequential, ordered}
+      end
     else
       ordered =
         legal_pairs
@@ -164,6 +271,22 @@ defmodule PremeAgents.CoordinatedDecision do
 
       {:sequential, ordered}
     end
+  end
+
+  defp canonical_block_signature(assignments, attackers, by_id, attached) do
+    by_atk =
+      Enum.reduce(assignments, %{}, fn {bid, [aid]}, acc ->
+        b_key = ActionDedup.object_equivalence_key(Map.get(by_id, bid), bid, attached)
+        Map.update(acc, aid, [b_key], &[b_key | &1])
+      end)
+
+    attackers
+    |> Enum.map(fn aid ->
+      a_key = ActionDedup.object_equivalence_key(Map.get(by_id, aid), aid, attached)
+      b_keys = by_atk |> Map.get(aid, []) |> Enum.sort()
+      {a_key, b_keys}
+    end)
+    |> Enum.sort()
   end
 
   defp group_symmetric_blockers(bids, legal_by_bid, by_id, attached) do
@@ -262,14 +385,53 @@ defmodule PremeAgents.CoordinatedDecision do
       |> Enum.reject(&Map.has_key?(by_atk, &1))
       |> Enum.reduce(0, fn aid, acc -> acc + creature_power(Map.get(by_id, aid)) end)
 
+    trample_dmg =
+      attackers
+      |> Enum.filter(&Map.has_key?(by_atk, &1))
+      |> Enum.reduce(0, fn aid, acc ->
+        acc + estimate_trample_overflow(Map.get(by_id, aid), Map.fetch!(by_atk, aid), by_id)
+      end)
+
     api_blocks = Enum.map_join(blocked_parts, "; ", &elem(&1, 0))
     pretty_blocks = Enum.map_join(blocked_parts, ", ", &elem(&1, 1))
 
-    rem_note =
-      if unblocked_dmg > 0, do: " (take #{unblocked_dmg} unblocked)", else: " (0 unblocked)"
+    rem_note = format_block_damage_note(unblocked_dmg, trample_dmg)
 
     {api_blocks <> rem_note, pretty_blocks}
   end
+
+  defp estimate_trample_overflow(nil, _bids, _by_id), do: 0
+
+  defp estimate_trample_overflow(atk, bids, by_id) do
+    a_kws = Map.get(atk, :keywords, [])
+
+    if :trample in a_kws do
+      atk_pwr = creature_power(atk)
+      deathtouch? = :deathtouch in a_kws
+
+      absorbed =
+        Enum.reduce(bids, 0, fn bid, sum ->
+          b = Map.get(by_id, bid)
+
+          cond do
+            is_nil(b) -> sum
+            deathtouch? -> sum + 1
+            true -> sum + max((Map.get(b, :toughness) || 0) - Map.get(b, :damage_marked, 0), 0)
+          end
+        end)
+
+      max(atk_pwr - absorbed, 0)
+    else
+      0
+    end
+  end
+
+  defp format_block_damage_note(0, 0), do: " (0 damage taken)"
+  defp format_block_damage_note(unblk, 0), do: " (take #{unblk} unblocked)"
+  defp format_block_damage_note(0, trample), do: " (take #{trample} trample)"
+
+  defp format_block_damage_note(unblk, trample),
+    do: " (take #{unblk} unblocked + #{trample} trample = #{unblk + trample} total)"
 
   @doc """
   Returns `true` if `blocker` can legally block `attacker` under core evasion
@@ -283,9 +445,32 @@ defmodule PremeAgents.CoordinatedDecision do
     b_kws = Map.get(blocker, :keywords, [])
     a_kws = Map.get(attacker, :keywords, [])
 
-    shadow_ok?(b_kws, a_kws) and
+    not unblockable?(a_kws) and
+      shadow_ok?(b_kws, a_kws) and
       flying_ok?(b_kws, a_kws) and
+      fear_ok?(blocker, a_kws) and
+      intimidate_ok?(blocker, attacker, a_kws) and
       not protected_from_blocker?(blocker, a_kws)
+  end
+
+  defp unblockable?(a_kws), do: :unblockable in a_kws or :can_not_be_blocked in a_kws
+
+  defp fear_ok?(blocker, a_kws) do
+    if :fear in a_kws do
+      :black in Map.get(blocker, :colors, []) or :artifact in Map.get(blocker, :types, [])
+    else
+      true
+    end
+  end
+
+  defp intimidate_ok?(blocker, attacker, a_kws) do
+    if :intimidate in a_kws do
+      b_colors = Map.get(blocker, :colors, [])
+      a_colors = Map.get(attacker, :colors, [])
+      :artifact in Map.get(blocker, :types, []) or Enum.any?(b_colors, &(&1 in a_colors))
+    else
+      true
+    end
   end
 
   defp shadow_ok?(b_kws, a_kws) do

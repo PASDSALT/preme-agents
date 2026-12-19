@@ -16,11 +16,13 @@ defmodule PremeAgents.ModelContext do
       meaningful plays rather than 4 raw engine events.
   """
 
+  alias Preme.ManaCost
   alias Preme.Playtest.StateFormatter
 
   @max_recent_plays 14
   @max_graveyard_names 10
   @max_exile_cards 10
+  @max_ability_text_len 520
 
   @deck_plans %{
     "1998-draw-go" =>
@@ -278,32 +280,60 @@ defmodule PremeAgents.ModelContext do
 
   defp format_header(proj, me) do
     mana_summary = format_untapped_mana(proj, me)
+    turn_tag = format_turn_tag(proj, me)
+    phase_str = format_phase_step(proj.phase, proj.step)
 
-    "GAME STATE | You: #{me} | Turn #{proj.turn_number} | " <>
-      "Phase: #{proj.phase}/#{proj.step} | Active: #{proj.active_player_id} | " <>
+    "GAME STATE | You: #{me} | #{turn_tag} | " <>
+      "Phase: #{phase_str} | Active: #{proj.active_player_id} | " <>
       "Priority: #{inspect(proj.priority_player_id)} | Untapped mana: #{mana_summary}"
   end
 
+  defp format_turn_tag(%{turn_number: 0, turn_order: [first | _]}, me) do
+    seat_role = if first == me, do: "on the PLAY", else: "on the DRAW"
+    "Turn 0 (Pregame, #{seat_role})"
+  end
+
+  defp format_turn_tag(%{turn_number: t, active_player_id: active}, me)
+       when is_integer(t) and t > 0 do
+    owner =
+      cond do
+        active == me -> "YOUR TURN"
+        is_nil(active) -> "pregame"
+        true -> "OPPONENT'S TURN"
+      end
+
+    "Turn #{t} (#{owner})"
+  end
+
+  defp format_turn_tag(%{turn_number: t}, _me), do: "Turn #{t}"
+
+  defp format_phase_step(phase, nil), do: "#{phase}"
+  defp format_phase_step(phase, step) when phase == step, do: "#{phase}"
+  defp format_phase_step(phase, step), do: "#{phase}/#{step}"
+
   @doc """
   Summarizes total untapped regular mana sources, exact available colors (marking
-  painland colors with `*`), and any separate sacrifice-for-mana sources (such as
-  `Skirk Prospector`) for `player_id`.
+  painland colors with `*`), and any separate sacrifice-for-mana or tribal tap
+  mana sources (such as `Skirk Prospector`, `Elvish Archdruid`, or
+  `Heritage Druid`) for `player_id`.
   """
   @spec format_untapped_mana(map(), String.t()) :: String.t()
   def format_untapped_mana(proj, player_id) do
-    %{regular_total: total, fixed: fixed, flex: flex, sac: sac} =
+    %{regular_total: total, fixed: fixed, flex: flex, sac: sac, bonus: bonus} =
       analyze_mana_sources(proj, player_id)
 
     detail = format_mana_detail(fixed, flex)
     pain_note = if String.contains?(detail, "*"), do: ", *=1 life", else: ""
     base = if detail == "", do: "#{total}", else: "#{total} (#{detail}#{pain_note})"
+    bonus_note = format_bonus_mana_note(bonus)
     sac_note = format_sac_mana_note(sac)
-    base <> sac_note
+    base <> bonus_note <> sac_note
   end
 
   @doc """
   Analyzes regular (non-sacrifice) untapped mana sources, painland-only colored
-  sources, and sacrifice-for-mana permanents for `player_id`.
+  sources, multi-mana tribal sources (`Elvish Archdruid`, `Heritage Druid`), and
+  sacrifice-for-mana permanents for `player_id`.
   """
   @spec analyze_mana_sources(map(), String.t()) :: map()
   def analyze_mana_sources(proj, player_id) do
@@ -316,52 +346,81 @@ defmodule PremeAgents.ModelContext do
           else: {tot, acc}
       end)
 
-    proj
-    |> Map.get(:battlefield, [])
-    |> Enum.filter(&(&1.controller_id == player_id))
-    |> Enum.reduce(
+    my_bf =
+      proj
+      |> Map.get(:battlefield, [])
+      |> Enum.filter(&(&1.controller_id == player_id))
+
+    subtype_counts =
+      Enum.reduce(my_bf, %{}, fn obj, acc ->
+        Enum.reduce(Map.get(obj, :subtypes, []), acc, fn st, m ->
+          Map.update(m, String.downcase(st), 1, &(&1 + 1))
+        end)
+      end)
+
+    untapped_subtype_counts =
+      my_bf
+      |> Enum.reject(&Map.get(&1, :tapped?, false))
+      |> Enum.reduce(%{}, fn obj, acc ->
+        Enum.reduce(Map.get(obj, :subtypes, []), acc, fn st, m ->
+          Map.update(m, String.downcase(st), 1, &(&1 + 1))
+        end)
+      end)
+
+    counts_ctx = %{all: subtype_counts, untapped: untapped_subtype_counts}
+
+    Enum.reduce(
+      my_bf,
       %{
         regular_total: pool_total,
         fixed: init_fixed,
         flex: [],
         free_by_color: init_fixed,
-        sac: []
+        sac: [],
+        bonus: [],
+        bonus_total: 0
       },
-      &classify_mana_permanent/2
+      &classify_mana_permanent(&1, &2, counts_ctx)
     )
   end
 
-  defp classify_mana_permanent(obj, acc) do
+  defp classify_mana_permanent(obj, acc, counts_ctx) do
     tapped? = Map.get(obj, :tapped?, false)
-    {regular_syms, free_syms, sac_syms} = permanent_mana_profile(obj, tapped?)
+
+    {regular_syms, free_syms, yield, sac_syms, bonus_entries} =
+      permanent_mana_profile(obj, tapped?, counts_ctx)
 
     acc
-    |> maybe_add_regular_source(regular_syms, free_syms)
+    |> maybe_add_regular_source(regular_syms, free_syms, yield)
     |> maybe_add_sac_source(obj, sac_syms)
+    |> maybe_add_bonus_sources(bonus_entries)
   end
 
-  defp maybe_add_regular_source(acc, [], _free_syms), do: acc
+  defp maybe_add_regular_source(acc, [], _free_syms, _yield), do: acc
+  defp maybe_add_regular_source(acc, _regular_syms, _free_syms, yield) when yield <= 0, do: acc
 
-  defp maybe_add_regular_source(acc, regular_syms, free_syms) do
+  defp maybe_add_regular_source(acc, regular_syms, free_syms, yield) do
     next_free =
       Enum.reduce(free_syms, acc.free_by_color, fn sym, m ->
-        Map.update(m, sym, 1, &(&1 + 1))
+        Map.update(m, sym, yield, &(&1 + yield))
       end)
 
     case regular_syms do
       [single] ->
         %{
           acc
-          | regular_total: acc.regular_total + 1,
-            fixed: Map.update(acc.fixed, single, 1, &(&1 + 1)),
+          | regular_total: acc.regular_total + yield,
+            fixed: Map.update(acc.fixed, single, yield, &(&1 + yield)),
             free_by_color: next_free
         }
 
       multi ->
+        entry = Enum.join(multi, "/")
+
         %{
           acc
-          | regular_total: acc.regular_total + 1,
-            flex: [Enum.join(multi, "/") | acc.flex],
+          | regular_total: acc.regular_total + yield,
+            flex: List.duplicate(entry, yield) ++ acc.flex,
             free_by_color: next_free
         }
     end
@@ -374,36 +433,119 @@ defmodule PremeAgents.ModelContext do
     %{acc | sac: [{name, sac_syms} | acc.sac]}
   end
 
-  defp permanent_mana_profile(obj, tapped?) do
+  defp maybe_add_bonus_sources(acc, []), do: acc
+
+  defp maybe_add_bonus_sources(acc, entries) do
+    extra = Enum.reduce(entries, 0, fn {_label, amt}, sum -> sum + amt end)
+    %{acc | bonus: entries ++ acc.bonus, bonus_total: acc.bonus_total + extra}
+  end
+
+  defp permanent_mana_profile(obj, tapped?, counts_ctx) do
     subtypes = Map.get(obj, :subtypes, [])
     abilities = Map.get(obj, :abilities, [])
     sick? = :creature in Map.get(obj, :types, []) and Map.get(obj, :summoning_sick?, false)
     from_subtypes = if tapped?, do: [], else: basic_land_colors(subtypes)
 
-    {ab_regular, ab_free, ab_sac} =
-      Enum.reduce(abilities, {[], [], []}, &accumulate_ability_mana(&1, &2, tapped?, sick?))
+    {ab_regular, ab_free, ab_yield, ab_sac, ab_bonus} =
+      Enum.reduce(
+        abilities,
+        {[], [], 1, [], []},
+        &accumulate_ability_mana(&1, &2, obj, tapped?, sick?, counts_ctx)
+      )
 
     merged_regular = merge_free_and_pain_symbols(from_subtypes ++ ab_free, ab_regular)
     merged_free = Enum.uniq(from_subtypes ++ ab_free)
-    {merged_regular, merged_free, ab_sac |> Enum.uniq() |> sort_mana_symbols()}
+
+    {merged_regular, merged_free, ab_yield, ab_sac |> Enum.uniq() |> sort_mana_symbols(),
+     ab_bonus}
   end
 
-  defp accumulate_ability_mana(ab, {r_acc, f_acc, s_acc}, tapped?, sick?) do
+  defp accumulate_ability_mana(
+         ab,
+         {r_acc, f_acc, y_acc, s_acc, b_acc},
+         obj,
+         tapped?,
+         sick?,
+         counts_ctx
+       ) do
     text = Map.get(ab, :text) || ""
 
     cond do
       sacrifice_mana_ability?(text) ->
-        {r_acc, f_acc, s_acc ++ extract_ability_mana_colors(text, false)}
+        {r_acc, f_acc, y_acc, s_acc ++ extract_ability_mana_colors(text, false), b_acc}
+
+      group_tap_mana_ability?(text) ->
+        bonus = compute_group_tap_bonus(obj, text, counts_ctx)
+        {r_acc, f_acc, y_acc, s_acc, bonus ++ b_acc}
 
       tapped? or (sick? and tap_cost_ability?(text)) ->
-        {r_acc, f_acc, s_acc}
+        {r_acc, f_acc, y_acc, s_acc, b_acc}
 
       true ->
         pain? = pain_mana_ability?(text)
         syms = extract_ability_mana_colors(text, pain?)
         free = if pain?, do: [], else: syms
-        {r_acc ++ syms, f_acc ++ free, s_acc}
+        ab_yield = compute_ability_mana_yield(text, counts_ctx)
+        {r_acc ++ syms, f_acc ++ free, max(y_acc, ab_yield), s_acc, b_acc}
     end
+  end
+
+  defp group_tap_mana_ability?(text) do
+    down = String.downcase(text)
+    String.contains?(down, "tap three untapped ") and String.contains?(text, "Add {")
+  end
+
+  defp compute_group_tap_bonus(obj, text, %{untapped: untapped_map}) do
+    case Regex.run(~r/Tap three untapped ([A-Za-z]+) you control: Add ((?:\{[WUBRGC]\})+)/i, text) do
+      [_, raw_sub, mana_str] ->
+        sub_key = normalize_plural_subtype(raw_sub)
+        untapped_n = Map.get(untapped_map, sub_key, 0)
+        groups = div(untapped_n, 3)
+
+        if groups > 0 do
+          per_group = length(scan_mana_symbols(mana_str))
+          total = groups * per_group
+          name = Map.get(obj, :name) || "group tap"
+          [{"#{total} via #{name} (#{untapped_n} untapped #{raw_sub})", total}]
+        else
+          []
+        end
+
+      _ ->
+        []
+    end
+  end
+
+  defp compute_ability_mana_yield(text, %{all: subtype_map}) do
+    case Regex.run(~r/Add \{[WUBRGC]\} for each ([A-Za-z]+) you control/i, text) do
+      [_, raw_sub] ->
+        Map.get(subtype_map, String.downcase(raw_sub), 1)
+
+      _ ->
+        # Handle fixed multi-mana like "Add {G}{G}" or "Add {C}{C}" (without "or")
+        case Regex.run(~r/Add ((?:\{[WUBRGC]\}){2,})\./, text) do
+          [_, syms] -> length(scan_mana_symbols(syms))
+          _ -> 1
+        end
+    end
+  end
+
+  defp normalize_plural_subtype(raw) do
+    down = String.downcase(raw)
+
+    cond do
+      String.ends_with?(down, "ves") -> String.replace_suffix(down, "ves", "f")
+      String.ends_with?(down, "s") -> String.trim_trailing(down, "s")
+      true -> down
+    end
+  end
+
+  defp format_bonus_mana_note([]), do: ""
+
+  defp format_bonus_mana_note(entries) do
+    # Deduplicate identical Heritage Druid notes when multiple copies are on board
+    unique_labels = entries |> Enum.map(&elem(&1, 0)) |> Enum.uniq()
+    " (+ tap mana: #{Enum.join(unique_labels, ", ")})"
   end
 
   defp merge_free_and_pain_symbols(free_syms, all_syms) do
@@ -545,11 +687,12 @@ defmodule PremeAgents.ModelContext do
         lib_n = Map.get(p.library, :count, 0)
         gy_n = length(p.graveyard)
         mana = format_mana_pool(p.mana_pool)
+        opp_mana = if pid != me, do: " untapped=#{format_untapped_mana(proj, pid)}", else: ""
         counters = if map_size(p.counters) > 0, do: " counters=#{inspect(p.counters)}", else: ""
         emblems = if p.emblems != [], do: " emblems=#{Enum.join(p.emblems, ", ")}", else: ""
         lost = if Map.get(p, :lost?, false), do: " [LOST]", else: ""
 
-        "  #{tag}: life=#{p.life} hand=#{hand_n} lib=#{lib_n} gy=#{gy_n}#{mana}#{counters}#{emblems}#{lost}"
+        "  #{tag}: life=#{p.life} hand=#{hand_n} lib=#{lib_n} gy=#{gy_n}#{mana}#{opp_mana}#{counters}#{emblems}#{lost}"
       end)
 
     "PLAYERS:\n" <> Enum.join(lines, "\n")
@@ -664,7 +807,7 @@ defmodule PremeAgents.ModelContext do
           Enum.split_with(objs, &(:land in &1.types and :creature not in &1.types))
 
         land_summary = summarize_lands(lands)
-        nonland_lines = Enum.map(nonlands, &("    " <> StateFormatter.format_object(&1, true)))
+        nonland_lines = Enum.map(nonlands, &("    " <> format_object(&1, true)))
 
         body =
           ([land_summary] ++ nonland_lines)
@@ -682,14 +825,37 @@ defmodule PremeAgents.ModelContext do
   defp summarize_lands([]), do: ""
 
   defp summarize_lands(lands) do
-    {simple, special} =
-      Enum.split_with(lands, fn l ->
-        :basic in l.supertypes and map_size(l.counters) == 0 and is_nil(l.attached_to)
-      end)
+    {simple, special} = Enum.split_with(lands, &compact_mana_land?/1)
 
     simple_str = format_simple_lands(simple)
-    special_lines = Enum.map(special, &("    " <> StateFormatter.format_object(&1, true)))
+    special_lines = Enum.map(special, &("    " <> format_object(&1, true)))
     Enum.reject([simple_str | special_lines], &(&1 == "")) |> Enum.join("\n")
+  end
+
+  defp compact_mana_land?(l) do
+    map_size(l.counters) == 0 and is_nil(l.attached_to) and
+      :artifact not in Map.get(l, :types, []) and
+      (:basic in l.supertypes or pure_mana_nonbasic_land?(l))
+  end
+
+  defp pure_mana_nonbasic_land?(l) do
+    abs = Map.get(l, :abilities, [])
+    kws = Map.get(l, :keywords, [])
+
+    kws == [] and
+      abs != [] and
+      Enum.all?(abs, fn ab ->
+        text = Map.get(ab, :text) || ""
+        down = String.downcase(text)
+
+        String.contains?(text, "Add {") or
+          String.contains?(text, "Add one mana") or
+          String.contains?(down, "enters tapped") or
+          String.contains?(down, "enters, scry") or
+          String.contains?(down, "enters, you gain") or
+          String.contains?(down, "enters, you may pay 2 life") or
+          String.starts_with?(down, "cycling")
+      end)
   end
 
   defp format_simple_lands([]), do: ""
@@ -697,27 +863,117 @@ defmodule PremeAgents.ModelContext do
   defp format_simple_lands(simple) do
     grouped =
       simple
-      |> Enum.group_by(fn l -> {l.name, l.tapped?} end)
+      |> Enum.group_by(fn l -> {l.name, l.tapped?, land_color_tag(l)} end)
       |> Enum.sort()
       |> Enum.map_join(", ", &format_land_group/1)
 
     "    Lands: #{grouped}"
   end
 
-  defp format_land_group({{name, tapped?}, list}) do
-    "#{length(list)}x #{name}(#{if(tapped?, do: "t", else: "u")})"
+  defp land_color_tag(l) do
+    if :basic in l.supertypes do
+      ""
+    else
+      {syms, _free, _yield, _sac, _bonus} =
+        permanent_mana_profile(l, false, %{all: %{}, untapped: %{}})
+
+      if syms == [], do: "", else: ", " <> Enum.join(syms, "/")
+    end
+  end
+
+  defp format_land_group({{name, tapped?, color_tag}, list}) do
+    "#{length(list)}x #{name}(#{if(tapped?, do: "t", else: "u")}#{color_tag})"
   end
 
   defp format_hand(%{hand: hand}) when is_list(hand) do
     if hand == [] do
       "YOUR HAND: (empty)"
     else
-      lines = Enum.map(hand, &("  " <> StateFormatter.format_object(&1, false)))
+      lines = Enum.map(hand, &("  " <> format_object(&1, false)))
       "YOUR HAND:\n" <> Enum.join(lines, "\n")
     end
   end
 
   defp format_hand(_), do: ""
+
+  @doc """
+  Formats a single card/permanent with generous ability text (up to
+  `#{@max_ability_text_len}` chars) so multi-ability planeswalkers and
+  equipment are never truncated.
+  """
+  @spec format_object(map(), boolean()) :: String.t()
+  def format_object(obj, on_bf?) do
+    name = obj.name || "Face-down"
+    cost = format_obj_cost(Map.get(obj, :mana_cost))
+    types = format_obj_types(obj)
+    pt = format_obj_stats(obj)
+    flags = format_obj_flags(obj, on_bf?)
+    text = compact_abilities(obj)
+    suffix = if text == "", do: "", else: " — #{text}"
+    "[##{obj.object_id}] #{name}#{cost} (#{types}#{pt})#{flags}#{suffix}"
+  end
+
+  defp format_obj_cost(nil), do: ""
+
+  defp format_obj_cost(mc) when is_map(mc) do
+    case ManaCost.format(mc) do
+      "" -> ""
+      s -> " #{s}"
+    end
+  end
+
+  defp format_obj_cost(_), do: ""
+
+  defp format_obj_types(obj) do
+    base = Enum.map_join(Map.get(obj, :types, []), " ", &Atom.to_string/1)
+
+    case Map.get(obj, :subtypes, []) do
+      [] -> base
+      subs when length(subs) > 12 -> "#{base} - All Creature Types"
+      subs -> "#{base} - #{Enum.join(subs, " ")}"
+    end
+  end
+
+  defp format_obj_stats(obj) do
+    cond do
+      not is_nil(Map.get(obj, :power)) and not is_nil(Map.get(obj, :toughness)) ->
+        " #{obj.power}/#{obj.toughness}"
+
+      not is_nil(Map.get(obj, :loyalty)) ->
+        " loyalty=#{obj.loyalty}"
+
+      not is_nil(Map.get(obj, :defense)) ->
+        " def=#{obj.defense}"
+
+      true ->
+        ""
+    end
+  end
+
+  defp format_obj_flags(obj, on_bf?) do
+    parts =
+      []
+      |> maybe_add_flag(on_bf? and Map.get(obj, :tapped?, false), "TAPPED")
+      |> maybe_add_flag(on_bf? and Map.get(obj, :summoning_sick?, false), "sick")
+      |> maybe_add_flag(
+        on_bf? and Map.get(obj, :damage_marked, 0) > 0,
+        "dmg=#{obj.damage_marked}"
+      )
+      |> maybe_add_flag(
+        map_size(Map.get(obj, :counters, %{})) > 0,
+        "ctr=#{format_obj_counters(Map.get(obj, :counters, %{}))}"
+      )
+      |> maybe_add_flag(not is_nil(Map.get(obj, :attached_to)), "on=##{obj.attached_to}")
+
+    if parts == [], do: "", else: " [" <> Enum.join(parts, ", ") <> "]"
+  end
+
+  defp format_obj_counters(counters) do
+    Enum.map_join(counters, ",", fn {k, v} -> "#{v}x#{k}" end)
+  end
+
+  defp maybe_add_flag(list, true, item), do: list ++ [item]
+  defp maybe_add_flag(list, _, _item), do: list
 
   defp format_graveyards(proj) do
     lines = Enum.flat_map(proj.turn_order, &format_player_graveyard(proj, &1))
@@ -732,7 +988,15 @@ defmodule PremeAgents.ModelContext do
       gy ->
         names = gy |> Enum.take(@max_graveyard_names) |> Enum.map_join(", ", &(&1.name || "card"))
         extra = overflow_suffix(length(gy), @max_graveyard_names)
-        ["  #{pid}: #{names}#{extra}"]
+
+        inst_sorc =
+          Enum.count(gy, fn obj ->
+            types = Map.get(obj, :types, [])
+            :instant in types or :sorcery in types
+          end)
+
+        count_note = if inst_sorc > 0, do: " (#{inst_sorc} inst/sorc)", else: ""
+        ["  #{pid}#{count_note}: #{names}#{extra}"]
     end
   end
 
@@ -875,8 +1139,14 @@ defmodule PremeAgents.ModelContext do
 
   defp event_card_name(ev) do
     case Map.get(ev, :card) do
-      %{name: n} when is_binary(n) -> n
-      _ -> Map.get(ev, :name) || Map.get(ev, :source_name)
+      %{name: n} when is_binary(n) and n != "" ->
+        n
+
+      _ ->
+        case Map.get(ev, :source) do
+          %{name: n} when is_binary(n) and n != "" -> n
+          _ -> Map.get(ev, :name) || Map.get(ev, :source_name)
+        end
     end
   end
 
@@ -888,6 +1158,8 @@ defmodule PremeAgents.ModelContext do
       |> Enum.filter(&(is_binary(&1) and &1 != ""))
       |> Enum.join(" / ")
 
-    if String.length(text) > 180, do: String.slice(text, 0, 179) <> "…", else: text
+    if String.length(text) > @max_ability_text_len,
+      do: String.slice(text, 0, @max_ability_text_len - 1) <> "…",
+      else: text
   end
 end
