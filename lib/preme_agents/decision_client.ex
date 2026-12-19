@@ -22,6 +22,18 @@ defmodule PremeAgents.DecisionClient do
   @default_gemini_model "gemini-decision-2"
   @default_jev_model "jev-latest"
   @max_choice_options 255
+  @library_relevant_prompts [
+    :mulligan,
+    :mulligan_bottom,
+    :scry,
+    :surveil,
+    :search_library,
+    :choose_objects,
+    :order_library_cards,
+    :choose_cast_from_exile,
+    :choose_card_name,
+    :choose_starting_player
+  ]
 
   @type backend :: :jev | :gemini | :heuristic
 
@@ -220,7 +232,8 @@ defmodule PremeAgents.DecisionClient do
 
       qspec = %{
         proj: proj,
-        input: ModelContext.format_view(proj, ctx, recent_events),
+        input:
+          ModelContext.format_view(proj, Map.put(ctx, :include_my_library?, false), recent_events),
         qkey: "action",
         kind: :priority,
         question: "Priority decision",
@@ -245,8 +258,10 @@ defmodule PremeAgents.DecisionClient do
     if ctx.backend == :heuristic do
       answer_prompt_heuristic(proj, prompt, recent_events, ctx)
     else
+      view_ctx = Map.put(ctx, :include_my_library?, kind in @library_relevant_prompts)
+
       input =
-        ModelContext.format_view(proj, ctx, recent_events) <>
+        ModelContext.format_view(proj, view_ctx, recent_events) <>
           "\n\nPENDING PROMPT (#{kind}): #{Map.get(prompt, :message, "")}"
 
       fallback = fn c ->
@@ -3194,10 +3209,25 @@ defmodule PremeAgents.DecisionClient do
     obj = if is_map(card), do: card, else: StateFormatter.find_object(proj, card)
     base = pretty_card(card, proj)
 
+    counter_tags =
+      case obj && Map.get(obj, :counters) do
+        map when is_map(map) and map_size(map) > 0 ->
+          map
+          |> Enum.filter(fn {_k, v} -> is_integer(v) and v > 0 end)
+          |> Enum.sort_by(fn {k, _v} -> to_string(k) end)
+          |> Enum.map(fn {k, v} -> "#{v}x #{k}" end)
+
+        _ ->
+          []
+      end
+
     flags =
-      []
-      |> then(&if(obj && Map.get(obj, :summoning_sick?, false), do: ["sick" | &1], else: &1))
-      |> then(&if(obj && Map.get(obj, :tapped?, false), do: ["tapped" | &1], else: &1))
+      counter_tags
+      |> then(
+        &if(obj && is_integer(Map.get(obj, :attached_to)), do: &1 ++ ["equipped"], else: &1)
+      )
+      |> then(&if(obj && Map.get(obj, :tapped?, false), do: &1 ++ ["tapped"], else: &1))
+      |> then(&if(obj && Map.get(obj, :summoning_sick?, false), do: &1 ++ ["sick"], else: &1))
 
     if flags == [], do: base, else: "#{base} [#{Enum.join(flags, ", ")}]"
   end

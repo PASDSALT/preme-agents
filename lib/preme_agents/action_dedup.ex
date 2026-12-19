@@ -43,7 +43,8 @@ defmodule PremeAgents.ActionDedup do
         redundant_equipment_reequip?(act, bf_by_id, bf) or
         pointless_nonbasic_land_destruction?(act, bf_by_id, bf) or
         pointless_self_counterspell?(act, all_by_id, proj) or
-        pointless_opp_main_combat_ability?(act, bf_by_id, proj)
+        pointless_buff_aura_without_creatures?(act, all_by_id, bf) or
+        pointless_opp_main_combat_ability?(act, bf_by_id, bf, proj)
     end)
   end
 
@@ -617,7 +618,50 @@ defmodule PremeAgents.ActionDedup do
     end)
   end
 
-  defp pointless_opp_main_combat_ability?({:activate_ability, oid, ab_id}, by_id, proj) do
+  defp pointless_buff_aura_without_creatures?({:cast_spell, oid, _opts}, all_by_id, bf),
+    do: check_buff_aura_without_creatures(Map.get(all_by_id, oid), bf)
+
+  defp pointless_buff_aura_without_creatures?({:cast_spell, oid}, all_by_id, bf),
+    do: check_buff_aura_without_creatures(Map.get(all_by_id, oid), bf)
+
+  defp pointless_buff_aura_without_creatures?(_act, _all_by_id, _bf), do: false
+
+  defp check_buff_aura_without_creatures(%{subtypes: subtypes} = obj, bf) do
+    ctrl = Map.get(obj, :controller_id) || Map.get(obj, :owner_id)
+
+    "Aura" in List.wrap(subtypes) and pure_buff_creature_aura?(obj) and
+      not Enum.any?(bf, fn perm ->
+        perm.controller_id == ctrl and :creature in Map.get(perm, :types, [])
+      end)
+  end
+
+  defp check_buff_aura_without_creatures(_, _bf), do: false
+
+  defp pure_buff_creature_aura?(obj) do
+    text =
+      obj
+      |> Map.get(:abilities, [])
+      |> Enum.map_join(" ", &to_string(Map.get(&1, :text, "")))
+      |> String.downcase()
+
+    String.contains?(text, "enchant creature") and
+      String.contains?(text, "gets +") and
+      not Enum.any?(
+        [
+          "gets -",
+          "can't attack",
+          "can't block",
+          "doesn't untap",
+          "control enchanted",
+          "sacrifice",
+          "damage",
+          "loses all abilities"
+        ],
+        &String.contains?(text, &1)
+      )
+  end
+
+  defp pointless_opp_main_combat_ability?({:activate_ability, oid, ab_id}, by_id, bf, proj) do
     case Map.get(by_id, oid) do
       %{zone: :battlefield, controller_id: ctrl} = obj ->
         stack = Map.get(proj, :stack, [])
@@ -629,8 +673,11 @@ defmodule PremeAgents.ActionDedup do
           pure_regen_ability?(obj, ab_id) ->
             no_destruction_danger?(stack, step, proj)
 
+          pure_phase_out_ability?(obj, ab_id) ->
+            no_destruction_danger?(stack, step, proj) and not controls_board_wipe?(bf, ctrl)
+
           pure_temp_combat_pump?(obj, ab_id) ->
-            stack == [] and
+            (stack == [] or no_destruction_danger?(stack, step, proj)) and
               ((ctrl != active and phase in [:precombat_main, :postcombat_main, :ending]) or
                  (ctrl == active and phase in [:postcombat_main, :ending]))
 
@@ -643,7 +690,30 @@ defmodule PremeAgents.ActionDedup do
     end
   end
 
-  defp pointless_opp_main_combat_ability?(_act, _by_id, _proj), do: false
+  defp pointless_opp_main_combat_ability?(_act, _by_id, _bf, _proj), do: false
+
+  defp pure_phase_out_ability?(obj, ab_id) do
+    case Enum.find(Map.get(obj, :abilities, []), &(Map.get(&1, :id) == ab_id)) do
+      %{text: text} when is_binary(text) ->
+        down = String.downcase(text)
+
+        String.contains?(down, "phases out") and
+          not Enum.any?(["target", "draw", "damage", "counter"], &String.contains?(down, &1))
+
+      _ ->
+        false
+    end
+  end
+
+  defp controls_board_wipe?(bf, ctrl) do
+    Enum.any?(bf, fn perm ->
+      perm.controller_id == ctrl and
+        Enum.any?(Map.get(perm, :abilities, []), fn ab ->
+          down = String.downcase(to_string(Map.get(ab, :text, "")))
+          String.contains?(down, "destroy all")
+        end)
+    end)
+  end
 
   defp no_destruction_danger?([], step, proj) do
     not (step == :combat_damage or

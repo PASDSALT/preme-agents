@@ -172,7 +172,8 @@ defmodule PremeAgents.ModelContext do
       opp_name = Map.get(ctx, :opponent_deck_name, "")
       opp_plan = Map.get(ctx, :opponent_deck_strategy, "")
 
-      my_line = format_my_deck_section(proj, me, my_name, my_plan, my_cards)
+      include_my_lib? = Map.get(ctx, :include_my_library?, true)
+      my_line = format_my_deck_section(proj, me, my_name, my_plan, my_cards, include_my_lib?)
       opp_line = format_opp_deck_section(proj, opp_id, opp_name, opp_plan, opp_cards)
 
       lines = Enum.reject([my_line, opp_line], &(&1 == ""))
@@ -183,12 +184,12 @@ defmodule PremeAgents.ModelContext do
     end
   end
 
-  defp format_my_deck_section(_proj, _me, "", "", []), do: ""
+  defp format_my_deck_section(_proj, _me, "", "", [], _include_lib?), do: ""
 
-  defp format_my_deck_section(proj, me, name, plan, deck_cards) do
+  defp format_my_deck_section(proj, me, name, plan, deck_cards, include_lib?) do
     header = "  Your deck (#{name}): #{plan}" |> String.trim()
 
-    if deck_cards == [] do
+    if deck_cards == [] or not include_lib? do
       header
     else
       seen = my_seen_card_counts(proj, me)

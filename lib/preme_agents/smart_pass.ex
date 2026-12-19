@@ -186,7 +186,7 @@ defmodule PremeAgents.SmartPass do
     end
   end
 
-  defp quiet_empty_stack_step?(proj, pid, step, _legal) do
+  defp quiet_empty_stack_step?(proj, pid, step, legal) do
     active = Map.get(proj, :active_player_id)
     phase = Map.get(proj, :phase)
     eff_step = step || phase
@@ -197,7 +197,70 @@ defmodule PremeAgents.SmartPass do
       (eff_step == :precombat_main and active != pid and
          not active_has_attack_trigger?(proj, active)) or
       (eff_step in [:declare_attackers, :declare_blockers] and
-         no_attackers?(Map.get(proj, :combat)))
+         no_attackers?(Map.get(proj, :combat))) or
+      (eff_step == :declare_attackers and
+         not defender_has_untapped_creature?(proj, active) and
+         (active == pid or not has_blocker_creator_or_untapper?(proj, legal)))
+  end
+
+  defp defender_has_untapped_creature?(proj, active_pid) do
+    proj
+    |> Map.get(:battlefield, [])
+    |> Enum.any?(fn obj ->
+      obj.controller_id != active_pid and
+        :creature in Map.get(obj, :types, []) and
+        not Map.get(obj, :tapped?, false)
+    end)
+  end
+
+  defp has_blocker_creator_or_untapper?(proj, legal) do
+    by_id = StateFormatter.index_objects(proj)
+
+    Enum.any?(legal, fn
+      :pass_priority ->
+        false
+
+      :concede ->
+        false
+
+      {:activate_mana_ability, _, _} ->
+        false
+
+      {:cast_spell, oid, _opts} ->
+        spell_can_make_or_untap_blocker?(Map.get(by_id, oid))
+
+      {:cast_spell, oid} ->
+        spell_can_make_or_untap_blocker?(Map.get(by_id, oid))
+
+      {:activate_ability, oid, ab_id} ->
+        ability_can_make_or_untap_blocker?(Map.get(by_id, oid), ab_id)
+
+      _other ->
+        true
+    end)
+  end
+
+  defp spell_can_make_or_untap_blocker?(nil), do: true
+
+  defp spell_can_make_or_untap_blocker?(obj) do
+    :creature in Map.get(obj, :types, []) or
+      Enum.any?(Map.get(obj, :abilities, []), fn ab ->
+        down = String.downcase(to_string(Map.get(ab, :text, "")))
+        Enum.any?(["create ", "becomes a", "untap "], &String.contains?(down, &1))
+      end)
+  end
+
+  defp ability_can_make_or_untap_blocker?(nil, _ab_id), do: true
+
+  defp ability_can_make_or_untap_blocker?(obj, ab_id) do
+    case Enum.find(Map.get(obj, :abilities, []), &(Map.get(&1, :id) == ab_id)) do
+      %{text: text} when is_binary(text) ->
+        down = String.downcase(text)
+        Enum.any?(["create ", "becomes a", "untap ", "cycling"], &String.contains?(down, &1))
+
+      _ ->
+        true
+    end
   end
 
   defp active_has_attack_trigger?(proj, active_pid) do

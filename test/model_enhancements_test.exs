@@ -1457,4 +1457,199 @@ defmodule PremeAgents.ModelEnhancementsTest do
     assert bf_view =~ "Siege Rhino (creature 4/5) — Trample"
     refute bf_view =~ "When Siege Rhino enters, each opponent loses 3 life"
   end
+
+  test "Iteration 3: phase-out/buff-aura pruning, zero-blocker declare_attackers auto-pass, compact priority view, and Jitte legend tags" do
+    # 1. Rainbow Efreet phasing pruned on empty stack without Disk, preserved with Disk or removal on stack
+    efreet =
+      card(970, "Rainbow Efreet",
+        zone: :battlefield,
+        types: [:creature],
+        power: 3,
+        toughness: 1,
+        abilities: [%{id: :phase, text: "{U}{U}: Rainbow Efreet phases out."}]
+      )
+
+    disk =
+      card(971, "Nevinyrral's Disk",
+        zone: :battlefield,
+        types: [:artifact],
+        abilities: [
+          %{id: :wipe, text: "{1}, {T}: Destroy all artifacts, creatures, and enchantments."}
+        ]
+      )
+
+    empty_no_disk =
+      base_proj(%{battlefield: [efreet], phase: :ending, step: :end_step, stack: []})
+
+    assert ActionDedup.prune_redundant_actions(
+             [:pass_priority, {:activate_ability, 970, :phase}],
+             empty_no_disk
+           ) == [:pass_priority]
+
+    with_disk =
+      base_proj(%{battlefield: [efreet, disk], phase: :ending, step: :end_step, stack: []})
+
+    assert ActionDedup.prune_redundant_actions(
+             [:pass_priority, {:activate_ability, 970, :phase}],
+             with_disk
+           ) == [:pass_priority, {:activate_ability, 970, :phase}]
+
+    # 2. Pure buff Aura (Empyrial Armor) pruned when caster controls 0 creatures
+    armor =
+      card(972, "Empyrial Armor",
+        zone: :hand,
+        types: [:enchantment],
+        subtypes: ["Aura"],
+        abilities: [
+          %{id: 1, text: "Enchant creature"},
+          %{id: 2, text: "Enchanted creature gets +1/+1 for each card in your hand."}
+        ]
+      )
+
+    opp_efreet = %{efreet | object_id: 973, controller_id: "seat2"}
+
+    no_my_creatures =
+      base_proj(%{battlefield: [opp_efreet]})
+      |> put_in([:players, "seat1", :hand], [armor])
+
+    assert ActionDedup.prune_redundant_actions(
+             [:pass_priority, {:cast_spell, 972, %{}}],
+             no_my_creatures
+           ) == [:pass_priority]
+
+    # 3. SmartPass auto-passes declare_attackers when defender has 0 untapped creatures (preserving blocker creators)
+    attacker =
+      card(974, "Monastery Swiftspear",
+        zone: :battlefield,
+        types: [:creature],
+        power: 1,
+        toughness: 2,
+        tapped?: true
+      )
+
+    bolt =
+      card(975, "Lightning Bolt",
+        zone: :hand,
+        controller_id: "seat2",
+        types: [:instant],
+        abilities: [%{id: 1, text: "Lightning Bolt deals 3 damage to any target."}]
+      )
+
+    colonnade =
+      card(976, "Celestial Colonnade",
+        zone: :battlefield,
+        controller_id: "seat2",
+        types: [:land],
+        abilities: [
+          %{
+            id: :anim,
+            text: "{3}{W}{U}: Until end of turn, Celestial Colonnade becomes a 4/4 creature."
+          }
+        ]
+      )
+
+    da_no_blockers =
+      base_proj(%{
+        active_player_id: "seat1",
+        phase: :combat,
+        step: :declare_attackers,
+        combat: %{attackers: [%{attacker_id: 974, blockers: []}]},
+        battlefield: [attacker, colonnade]
+      })
+      |> put_in([:players, "seat2", :hand], [bolt])
+
+    # Active player auto-passes declare_attackers (still gets declare_blockers right after)
+    assert SmartPass.auto_pass?(
+             da_no_blockers,
+             "seat1",
+             [:pass_priority, {:cast_spell, 975, %{}}],
+             true
+           )
+
+    # Defender with only Lightning Bolt auto-passes declare_attackers (still gets declare_blockers before damage)
+    assert SmartPass.auto_pass?(
+             da_no_blockers,
+             "seat2",
+             [:pass_priority, {:cast_spell, 975, %{}}],
+             true
+           )
+
+    # Defender with Celestial Colonnade animation KEEPS declare_attackers priority to animate a blocker!
+    refute SmartPass.auto_pass?(
+             da_no_blockers,
+             "seat2",
+             [:pass_priority, {:activate_ability, 976, :anim}],
+             true
+           )
+
+    # 4. ModelContext omits "Remaining in your library" when include_my_library?: false
+    deck_ctx = %{
+      deck_name: "Jeskai",
+      deck_strategy: "Tempo plan",
+      deck_cards: [%{card: "Lightning Strike", count: 4}],
+      opponent_deck_name: "Abzan",
+      opponent_deck_strategy: "Midrange plan",
+      opponent_deck_cards: [%{card: "Siege Rhino", count: 4}],
+      include_my_library?: false
+    }
+
+    compact_obs = ModelContext.format_view(base_proj(), deck_ctx, [])
+    assert compact_obs =~ "Your deck (Jeskai): Tempo plan"
+    refute compact_obs =~ "Remaining in your library"
+    assert compact_obs =~ "Opponent unseen"
+
+    # 5. Legend rule labels include counter counts and equipped tag (e.g. Umezawa's Jitte)
+    jitte_charged =
+      card(980, "Umezawa's Jitte",
+        zone: :battlefield,
+        types: [:artifact],
+        subtypes: ["Equipment"],
+        counters: %{charge: 2},
+        attached_to: 974
+      )
+
+    jitte_fresh =
+      card(981, "Umezawa's Jitte",
+        zone: :battlefield,
+        types: [:artifact],
+        subtypes: ["Equipment"],
+        counters: %{}
+      )
+
+    test_pid = self()
+
+    http_fun = fn _url, _headers, body ->
+      payload = JSON.decode!(body)
+      send(test_pid, {:jitte_payload, payload})
+      {qkey, qdef} = Enum.at(payload["questions"], 0)
+      first_opt = qdef["criteria"] |> Map.keys() |> Enum.sort() |> hd()
+
+      {:ok,
+       {200, [],
+        JSON.encode!(%{
+          "usage" => %{"input_tokens" => 50},
+          "answers" => %{qkey => %{"choice" => first_opt, "probabilities" => %{first_opt => 1.0}}}
+        })}}
+    end
+
+    ctx = DecisionClient.new_ctx(backend: :jev, api_key: "test", http_fun: http_fun)
+    proj_jitte = base_proj(%{battlefield: [attacker, jitte_charged, jitte_fresh]})
+
+    {_kept, jitte_trace, _ctx} =
+      DecisionClient.answer_prompt(
+        proj_jitte,
+        %{
+          kind: :legend_rule,
+          message: "Keep one Jitte",
+          options: %{candidates: [jitte_charged, jitte_fresh]}
+        },
+        [],
+        ctx
+      )
+
+    assert_received {:jitte_payload, _}
+    labels = Enum.map(jitte_trace.options, & &1.label)
+    assert Enum.any?(labels, &(&1 =~ "2x charge" and &1 =~ "equipped"))
+    assert length(Enum.uniq(labels)) == 2
+  end
 end
