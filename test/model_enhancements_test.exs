@@ -3197,4 +3197,317 @@ defmodule PremeAgents.ModelEnhancementsTest do
     assert_received {:shared_fac_qs, f_qs}
     assert Enum.sort(f_qs) == ["action", "action_act", "action_active", "action_rev"]
   end
+
+  test "iteration 13: go-wide/trample guaranteed lethal, lifelink survival, sweeper math, Fireblast guard, draw timing, and threat priority tags" do
+    test_pid = self()
+
+    # 1. Go-wide guaranteed lethal even through an untapped blocker (4x 2/2 vs 1x 3/3 at 6 opp life)
+    bears =
+      for id <- 1120..1123 do
+        card(id, "Grizzly Bears",
+          zone: :battlefield,
+          types: [:creature],
+          power: 2,
+          toughness: 2
+        )
+      end
+
+    opp_blk =
+      card(1124, "Centaur Courser",
+        controller_id: "seat2",
+        zone: :battlefield,
+        types: [:creature],
+        power: 3,
+        toughness: 3
+      )
+
+    gw_proj =
+      base_proj(%{battlefield: bears ++ [opp_blk], phase: :combat, step: :declare_attackers})
+      |> put_in([:players, "seat2", :life], 6)
+
+    {:joint, atk_items} =
+      CoordinatedDecision.plan_attackers(
+        gw_proj,
+        [1120, 1121, 1122, 1123],
+        [{:player, "seat2"}],
+        fn _, _ -> "seat2 (6 life)" end,
+        tactical_hints?: true
+      )
+
+    all_four = Enum.find(atk_items, fn {asgn, _, _} -> map_size(asgn) == 4 end)
+    assert elem(all_four, 1) =~ "GUARANTEED LETHAL (6+ dmg even through blocks vs 6 life)"
+
+    # With a 3/3 Lifelink blocker instead, 4x 2/2 is NOT guaranteed lethal at 6 life (stops 2 + gains 3 = net 3)
+    ll_blk = %{opp_blk | keywords: [:lifelink]}
+    ll_proj = %{gw_proj | battlefield: bears ++ [ll_blk]}
+
+    {:joint, ll_items} =
+      CoordinatedDecision.plan_attackers(
+        ll_proj,
+        [1120, 1121, 1122, 1123],
+        [{:player, "seat2"}],
+        fn _, _ -> "seat2 (6 life)" end,
+        tactical_hints?: true
+      )
+
+    all_four_ll = Enum.find(ll_items, fn {asgn, _, _} -> map_size(asgn) == 4 end)
+    refute elem(all_four_ll, 1) =~ "LETHAL"
+
+    # 2. Lifelink blocker survival math in plan_blockers
+    opp_giant =
+      card(1125, "Hill Giant",
+        controller_id: "seat2",
+        zone: :battlefield,
+        types: [:creature],
+        power: 3,
+        toughness: 3
+      )
+
+    opp_flyer =
+      card(1126, "Wind Drake",
+        controller_id: "seat2",
+        zone: :battlefield,
+        types: [:creature],
+        power: 2,
+        toughness: 2,
+        keywords: [:flying]
+      )
+
+    my_ll =
+      card(1127, "Ajani's Sunstriker",
+        zone: :battlefield,
+        types: [:creature],
+        power: 2,
+        toughness: 2,
+        keywords: [:lifelink]
+      )
+
+    blk_proj =
+      base_proj(%{
+        battlefield: [opp_giant, opp_flyer, my_ll],
+        phase: :combat,
+        step: :declare_blockers,
+        combat: %{
+          attackers: [
+            %{attacker_id: 1125, defending: %{kind: :player, player_id: "seat1"}},
+            %{attacker_id: 1126, defending: %{kind: :player, player_id: "seat1"}}
+          ]
+        }
+      })
+      |> put_in([:players, "seat1", :life], 2)
+
+    {:joint, blk_items} = CoordinatedDecision.plan_blockers(blk_proj, [1127], [1125, 1126])
+    ll_block = Enum.find(blk_items, fn {asgn, _, _} -> map_size(asgn) == 1 end)
+    assert elem(ll_block, 1) =~ "+2 lifelink"
+    assert elem(ll_block, 1) =~ "survives at 2 life"
+
+    # 3. Fireblast non-lethal alt-cost warning + Sweeper net value + Sorcery/Instant draw timing
+    mtn1 =
+      card(1130, "Mountain",
+        zone: :battlefield,
+        types: [:land],
+        subtypes: ["Mountain"],
+        abilities: [%{id: 1, text: "{T}: Add {R}."}]
+      )
+
+    mtn2 = %{mtn1 | object_id: 1131}
+
+    isl1 =
+      card(1132, "Island",
+        zone: :battlefield,
+        types: [:land],
+        subtypes: ["Island"],
+        abilities: [%{id: 1, text: "{T}: Add {U}."}]
+      )
+
+    isl2 = %{isl1 | object_id: 1133}
+
+    fireblast =
+      card(1134, "Fireblast",
+        zone: :hand,
+        types: [:instant],
+        mana_cost: %{generic: 4, R: 2},
+        abilities: [
+          %{
+            id: 1,
+            text:
+              "You may sacrifice two Mountains rather than pay this spell's mana cost. Fireblast deals 4 damage to any target."
+          }
+        ]
+      )
+
+    wrath =
+      card(1135, "Day of Judgment",
+        zone: :hand,
+        types: [:sorcery],
+        mana_cost: %{generic: 2, W: 2},
+        abilities: [%{id: 1, text: "Destroy all creatures."}]
+      )
+
+    preordain =
+      card(1136, "Preordain",
+        zone: :hand,
+        types: [:sorcery],
+        mana_cost: %{U: 1},
+        abilities: [%{id: 1, text: "Scry 2, then draw a card."}]
+      )
+
+    ingenuity =
+      card(1137, "Jace's Ingenuity",
+        zone: :hand,
+        types: [:instant],
+        mana_cost: %{generic: 3, U: 2},
+        abilities: [%{id: 1, text: "Draw three cards."}]
+      )
+
+    prio_proj =
+      base_proj(%{
+        battlefield: [mtn1, mtn2, isl1, isl2, opp_giant, opp_flyer],
+        phase: :precombat_main
+      })
+      |> put_in([:players, "seat1", :hand], [fireblast, wrath, preordain, ingenuity])
+      |> put_in([:players, "seat2", :life], 19)
+
+    DecisionClient.choose_action(
+      prio_proj,
+      [
+        :pass_priority,
+        {:cast_spell, 1134, %{using: :alternative}},
+        {:cast_spell, 1135, %{}},
+        {:cast_spell, 1136, %{}},
+        {:cast_spell, 1137, %{}}
+      ],
+      [],
+      DecisionClient.new_ctx(
+        backend: :jev,
+        api_key: "test",
+        http_fun: fn _u, _h, body ->
+          payload = JSON.decode!(body)
+          send(test_pid, {:v13_prio, payload})
+          {qkey, %{"criteria" => crit}} = Enum.at(payload["questions"], 0)
+          first = crit |> Map.keys() |> Enum.sort() |> hd()
+
+          {:ok,
+           {200, [],
+            JSON.encode!(%{
+              "usage" => %{"input_tokens" => 50},
+              "answers" => %{qkey => %{"choice" => first, "probabilities" => %{first => 1.0}}}
+            })}}
+        end
+      )
+    )
+
+    assert_received {:v13_prio, pp}
+    vals = pp["questions"]["action"]["criteria"] |> Map.values()
+    assert Enum.any?(vals, &(&1 =~ "Fireblast" and &1 =~ "WARNING: SACRIFICES YOUR LANDS"))
+
+    assert Enum.any?(
+             vals,
+             &(&1 =~ "Day of Judgment" and
+                 &1 =~ "SWEEPER: destroys 2 opp (5 pwr) vs 0 yours (0 pwr) — GREAT VALUE!")
+           )
+
+    assert Enum.any?(
+             vals,
+             &(&1 =~ "Preordain" and &1 =~ "sorcery-speed — cast on your main phase")
+           )
+
+    assert Enum.any?(
+             vals,
+             &(&1 =~ "Jace's Ingenuity" and
+                 &1 =~ "instant-speed draw — usually better on opponent's end step")
+           )
+
+    # 4. Burn spell target tagging: Augur (1/3 vanilla) gets low-power warning, Archdruid gets ENGINE, Jace gets PLANESWALKER
+    augur =
+      card(1140, "Augur of Bolas",
+        controller_id: "seat2",
+        zone: :battlefield,
+        types: [:creature],
+        power: 1,
+        toughness: 3
+      )
+
+    archdruid =
+      card(1141, "Elvish Archdruid",
+        controller_id: "seat2",
+        zone: :battlefield,
+        types: [:creature],
+        power: 2,
+        toughness: 2,
+        abilities: [
+          %{
+            id: 1,
+            text:
+              "Other Elf creatures you control get +1/+1. {T}: Add {G} for each Elf you control."
+          }
+        ]
+      )
+
+    jace =
+      card(1142, "Jace, the Mind Sculptor",
+        controller_id: "seat2",
+        zone: :battlefield,
+        types: [:planeswalker]
+      )
+
+    bolt_stack =
+      card(1143, "Lightning Bolt",
+        zone: :stack,
+        types: [:instant],
+        abilities: [%{id: 1, text: "Lightning Bolt deals 3 damage to any target."}]
+      )
+      |> Map.put(:stack_info, %{
+        kind: :spell,
+        rules_text: "Lightning Bolt deals 3 damage to any target."
+      })
+
+    tgt_proj = base_proj(%{battlefield: [augur, archdruid, jace], stack: [bolt_stack]})
+
+    DecisionClient.answer_prompt(
+      tgt_proj,
+      %{
+        kind: :choose_targets,
+        message: "Choose target",
+        options: %{
+          legal_targets: [{:object, 1140}, {:object, 1141}, {:object, 1142}, {:player, "seat2"}],
+          min_targets: 1,
+          max_targets: 1,
+          description: "Choose target"
+        }
+      },
+      [],
+      DecisionClient.new_ctx(
+        backend: :jev,
+        api_key: "test",
+        http_fun: fn _u, _h, body ->
+          payload = JSON.decode!(body)
+          send(test_pid, {:v13_tgt, payload})
+          {qkey, %{"criteria" => crit}} = Enum.at(payload["questions"], 0)
+          first = crit |> Map.keys() |> Enum.sort() |> hd()
+
+          {:ok,
+           {200, [],
+            JSON.encode!(%{
+              "usage" => %{"input_tokens" => 50},
+              "answers" => %{qkey => %{"choice" => first, "probabilities" => %{first => 1.0}}}
+            })}}
+        end
+      )
+    )
+
+    assert_received {:v13_tgt, tp}
+    tvals = tp["questions"]["target"]["criteria"] |> Map.values()
+    assert Enum.any?(tvals, &(&1 =~ "Augur of Bolas" and &1 =~ "low-power blocker"))
+
+    assert Enum.any?(
+             tvals,
+             &(&1 =~ "Elvish Archdruid" and &1 =~ "[KILLS IT!]" and &1 =~ "[HIGH-VALUE ENGINE]")
+           )
+
+    assert Enum.any?(
+             tvals,
+             &(&1 =~ "Jace, the Mind Sculptor" and &1 =~ "[HIGH-PRIORITY PLANESWALKER]")
+           )
+  end
 end
