@@ -850,7 +850,9 @@ defmodule PremeAgents.ActionDedup do
           pure_temp_combat_pump?(obj, ab_id) ->
             (stack == [] or no_destruction_danger?(stack, step, proj)) and
               ((ctrl != active and phase in [:precombat_main, :postcombat_main, :ending]) or
-                 (ctrl == active and phase in [:postcombat_main, :ending]))
+                 (ctrl == active and phase in [:postcombat_main, :ending]) or
+                 (ctrl == active and phase == :precombat_main and
+                    self_only_pump?(obj, ab_id) and cannot_attack_this_turn?(obj)))
 
           true ->
             false
@@ -955,15 +957,49 @@ defmodule PremeAgents.ActionDedup do
       %{text: text} when is_binary(text) ->
         down = String.downcase(text)
 
-        String.contains?(down, "gets +") and String.contains?(down, "until end of turn") and
+        effect =
+          case String.split(down, ":", parts: 2) do
+            [_cost, eff] -> eff
+            [eff] -> eff
+          end
+
+        String.contains?(effect, "gets +") and String.contains?(effect, "until end of turn") and
+          not Enum.any?(["sacrifice", "discard"], &String.contains?(down, &1)) and
           not Enum.any?(
-            ["draw", "damage", "life", "counter", "destroy", "exile", "sacrifice", "discard"],
-            &String.contains?(down, &1)
+            ["draw", "damage", "gain", "loses", "counter", "destroy", "exile"],
+            &String.contains?(effect, &1)
           )
 
       _ ->
         false
     end
+  end
+
+  defp self_only_pump?(obj, ab_id) do
+    case Enum.find(Map.get(obj, :abilities, []), &(Map.get(&1, :id) == ab_id)) do
+      %{text: text} when is_binary(text) ->
+        down = String.downcase(text)
+
+        effect =
+          case String.split(down, ":", parts: 2) do
+            [_cost, eff] -> eff
+            [eff] -> eff
+          end
+
+        not Regex.match?(
+          ~r/\b(other|all|target|creatures you control|each (?:creature|other|permanent))\b/,
+          effect
+        )
+
+      _ ->
+        false
+    end
+  end
+
+  defp cannot_attack_this_turn?(obj) do
+    Map.get(obj, :tapped?, false) == true or
+      (Map.get(obj, :summoning_sick?, false) == true and
+         :haste not in Map.get(obj, :keywords, []))
   end
 
   defp pure_self_animation?(obj, ab_id) do

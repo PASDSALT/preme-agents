@@ -2618,4 +2618,219 @@ defmodule PremeAgents.ModelEnhancementsTest do
     assert_received {:burn_payload, bp}
     assert bp["questions"]["action"]["instructions"] =~ "COMBINED LETHAL BURN IN HAND"
   end
+
+  test "iteration 10: mulligan_bottom protects scarce lands, attacker anti-vote-split respects CAUTION, summoning-sick self-pump pruned" do
+    test_pid = self()
+
+    # 1. Putrid Leech summoning-sick precombat self-pump is pruned on empty stack,
+    #    kept when able to attack or when Bolt is on stack; Wild Mongrel discard pump preserved.
+    leech_sick =
+      card(1060, "Putrid Leech",
+        zone: :battlefield,
+        types: [:creature],
+        power: 2,
+        toughness: 2,
+        summoning_sick?: true,
+        abilities: [
+          %{
+            id: 1,
+            text:
+              "Pay 2 life: Putrid Leech gets +2/+2 until end of turn. Activate only once each turn."
+          }
+        ]
+      )
+
+    mongrel_sick =
+      card(1061, "Wild Mongrel",
+        zone: :battlefield,
+        types: [:creature],
+        power: 2,
+        toughness: 2,
+        summoning_sick?: true,
+        abilities: [
+          %{id: 1, text: "Discard a card: Wild Mongrel gets +1/+1 until end of turn."}
+        ]
+      )
+
+    proj_sick = base_proj(%{battlefield: [leech_sick, mongrel_sick], phase: :precombat_main})
+
+    pruned_sick =
+      ActionDedup.prune_redundant_actions(
+        [{:activate_ability, 1060, 1}, {:activate_ability, 1061, 1}, :pass_priority],
+        proj_sick
+      )
+
+    refute {:activate_ability, 1060, 1} in pruned_sick
+    assert {:activate_ability, 1061, 1} in pruned_sick
+
+    # When Putrid Leech is NOT summoning sick, it can pump before attacking
+    leech_ready = %{leech_sick | summoning_sick?: false}
+    proj_ready = base_proj(%{battlefield: [leech_ready], phase: :precombat_main})
+
+    assert {:activate_ability, 1060, 1} in ActionDedup.prune_redundant_actions(
+             [{:activate_ability, 1060, 1}, :pass_priority],
+             proj_ready
+           )
+
+    # When Lightning Bolt is on the stack, even summoning-sick Putrid Leech can pump to survive!
+    bolt_stack =
+      card(1062, "Lightning Bolt",
+        controller_id: "seat2",
+        zone: :stack,
+        types: [:instant],
+        stack_info: %{kind: :spell, rules_text: "Lightning Bolt deals 3 damage to any target."}
+      )
+
+    proj_bolt =
+      base_proj(%{battlefield: [leech_sick], stack: [bolt_stack], phase: :precombat_main})
+
+    assert {:activate_ability, 1060, 1} in ActionDedup.prune_redundant_actions(
+             [{:activate_ability, 1060, 1}, :pass_priority],
+             proj_bolt
+           )
+
+    # 2. mulligan_bottom tags scarce land with CRITICAL DO NOT bottom and high-MV card as good candidate
+    sole_island =
+      card(1070, "Island",
+        zone: :hand,
+        types: [:land],
+        subtypes: [:Island],
+        abilities: [%{id: 1, text: "{T}: Add {U}."}]
+      )
+
+    terror =
+      card(1071, "Tolarian Terror",
+        zone: :hand,
+        types: [:creature],
+        mana_cost: %{generic: 6, U: 1}
+      )
+
+    consider =
+      card(1072, "Consider",
+        zone: :hand,
+        types: [:instant],
+        mana_cost: %{U: 1}
+      )
+
+    mull_proj =
+      base_proj(%{phase: :pregame, step: :pregame, turn_number: 0})
+      |> put_in([:players, "seat1", :hand], [sole_island, terror, consider])
+
+    DecisionClient.answer_prompt(
+      mull_proj,
+      %{
+        kind: :mulligan_bottom,
+        message: "Bottom 1",
+        options: %{hand: [sole_island, terror, consider], count: 1}
+      },
+      [],
+      DecisionClient.new_ctx(
+        backend: :jev,
+        api_key: "test",
+        http_fun: fn _u, _h, body ->
+          payload = JSON.decode!(body)
+          send(test_pid, {:mull_bottom_payload, payload})
+          {qkey, %{"criteria" => crit}} = Enum.at(payload["questions"], 0)
+          first = crit |> Map.keys() |> Enum.sort() |> hd()
+
+          {:ok,
+           {200, [],
+            JSON.encode!(%{
+              "usage" => %{"input_tokens" => 50},
+              "answers" => %{qkey => %{"choice" => first, "probabilities" => %{first => 1.0}}}
+            })}}
+        end
+      )
+    )
+
+    assert_received {:mull_bottom_payload, mp}
+    mb_crit = mp["questions"]["mull_bottom"]["criteria"] |> Map.values()
+
+    assert Enum.any?(
+             mb_crit,
+             &(&1 =~ "Island" and &1 =~ "CRITICAL: only 1 land in hand — DO NOT bottom!")
+           )
+
+    assert Enum.any?(
+             mb_crit,
+             &(&1 =~ "Tolarian Terror" and &1 =~ "high mana cost (MV 7) — good bottom candidate")
+           )
+
+    assert mp["questions"]["mull_bottom"]["instructions"] =~ "NEVER bottom a land"
+
+    # 3. Attacker anti-vote-splitting must NOT override Hold back all into a [CAUTION:] suicide attack
+    bbe =
+      card(1080, "Bloodbraid Elf",
+        zone: :battlefield,
+        types: [:creature],
+        power: 3,
+        toughness: 2,
+        keywords: [:haste]
+      )
+
+    thrinax =
+      card(1081, "Sprouting Thrinax",
+        zone: :battlefield,
+        types: [:creature],
+        power: 3,
+        toughness: 3
+      )
+
+    baneslayer =
+      card(1082, "Baneslayer Angel",
+        controller_id: "seat2",
+        zone: :battlefield,
+        types: [:creature],
+        power: 5,
+        toughness: 5,
+        keywords: [:flying, :first_strike, :lifelink]
+      )
+
+    atk_proj =
+      base_proj(%{
+        battlefield: [bbe, thrinax, baneslayer],
+        phase: :combat,
+        step: :declare_attackers
+      })
+
+    {atk_choice, _trace, _} =
+      DecisionClient.answer_prompt(
+        atk_proj,
+        %{
+          kind: :declare_attackers,
+          message: "Declare attackers",
+          options: %{
+            eligible_attackers: [1080, 1081],
+            valid_defenders: [%{kind: :player, player_id: "seat2"}]
+          }
+        },
+        [],
+        DecisionClient.new_ctx(
+          backend: :jev,
+          api_key: "test",
+          http_fun: fn _u, _h, body ->
+            payload = JSON.decode!(body)
+            {qkey, %{"criteria" => crit}} = Enum.at(payload["questions"], 0)
+            hold_k = Enum.find_value(crit, fn {k, v} -> if v =~ "Hold back", do: k end)
+            other_ks = crit |> Map.keys() |> Enum.reject(&(&1 == hold_k))
+            # Hold back gets 0.39, 3 attack options split 0.25 / 0.22 / 0.14
+            probs =
+              other_ks
+              |> Enum.with_index()
+              |> Enum.into(%{hold_k => 0.39}, fn {k, idx} ->
+                {k, Enum.at([0.25, 0.22, 0.14], idx, 0.0)}
+              end)
+
+            {:ok,
+             {200, [],
+              JSON.encode!(%{
+                "usage" => %{"input_tokens" => 50},
+                "answers" => %{qkey => %{"choice" => hold_k, "probabilities" => probs}}
+              })}}
+          end
+        )
+      )
+
+    assert atk_choice == %{}
+  end
 end

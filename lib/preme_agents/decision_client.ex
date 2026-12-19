@@ -340,6 +340,21 @@ defmodule PremeAgents.DecisionClient do
   defp dispatch_prompt(:mulligan_bottom, proj, _prompt, opts, input, ctx, fallback) do
     cards = Map.get(opts, :hand) || Map.get(opts, :cards, [])
     count = Map.get(opts, :count, 1)
+    tactical? = Map.get(ctx, :tactical_hints?, true)
+
+    single_inst =
+      if tactical? do
+        "Which card should you put on the BOTTOM of your library? NEVER bottom a land when you only have 1-2 lands in hand (you need 2-3 lands to cast spells); bottom high-cost, off-color, or redundant spells instead, and only bottom a land if you have 4+ excess lands."
+      else
+        "Which card should you put on the BOTTOM of your library (choose the weakest / least castable card for your opening hand)?"
+      end
+
+    score_inst =
+      if tactical? do
+        "How strongly should you put this card on the BOTTOM of your library (higher = worse to keep in opening hand; score scarce lands very low and high-cost or off-color spells high)?"
+      else
+        "How strongly should you put this card on the BOTTOM of your library (higher = worse to keep in opening hand)?"
+      end
 
     answer_card_selection(
       %{
@@ -348,10 +363,8 @@ defmodule PremeAgents.DecisionClient do
         kind: :mulligan_bottom,
         qkey: "mull_bottom",
         question: "Put #{count} card#{plural(count)} on bottom",
-        single_instructions:
-          "Which card should you put on the BOTTOM of your library (choose the weakest / least castable card for your opening hand)?",
-        score_instructions:
-          "How strongly should you put this card on the BOTTOM of your library (higher = worse to keep in opening hand)?",
+        single_instructions: single_inst,
+        score_instructions: score_inst,
         verb: "Bottom"
       },
       cards,
@@ -2303,8 +2316,8 @@ defmodule PremeAgents.DecisionClient do
               many
               |> Enum.take(@max_choice_options)
               |> Enum.map(fn {card_obj, n} ->
-                {card_id(card_obj), describe_card_with_count(card_obj, n, proj),
-                 "#{verb} #{pretty_card(card_obj, proj)}"}
+                desc = describe_selection_card(spec, card_obj, n, remaining, proj, c)
+                {card_id(card_obj), desc, "#{verb} #{pretty_card(card_obj, proj)}"}
               end)
 
             case run_single_combat_step(
@@ -2356,7 +2369,8 @@ defmodule PremeAgents.DecisionClient do
       |> ActionDedup.dedup_cards(proj)
       |> Enum.take(@max_choice_options)
       |> Enum.map(fn {c, n} ->
-        {card_id(c), describe_card_with_count(c, n, proj), "#{verb} #{pretty_card(c, proj)}"}
+        desc = describe_selection_card(spec, c, n, cards, proj, ctx)
+        {card_id(c), desc, "#{verb} #{pretty_card(c, proj)}"}
       end)
 
     items =
@@ -2480,6 +2494,114 @@ defmodule PremeAgents.DecisionClient do
 
   defp describe_card_with_count(card, count, proj),
     do: "#{describe_card(card, proj)} (#{count} identical copies)"
+
+  defp describe_selection_card(%{kind: :mulligan_bottom}, card, count, remaining, proj, ctx) do
+    base = describe_card_with_count(card, count, proj)
+
+    if Map.get(ctx, :tactical_hints?, true) do
+      base <> mulligan_bottom_hint(card, remaining, proj)
+    else
+      base
+    end
+  end
+
+  defp describe_selection_card(_spec, card, count, _remaining, proj, _ctx),
+    do: describe_card_with_count(card, count, proj)
+
+  defp mulligan_bottom_hint(card, remaining, proj) do
+    by_id = StateFormatter.index_objects(proj)
+    resolved_rem = Enum.map(remaining, &resolve_selection_obj(&1, by_id))
+    obj = resolve_selection_obj(card, by_id)
+
+    lands = Enum.filter(resolved_rem, &(:land in Map.get(&1, :types, [])))
+    land_count = length(lands)
+    land_colors = hand_land_colors(lands)
+    types = Map.get(obj, :types, [])
+
+    cond do
+      :land in types and land_count <= 2 ->
+        noun = if land_count == 1, do: "land", else: "lands"
+        " [CRITICAL: only #{land_count} #{noun} in hand — DO NOT bottom!]"
+
+      :land in types and land_count >= 5 ->
+        " [EXCESS LAND (#{land_count} lands) — good bottom candidate]"
+
+      :land not in types ->
+        cost = Map.get(obj, :mana_cost) || %{}
+
+        mv =
+          Enum.reduce(cost, 0, fn
+            {:X, _}, acc -> acc
+            {_k, n}, acc when is_integer(n) -> acc + n
+            _, acc -> acc
+          end)
+
+        needed =
+          [:W, :U, :B, :R, :G]
+          |> Enum.filter(&(Map.get(cost, &1, 0) > 0))
+          |> Enum.map(&Atom.to_string/1)
+          |> MapSet.new()
+
+        cond do
+          mv >= 5 ->
+            " [high mana cost (MV #{mv}) — good bottom candidate]"
+
+          land_count >= 1 and mv <= 4 and MapSet.size(needed) > 0 and
+              not MapSet.subset?(needed, land_colors) ->
+            " [off-color for current lands]"
+
+          true ->
+            ""
+        end
+
+      true ->
+        ""
+    end
+  end
+
+  defp resolve_selection_obj(card, by_id) when is_map(card) do
+    case Map.get(card, :types) do
+      list when is_list(list) and list != [] -> card
+      _ -> Map.get(by_id, card_id(card), card)
+    end
+  end
+
+  defp resolve_selection_obj(oid, by_id), do: Map.get(by_id, oid, %{object_id: oid})
+
+  defp hand_land_colors(lands) do
+    Enum.reduce(lands, MapSet.new(), fn land, acc ->
+      subtypes = Map.get(land, :subtypes, [])
+
+      basic =
+        Enum.reduce(subtypes, MapSet.new(), fn
+          :Plains, s -> MapSet.put(s, "W")
+          :Island, s -> MapSet.put(s, "U")
+          :Swamp, s -> MapSet.put(s, "B")
+          :Mountain, s -> MapSet.put(s, "R")
+          :Forest, s -> MapSet.put(s, "G")
+          _, s -> s
+        end)
+
+      ab_text =
+        land
+        |> Map.get(:abilities, [])
+        |> Enum.map_join(" ", &to_string(Map.get(&1, :text, "")))
+
+      down = String.downcase(ab_text)
+
+      from_abs =
+        ~w(W U B R G)
+        |> Enum.filter(&String.contains?(ab_text, "{#{&1}}"))
+        |> MapSet.new()
+        |> then(fn s ->
+          if String.contains?(down, "any color"),
+            do: MapSet.union(s, MapSet.new(~w(W U B R G))),
+            else: s
+        end)
+
+      acc |> MapSet.union(basic) |> MapSet.union(from_abs)
+    end)
+  end
 
   defp unwrap_first_fallback(c, fallback, items) do
     case fallback.(c) do
@@ -3389,15 +3511,18 @@ defmodule PremeAgents.DecisionClient do
           active =
             indexed
             |> Enum.filter(fn {_k, v, _api, _p} -> is_map(v) and map_size(v) > 0 end)
-            |> Enum.map(fn {k, _v, _api, _p} -> {k, Map.get(probs, k) || 0.0} end)
+            |> Enum.map(fn {k, _v, api, _p} -> {k, api, Map.get(probs, k) || 0.0} end)
 
-          active_sum = Enum.reduce(active, 0.0, fn {_k, p}, acc -> acc + p end)
+          active_sum = Enum.reduce(active, 0.0, fn {_k, _api, p}, acc -> acc + p end)
 
-          case Enum.max_by(active, &elem(&1, 1), fn -> {nil, 0.0} end) do
-            {best_k, best_p}
+          case Enum.max_by(active, &elem(&1, 2), fn -> {nil, "", 0.0} end) do
+            {best_k, best_api, best_p}
             when is_binary(best_k) and p_passive > 0.0 and p_passive < 0.45 and
                    active_sum > 0.55 and best_p >= min_best ->
-              best_k
+              caution_attack? =
+                kind == :attackers and String.contains?(to_string(best_api), "[CAUTION:")
+
+              if caution_attack?, do: raw_key, else: best_k
 
             _ ->
               raw_key
