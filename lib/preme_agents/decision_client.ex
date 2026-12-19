@@ -228,7 +228,7 @@ defmodule PremeAgents.DecisionClient do
           "You are player #{proj.viewer_id} playing Magic: The Gathering to win. " <>
             "Which legal action should you take right now? Prefer playing lands and casting threats on your main phase; " <>
             "cast removal, burn, counterspells, or use pinging abilities when they kill a threat (including damaged creatures), counter an important spell, deal lethal, or pressure the opponent's life total in an aggressive/burn deck; " <>
-            "do not cast board wipes when you control the only creatures or are already ahead on board, and do not tap painlands for colored mana if the life loss kills you; " <>
+            "do not cast board wipes when you control the only creatures or are already ahead on board, do not sacrifice your own lands or creatures to activated abilities unless pushing lethal, responding to removal/sweepers, or enabling a decisive play, and do not tap painlands for colored mana if the life loss kills you; " <>
             "otherwise pass priority rather than wasting reactive instants with no good target." <>
             land_hint
       }
@@ -1962,7 +1962,7 @@ defmodule PremeAgents.DecisionClient do
   end
 
   defp target_instructions(desc, false) do
-    "Choose the best target (#{desc}). Kill or disrupt opponent threats; buff or protect your own."
+    "Choose the best target (#{desc}). Kill, bounce, counter, or burn OPPONENT threats or the OPPONENT; buff or protect YOUR own creatures. Never target YOURSELF (YOU) or YOUR own creatures with damage, removal, bounce, or counterspells unless there is a specific synergy."
   end
 
   defp describe_target_with_count(tgt, n, proj, untap_ctx?) do
@@ -3142,10 +3142,18 @@ defmodule PremeAgents.DecisionClient do
   defp pretty_obj_name(%{name: name}, _oid) when is_binary(name) and name != "", do: name
   defp pretty_obj_name(_, oid), do: "Card ##{oid}"
 
+  defp pretty_card(%{name: name, zone: :battlefield, tapped?: true}, _proj)
+       when is_binary(name) and name != "",
+       do: "#{name} [tapped]"
+
   defp pretty_card(%{name: name}, _proj) when is_binary(name) and name != "", do: name
 
-  defp pretty_card(oid, proj) when is_integer(oid),
-    do: pretty_obj_name(StateFormatter.find_object(proj, oid), oid)
+  defp pretty_card(oid, proj) when is_integer(oid) do
+    case StateFormatter.find_object(proj, oid) do
+      %{zone: :battlefield, tapped?: true} = obj -> "#{pretty_obj_name(obj, oid)} [tapped]"
+      obj -> pretty_obj_name(obj, oid)
+    end
+  end
 
   defp pretty_card(other, _proj), do: inspect(other)
 

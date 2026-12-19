@@ -73,7 +73,9 @@ defmodule PremeAgents.SmartPass do
         {Map.get(t, :source_name), Map.get(t, :text), Map.get(t, :modes)}
       end)
 
-    if length(Enum.uniq(sigs)) <= 1, do: {:ok, ids}, else: :none
+    if length(Enum.uniq(sigs)) <= 1 or Enum.all?(triggers, &purely_commuting_trigger?/1),
+      do: {:ok, ids},
+      else: :none
   end
 
   def trivial_prompt_answer(%{
@@ -118,6 +120,35 @@ defmodule PremeAgents.SmartPass do
 
   def trivial_prompt_answer(_prompt), do: :none
 
+  defp purely_commuting_trigger?(t) do
+    text = String.downcase(to_string(Map.get(t, :text) || ""))
+    modes = Map.get(t, :modes) || []
+
+    modes == [] and text != "" and
+      not Enum.any?(
+        [
+          "draw",
+          "scry",
+          "surveil",
+          "look at",
+          "search",
+          "mill",
+          "discard",
+          "sacrifice",
+          "create ",
+          "target ",
+          "if ",
+          "then "
+        ],
+        &String.contains?(text, &1)
+      ) and
+      (text == "prowess" or
+         String.contains?(text, "gets +") or
+         String.contains?(text, "gains lifelink") or
+         String.contains?(text, "deals 1 damage to each opponent") or
+         String.contains?(text, "untap "))
+  end
+
   defp card_id(%{object_id: oid}), do: oid
   defp card_id(oid), do: oid
 
@@ -156,10 +187,31 @@ defmodule PremeAgents.SmartPass do
   end
 
   defp quiet_empty_stack_step?(proj, pid, step, _legal) do
-    step in @quiet_empty_stack_steps or
-      (step == :end_step and Map.get(proj, :active_player_id) == pid) or
-      (step in [:declare_attackers, :declare_blockers] and
+    active = Map.get(proj, :active_player_id)
+    phase = Map.get(proj, :phase)
+    eff_step = step || phase
+
+    eff_step in @quiet_empty_stack_steps or
+      (eff_step == :end_step and active == pid) or
+      (eff_step == :postcombat_main and active != pid) or
+      (eff_step == :precombat_main and active != pid and
+         not active_has_attack_trigger?(proj, active)) or
+      (eff_step in [:declare_attackers, :declare_blockers] and
          no_attackers?(Map.get(proj, :combat)))
+  end
+
+  defp active_has_attack_trigger?(proj, active_pid) do
+    proj
+    |> Map.get(:battlefield, [])
+    |> Enum.any?(fn obj ->
+      obj.controller_id == active_pid and
+        :creature in Map.get(obj, :types, []) and
+        not Map.get(obj, :tapped?, false) and
+        Enum.any?(Map.get(obj, :abilities, []), fn ab ->
+          down = String.downcase(to_string(Map.get(ab, :text, "")))
+          String.contains?(down, "whenever ") and String.contains?(down, "attacks")
+        end)
+    end)
   end
 
   defp has_upkeep_only_ability?(proj, legal) do

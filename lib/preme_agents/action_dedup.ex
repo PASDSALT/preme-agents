@@ -494,16 +494,25 @@ defmodule PremeAgents.ActionDedup do
           already_active? =
             :creature in types or MapSet.member?(stack_abilities, {oid, ab_id})
 
+          stack_empty? = Map.get(proj, :stack, []) == []
+          active_pid = Map.get(proj, :active_player_id)
+          phase = Map.get(proj, :phase)
+          step = Map.get(proj, :step) || phase
+          sac_outlet? = becomes_artifact_with_sac_outlet?(obj, ab_id, by_id)
+
           opp_empty_main_or_end? =
-            Map.get(proj, :stack, []) == [] and
-              Map.get(proj, :active_player_id) != obj.controller_id and
-              Map.get(proj, :phase) in [:precombat_main, :postcombat_main, :ending]
+            stack_empty? and active_pid != obj.controller_id and
+              phase in [:precombat_main, :postcombat_main, :ending]
+
+          own_post_attack_useless? =
+            stack_empty? and active_pid == obj.controller_id and not sac_outlet? and
+              step in [:declare_attackers, :declare_blockers, :postcombat_main, :end_step]
 
           tapped_useless? =
             Map.get(obj, :tapped?, false) and
-              (opp_empty_main_or_end? or not becomes_artifact_with_sac_outlet?(obj, ab_id, by_id))
+              (opp_empty_main_or_end? or not sac_outlet?)
 
-          already_active? or opp_empty_main_or_end? or tapped_useless?
+          already_active? or opp_empty_main_or_end? or own_post_attack_useless? or tapped_useless?
         else
           false
         end
@@ -597,46 +606,102 @@ defmodule PremeAgents.ActionDedup do
     |> Enum.any?(fn item ->
       item.controller_id != caster_id and
         Map.get(item, :kind) != :ability and
-        get_in(item, [:stack_info, :kind]) not in [:triggered, :activated]
+        get_in(item, [:stack_info, :kind]) not in [:triggered, :activated] and
+        not uncounterable_spell?(item)
+    end)
+  end
+
+  defp uncounterable_spell?(item) do
+    Enum.any?(Map.get(item, :abilities, []), fn ab ->
+      String.contains?(String.downcase(to_string(Map.get(ab, :text, ""))), "can't be countered")
     end)
   end
 
   defp pointless_opp_main_combat_ability?({:activate_ability, oid, ab_id}, by_id, proj) do
-    if Map.get(proj, :stack, []) != [] or
-         Map.get(proj, :phase) not in [:precombat_main, :postcombat_main, :ending] do
-      false
-    else
-      case Map.get(by_id, oid) do
-        %{zone: :battlefield, controller_id: ctrl} = obj ->
-          ctrl != Map.get(proj, :active_player_id) and pure_temp_combat_buff_or_regen?(obj, ab_id)
+    case Map.get(by_id, oid) do
+      %{zone: :battlefield, controller_id: ctrl} = obj ->
+        stack = Map.get(proj, :stack, [])
+        phase = Map.get(proj, :phase)
+        step = Map.get(proj, :step) || phase
+        active = Map.get(proj, :active_player_id)
 
-        _ ->
-          false
-      end
+        cond do
+          pure_regen_ability?(obj, ab_id) ->
+            no_destruction_danger?(stack, step, proj)
+
+          pure_temp_combat_pump?(obj, ab_id) ->
+            stack == [] and
+              ((ctrl != active and phase in [:precombat_main, :postcombat_main, :ending]) or
+                 (ctrl == active and phase in [:postcombat_main, :ending]))
+
+          true ->
+            false
+        end
+
+      _ ->
+        false
     end
   end
 
   defp pointless_opp_main_combat_ability?(_act, _by_id, _proj), do: false
 
-  defp pure_temp_combat_buff_or_regen?(obj, ab_id) do
+  defp no_destruction_danger?([], step, proj) do
+    not (step == :combat_damage or
+           (step == :declare_blockers and combat_has_blocks?(Map.get(proj, :combat))))
+  end
+
+  defp no_destruction_danger?([top | _], _step, _proj) do
+    kind = get_in(top, [:stack_info, :kind])
+    types = Map.get(top, :types, [])
+
+    text =
+      String.downcase(
+        to_string(
+          get_in(top, [:stack_info, :rules_text]) || get_in(top, [:stack_info, :text]) || ""
+        )
+      )
+
+    (:creature in types and kind not in [:activated, :triggered]) or
+      (String.contains?(text, "create ") and
+         not Enum.any?(["destroy", "damage", "fight", "sacrifice"], &String.contains?(text, &1)))
+  end
+
+  defp combat_has_blocks?(%{attackers: atks}) when is_list(atks) do
+    Enum.any?(atks, fn a ->
+      case Map.get(a, :blockers, []) do
+        [_ | _] -> true
+        _ -> false
+      end
+    end)
+  end
+
+  defp combat_has_blocks?(_), do: false
+
+  defp pure_regen_ability?(obj, ab_id) do
     case Enum.find(Map.get(obj, :abilities, []), &(Map.get(&1, :id) == ab_id)) do
       %{text: text} when is_binary(text) ->
         down = String.downcase(text)
 
-        pure_regen? =
-          String.contains?(down, "regenerate ") and
-            not String.contains?(down, "draw") and
-            not String.contains?(down, "damage") and
-            not String.contains?(down, "counter")
+        String.contains?(down, "regenerate ") and
+          not String.contains?(down, "draw") and
+          not String.contains?(down, "damage") and
+          not String.contains?(down, "counter")
 
-        pure_pump? =
-          String.contains?(down, "gets +") and String.contains?(down, "until end of turn") and
-            not Enum.any?(
-              ["draw", "damage", "life", "counter", "destroy", "exile", "sacrifice", "discard"],
-              &String.contains?(down, &1)
-            )
+      _ ->
+        false
+    end
+  end
 
-        pure_regen? or pure_pump?
+  defp pure_temp_combat_pump?(obj, ab_id) do
+    case Enum.find(Map.get(obj, :abilities, []), &(Map.get(&1, :id) == ab_id)) do
+      %{text: text} when is_binary(text) ->
+        down = String.downcase(text)
+
+        String.contains?(down, "gets +") and String.contains?(down, "until end of turn") and
+          not Enum.any?(
+            ["draw", "damage", "life", "counter", "destroy", "exile", "sacrifice", "discard"],
+            &String.contains?(down, &1)
+          )
 
       _ ->
         false

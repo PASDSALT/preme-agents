@@ -270,10 +270,52 @@ defmodule PremeAgents.ModelContext do
 
   defp total_count(pairs), do: Enum.reduce(pairs, 0, fn {_n, c}, acc -> acc + c end)
 
+  @plain_mana_lands MapSet.new([
+                      "Plains",
+                      "Island",
+                      "Swamp",
+                      "Mountain",
+                      "Forest",
+                      "Adarkar Wastes",
+                      "Battlefield Forge",
+                      "Brushland",
+                      "Caves of Koilos",
+                      "Karplusan Forest",
+                      "Llanowar Wastes",
+                      "Shivan Reef",
+                      "Coastal Tower",
+                      "Dragonskull Summit",
+                      "Glacial Fortress",
+                      "Godless Shrine",
+                      "Mystic Monastery",
+                      "Rootbound Crag",
+                      "Sacred Foundry",
+                      "Sandsteppe Citadel",
+                      "Savage Lands",
+                      "Sejiri Refuge",
+                      "Stomping Ground",
+                      "Temple Garden",
+                      "Temple of Enlightenment",
+                      "Temple of Epiphany",
+                      "Temple of Malady",
+                      "Temple of Plenty",
+                      "Temple of Silence",
+                      "Temple of Triumph"
+                    ])
+
   defp format_compact_decklist([]), do: "(none)"
 
   defp format_compact_decklist(pairs) do
-    Enum.map_join(pairs, ", ", fn {name, count} -> "#{count}x #{name}" end)
+    {plain_lands, other_cards} =
+      Enum.split_with(pairs, fn {name, _c} -> MapSet.member?(@plain_mana_lands, name) end)
+
+    if length(plain_lands) >= 2 do
+      land_total = total_count(plain_lands)
+      formatted = Enum.map(other_cards, fn {name, count} -> "#{count}x #{name}" end)
+      Enum.join(formatted ++ ["#{land_total}x lands"], ", ")
+    else
+      Enum.map_join(pairs, ", ", fn {name, count} -> "#{count}x #{name}" end)
+    end
   end
 
   # --- Header & Untapped Mana Colors ---
@@ -908,7 +950,7 @@ defmodule PremeAgents.ModelContext do
     types = format_obj_types(obj)
     pt = format_obj_stats(obj)
     flags = format_obj_flags(obj, on_bf?)
-    text = compact_abilities(obj)
+    text = compact_abilities(obj, on_bf?)
     suffix = if text == "", do: "", else: " — #{text}"
     "[##{obj.object_id}] #{name}#{cost} (#{types}#{pt})#{flags}#{suffix}"
   end
@@ -1150,16 +1192,39 @@ defmodule PremeAgents.ModelContext do
     end
   end
 
-  defp compact_abilities(obj) do
-    text =
+  defp compact_abilities(obj, on_bf? \\ false) do
+    raw_texts =
       obj
       |> Map.get(:abilities, [])
       |> Enum.map(& &1.text)
       |> Enum.filter(&(is_binary(&1) and &1 != ""))
-      |> Enum.join(" / ")
+
+    has_linked_ltb? =
+      Enum.any?(raw_texts, fn t ->
+        down = String.downcase(t)
+        String.contains?(down, "leaves the battlefield") or String.contains?(down, "exiled card")
+      end)
+
+    filtered =
+      if on_bf? and not has_linked_ltb? do
+        Enum.reject(raw_texts, &spent_etb_ability?/1)
+      else
+        raw_texts
+      end
+
+    text = Enum.join(filtered, " / ")
 
     if String.length(text) > @max_ability_text_len,
       do: String.slice(text, 0, @max_ability_text_len - 1) <> "…",
       else: text
+  end
+
+  defp spent_etb_ability?(text) do
+    down = text |> String.trim() |> String.downcase()
+
+    down == "cascade" or
+      (String.starts_with?(down, "when ") and String.contains?(down, " enters") and
+         not String.contains?(down, "until ") and not String.contains?(down, "as long as")) or
+      (String.contains?(down, "enters tapped") and not String.contains?(down, ":"))
   end
 end

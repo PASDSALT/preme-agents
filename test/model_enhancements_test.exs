@@ -1291,4 +1291,170 @@ defmodule PremeAgents.ModelEnhancementsTest do
              true
            )
   end
+
+  test "Iteration 2: lethal block warnings, commuting triggers, opp postcombat SmartPass, post-attack manland & regen pruning, and compact spent-ETB/land obs" do
+    # 1. Blocking plans warn LETHAL vs survival when facing lethal trample damage
+    rhino =
+      card(960, "Siege Rhino",
+        zone: :battlefield,
+        controller_id: "seat2",
+        types: [:creature],
+        power: 4,
+        toughness: 5,
+        keywords: [:trample],
+        abilities: [
+          %{id: 1, text: "Trample"},
+          %{
+            id: 2,
+            text: "When Siege Rhino enters, each opponent loses 3 life and you gain 3 life."
+          }
+        ]
+      )
+
+    seeker =
+      card(961, "Seeker of the Way",
+        zone: :battlefield,
+        controller_id: "seat1",
+        types: [:creature],
+        power: 2,
+        toughness: 2
+      )
+
+    lethal_proj =
+      base_proj(%{
+        battlefield: [rhino, seeker],
+        combat: %{
+          attackers: [
+            %{attacker_id: 960, defending: %{kind: :player, player_id: "seat1"}, blockers: []}
+          ]
+        }
+      })
+      |> put_in([:players, "seat1", :life], 3)
+
+    {:joint, blk_plans} = CoordinatedDecision.plan_blockers(lethal_proj, [961], [960])
+
+    assert Enum.any?(blk_plans, fn {m, api, _} ->
+             map_size(m) == 0 and api =~ "LETHAL at 3 life! YOU LOSE"
+           end)
+
+    assert Enum.any?(blk_plans, fn {m, api, _} ->
+             map_size(m) == 1 and api =~ "survives at 1 life"
+           end)
+
+    # 2. Purely commuting triggers (Prowess + Lifelink) auto-order cleanly
+    assert {:ok, [1, 2, 3]} ==
+             SmartPass.trivial_prompt_answer(%{
+               kind: :order_triggers,
+               options: %{
+                 trigger_ids: [1, 2, 3],
+                 triggers: [
+                   %{id: 1, source_name: "Monastery Swiftspear", text: "Prowess", modes: []},
+                   %{id: 2, source_name: "Seeker of the Way", text: "Prowess", modes: []},
+                   %{
+                     id: 3,
+                     source_name: "Seeker of the Way",
+                     text:
+                       "Whenever you cast a noncreature spell, Seeker of the Way gains lifelink until end of turn.",
+                     modes: []
+                   }
+                 ]
+               }
+             })
+
+    # 3. SmartPass auto-passes non-active player's empty-stack postcombat_main
+    opp_m2_proj =
+      base_proj(%{
+        active_player_id: "seat2",
+        phase: :postcombat_main,
+        step: :postcombat_main,
+        stack: []
+      })
+
+    assert SmartPass.auto_pass?(
+             opp_m2_proj,
+             "seat1",
+             [:pass_priority, {:cast_spell, 10, %{}}],
+             true
+           )
+
+    # 4. ActionDedup prunes own postcombat manland animate, empty-stack Regenerate, and counterspell vs uncounterable spell
+    colonnade =
+      card(962, "Celestial Colonnade",
+        zone: :battlefield,
+        types: [:land],
+        abilities: [
+          %{
+            id: :anim,
+            text:
+              "{3}{W}{U}: Until end of turn, Celestial Colonnade becomes a 4/4 white and blue Elemental creature with flying and vigilance."
+          }
+        ]
+      )
+
+    ezuri =
+      card(963, "Ezuri, Renegade Leader",
+        zone: :battlefield,
+        types: [:creature],
+        abilities: [%{id: :reg, text: "{G}: Regenerate another target Elf."}]
+      )
+
+    own_m2_proj =
+      base_proj(%{
+        battlefield: [colonnade, ezuri],
+        phase: :postcombat_main,
+        step: :postcombat_main,
+        stack: []
+      })
+
+    assert ActionDedup.prune_redundant_actions(
+             [:pass_priority, {:activate_ability, 962, :anim}, {:activate_ability, 963, :reg}],
+             own_m2_proj
+           ) == [:pass_priority]
+
+    stag = %{
+      object_id: 964,
+      name: "Great Sable Stag",
+      controller_id: "seat2",
+      kind: :spell,
+      stack_info: %{kind: :spell},
+      abilities: [%{id: 1, text: "This spell can't be countered."}]
+    }
+
+    leak =
+      card(965, "Mana Leak",
+        zone: :hand,
+        types: [:instant],
+        abilities: [%{id: 1, text: "Counter target spell unless its controller pays {3}."}]
+      )
+
+    stag_proj =
+      base_proj(%{stack: [stag]})
+      |> put_in([:players, "seat1", :hand], [leak])
+
+    assert ActionDedup.prune_redundant_actions(
+             [:pass_priority, {:cast_spell, 965, %{}}],
+             stag_proj
+           ) ==
+             [:pass_priority]
+
+    # 5. ModelContext strips spent ETB text on battlefield permanents and collapses multi-land decklist counts
+    bf_view =
+      ModelContext.format_view(
+        lethal_proj,
+        %{
+          deck_name: "Test",
+          deck_cards: [
+            %{card: "Siege Rhino", count: 4},
+            %{card: "Swamp", count: 2},
+            %{card: "Forest", count: 2},
+            %{card: "Sandsteppe Citadel", count: 4}
+          ]
+        },
+        []
+      )
+
+    assert bf_view =~ "4x Siege Rhino, 8x lands"
+    assert bf_view =~ "Siege Rhino (creature 4/5) — Trample"
+    refute bf_view =~ "When Siege Rhino enters, each opponent loses 3 life"
+  end
 end

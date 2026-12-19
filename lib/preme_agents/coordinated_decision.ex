@@ -19,7 +19,7 @@ defmodule PremeAgents.CoordinatedDecision do
   alias Preme.Playtest.StateFormatter
   alias PremeAgents.ActionDedup
 
-  @max_joint_options 16
+  @max_joint_options 20
 
   @color_map %{
     "white" => :white,
@@ -233,26 +233,28 @@ defmodule PremeAgents.CoordinatedDecision do
     if legal_pairs == [] do
       {:auto, %{}}
     else
-      build_blocker_strategy(legal_pairs, attackers, by_id, attached)
+      build_blocker_strategy(proj, legal_pairs, attackers, by_id, attached)
     end
   end
 
-  defp build_blocker_strategy(legal_pairs, attackers, by_id, attached) do
+  defp build_blocker_strategy(proj, legal_pairs, attackers, by_id, attached) do
     legal_by_bid = Map.new(legal_pairs)
     eligible_bids = Enum.map(legal_pairs, &elem(&1, 0))
     groups = group_symmetric_blockers(eligible_bids, legal_by_bid, by_id, attached)
     total_combos = count_blocker_combos(groups, legal_by_bid)
 
-    if total_combos <= 64 do
+    if total_combos <= 96 do
       deduped_plans =
         groups
         |> enumerate_blocker_assignments(legal_by_bid)
         |> dedup_by_signature(&canonical_block_signature(&1, attackers, by_id, attached))
 
       if length(deduped_plans) <= @max_joint_options do
+        life_ctx = build_block_life_ctx(proj, attackers, by_id)
+
         items =
           Enum.map(deduped_plans, fn assignments ->
-            {api, pretty} = format_block_plan(assignments, attackers, by_id)
+            {api, pretty} = format_block_plan(assignments, attackers, by_id, life_ctx)
             {assignments, api, pretty}
           end)
 
@@ -270,6 +272,45 @@ defmodule PremeAgents.CoordinatedDecision do
         |> Enum.sort_by(fn {bid, _} -> -creature_stat_rank(Map.get(by_id, bid)) end)
 
       {:sequential, ordered}
+    end
+  end
+
+  defp build_block_life_ctx(proj, attackers, by_id) do
+    viewer = Map.get(proj, :viewer_id)
+    my_life = get_in(proj, [:players, viewer, :life])
+
+    player_attackers =
+      case get_in(proj, [:combat, :attackers]) do
+        list when is_list(list) and list != [] ->
+          list
+          |> Enum.filter(&attacking_player?(&1, viewer))
+          |> MapSet.new(&(Map.get(&1, :attacker_id) || Map.get(&1, :object_id)))
+
+        _ ->
+          MapSet.new(attackers)
+      end
+
+    no_block_player_dmg =
+      attackers
+      |> Enum.filter(&MapSet.member?(player_attackers, &1))
+      |> Enum.reduce(0, fn aid, acc -> acc + creature_power(Map.get(by_id, aid)) end)
+
+    %{
+      my_life: my_life,
+      player_attackers: player_attackers,
+      no_block_lethal?: is_integer(my_life) and my_life > 0 and no_block_player_dmg >= my_life
+    }
+  end
+
+  defp attacking_player?(atk, viewer) do
+    tgt = Map.get(atk, :defending) || Map.get(atk, :target)
+
+    case tgt do
+      %{kind: :player, player_id: ^viewer} -> true
+      {:player, ^viewer} -> true
+      ^viewer -> true
+      nil -> true
+      _ -> false
     end
   end
 
@@ -353,12 +394,22 @@ defmodule PremeAgents.CoordinatedDecision do
     with_head ++ without_head
   end
 
-  defp format_block_plan(assignments, attackers, by_id) when map_size(assignments) == 0 do
+  defp format_block_plan(assignments, attackers, by_id, life_ctx)
+       when map_size(assignments) == 0 do
     dmg = Enum.reduce(attackers, 0, fn aid, acc -> acc + creature_power(Map.get(by_id, aid)) end)
-    {"Do not block any attacker (take #{dmg} combat damage)", "No blocks (take #{dmg})"}
+
+    player_dmg =
+      attackers
+      |> Enum.filter(&MapSet.member?(life_ctx.player_attackers, &1))
+      |> Enum.reduce(0, fn aid, acc -> acc + creature_power(Map.get(by_id, aid)) end)
+
+    lethal_suffix = format_lethal_suffix(player_dmg, life_ctx)
+
+    {"Do not block any attacker (take #{dmg} combat damage#{lethal_suffix})",
+     "No blocks (take #{dmg})"}
   end
 
-  defp format_block_plan(assignments, attackers, by_id) do
+  defp format_block_plan(assignments, attackers, by_id, life_ctx) do
     by_atk =
       Enum.reduce(assignments, %{}, fn {bid, [aid]}, acc ->
         Map.update(acc, aid, [bid], &(&1 ++ [bid]))
@@ -392,10 +443,20 @@ defmodule PremeAgents.CoordinatedDecision do
         acc + estimate_trample_overflow(Map.get(by_id, aid), Map.fetch!(by_atk, aid), by_id)
       end)
 
+    player_dmg =
+      attackers
+      |> Enum.filter(&MapSet.member?(life_ctx.player_attackers, &1))
+      |> Enum.reduce(0, fn aid, acc ->
+        case Map.get(by_atk, aid) do
+          nil -> acc + creature_power(Map.get(by_id, aid))
+          bids -> acc + estimate_trample_overflow(Map.get(by_id, aid), bids, by_id)
+        end
+      end)
+
     api_blocks = Enum.map_join(blocked_parts, "; ", &elem(&1, 0))
     pretty_blocks = Enum.map_join(blocked_parts, ", ", &elem(&1, 1))
 
-    rem_note = format_block_damage_note(unblocked_dmg, trample_dmg)
+    rem_note = format_block_damage_note(unblocked_dmg, trample_dmg, player_dmg, life_ctx)
 
     {api_blocks <> rem_note, pretty_blocks}
   end
@@ -426,12 +487,28 @@ defmodule PremeAgents.CoordinatedDecision do
     end
   end
 
-  defp format_block_damage_note(0, 0), do: " (0 damage taken)"
-  defp format_block_damage_note(unblk, 0), do: " (take #{unblk} unblocked)"
-  defp format_block_damage_note(0, trample), do: " (take #{trample} trample)"
+  defp format_block_damage_note(unblk, trample, player_dmg, life_ctx) do
+    base =
+      case {unblk, trample} do
+        {0, 0} -> "0 damage taken"
+        {u, 0} -> "take #{u} unblocked"
+        {0, t} -> "take #{t} trample"
+        {u, t} -> "take #{u} unblocked + #{t} trample = #{u + t} total"
+      end
 
-  defp format_block_damage_note(unblk, trample),
-    do: " (take #{unblk} unblocked + #{trample} trample = #{unblk + trample} total)"
+    " (#{base}#{format_lethal_suffix(player_dmg, life_ctx)})"
+  end
+
+  defp format_lethal_suffix(player_dmg, %{my_life: life, no_block_lethal?: no_blk_lethal?})
+       when is_integer(life) and life > 0 do
+    cond do
+      player_dmg >= life -> " — LETHAL at #{life} life! YOU LOSE"
+      no_blk_lethal? -> " — survives at #{life - player_dmg} life"
+      true -> ""
+    end
+  end
+
+  defp format_lethal_suffix(_player_dmg, _life_ctx), do: ""
 
   @doc """
   Returns `true` if `blocker` can legally block `attacker` under core evasion
