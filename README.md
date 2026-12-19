@@ -118,6 +118,7 @@ Tests use synthetic decks and simulated provider responses, requiring no API key
 - [ModelContext](lib/preme_agents/model_context.ex), [ActionDedup](lib/preme_agents/action_dedup.ex), [CoordinatedDecision](lib/preme_agents/coordinated_decision.ex), and [SmartPass](lib/preme_agents/smart_pass.ex) — observation formatting, action deduplication, joint choices, and priority auto-passing.
 - [Replay](lib/preme_agents/replay.ex), [Codec](lib/preme_agents/replay/codec.ex), and [BroadcastProjection](lib/preme_agents/broadcast_projection.ex) — open-hands broadcast views and `.json.gz` replay persistence.
 - [Decks](lib/preme_agents/decks.ex) and [Demo](lib/preme_agents/demo.ex) — local deck parsing/validation and built-in synthetic 60-card decks.
+- [Decision Model Behavior & Evaluation Findings](docs/DECISION_MODEL_FINDINGS.md) — empirical findings from 3,399+ games on positional bias, binary yes/no framing bias, entropy & vote-splitting, option-attached facts vs. global coaching, and harness benchmarks.
 
 ## Unofficial notice, license, and dependencies
 
