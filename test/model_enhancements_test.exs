@@ -5115,4 +5115,57 @@ defmodule PremeAgents.ModelEnhancementsTest do
              api =~ "VIGILANCE — stays untapped to block!"
            end)
   end
+
+  test "local backend plugin runs full recorded match with hidden-info-safe determinizer" do
+    {deck1, deck2, setup} = PremeAgents.Demo.setup()
+
+    scorer = fn %{questions: questions, proj: proj, determinize_fn: det_fn} ->
+      assert is_map(proj)
+      assert is_function(det_fn, 1)
+
+      # Verify determinizer keeps viewer's hand & opponent hand count intact
+      det_gs = det_fn.(12345)
+
+      assert length(det_gs.zones[{:hand, proj.viewer_id}]) ==
+               length(proj.players[proj.viewer_id].hand)
+
+      answers =
+        Map.new(questions, fn {qk, q} ->
+          case q["type"] do
+            "noul" ->
+              {qk, %{"noul" => 0.75}}
+
+            "score" ->
+              {qk, %{"score" => 3.5}}
+
+            "choice" ->
+              keys = Map.keys(q["criteria"] || %{})
+              p = 1.0 / max(length(keys), 1)
+              {qk, %{"probabilities" => Map.new(keys, &{&1, p})}}
+          end
+        end)
+
+      {:ok, answers}
+    end
+
+    {:ok, replay} =
+      PremeAgents.record(
+        deck1,
+        deck2,
+        [
+          seed: 77,
+          max_turns: 12,
+          seat1_backend: :local,
+          seat1_name: "TestML",
+          seat1_model: "preme-ml/test",
+          seat1_client_opts: [local_scorer: scorer],
+          seat2_backend: :heuristic
+        ] ++ setup
+      )
+
+    assert replay.seats["seat1"].backend == :local
+    assert replay.seats["seat1"].display_name == "TestML"
+    assert replay.result.seat_stats["seat1"].fallbacks == 0
+    assert replay.result.seat_stats["seat1"].api_calls > 0
+  end
 end

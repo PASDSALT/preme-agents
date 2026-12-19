@@ -51,7 +51,7 @@ defmodule PremeAgents.DecisionClient do
     :discard
   ]
 
-  @type backend :: :jev | :gemini | :heuristic
+  @type backend :: :jev | :gemini | :heuristic | :local
 
   @type option_entry :: %{
           label: String.t(),
@@ -114,6 +114,8 @@ defmodule PremeAgents.DecisionClient do
       tpm_limit: Keyword.get(opts, :tpm_limit, default_tpm_limit(backend)),
       pacer_pid: Keyword.get(opts, :pacer_pid),
       http_fun: Keyword.get(opts, :http_fun),
+      local_scorer: Keyword.get(opts, :local_scorer),
+      determinize_fn: Keyword.get(opts, :determinize_fn),
       rng: :rand.seed_s(:exsss, Keyword.get(opts, :seed, 1)),
       card_store: Keyword.get(opts, :card_store),
       deck_card_names: Keyword.get(opts, :deck_card_names, []),
@@ -159,10 +161,15 @@ defmodule PremeAgents.DecisionClient do
   end
 
   defp resolve_credentials(:heuristic, _opts), do: {nil, "heuristic"}
+  defp resolve_credentials(:local, _opts), do: {nil, "local-ml"}
 
   defp resolve_effective_backend(backend, api_key, opts) when backend in [:jev, :gemini] do
     has_key? = present?(api_key)
     if has_key? or not is_nil(Keyword.get(opts, :http_fun)), do: backend, else: :heuristic
+  end
+
+  defp resolve_effective_backend(:local, _api_key, opts) do
+    if is_function(Keyword.get(opts, :local_scorer), 1), do: :local, else: :heuristic
   end
 
   defp resolve_effective_backend(backend, _api_key, _opts), do: backend
@@ -203,6 +210,7 @@ defmodule PremeAgents.DecisionClient do
           {term(), decision_trace() | nil, map()}
   def choose_action(proj, legal_actions, recent_events, ctx) do
     {proj, ctx} = track_public_summoning_sickness(proj, ctx)
+    ctx = Map.merge(ctx, %{current_proj: proj, current_kind: :priority})
 
     actionable =
       legal_actions
@@ -288,6 +296,7 @@ defmodule PremeAgents.DecisionClient do
       answer_prompt_heuristic(proj, prompt, recent_events, ctx)
     else
       {proj, ctx} = track_public_summoning_sickness(proj, ctx)
+      ctx = Map.merge(ctx, %{current_proj: proj, current_kind: kind})
 
       view_ctx =
         ctx
@@ -5170,6 +5179,7 @@ defmodule PremeAgents.DecisionClient do
          ctx,
          fallback
        ) do
+    ctx = Map.merge(ctx, %{current_proj: proj, current_kind: kind, current_items: nil})
     questions = %{qkey => %{"type" => "noul", "instructions" => qspec.instructions}}
 
     case call_api(input, questions, ctx) do
@@ -5224,6 +5234,8 @@ defmodule PremeAgents.DecisionClient do
     criteria = Map.new(indexed, fn {k, _v, api_desc, _pretty} -> {k, api_desc} end)
     by_key = Map.new(indexed, fn {k, v, _api, pretty} -> {k, {v, pretty}} end)
     shared_mode = effective_shared_choice_mode(ctx, indexed)
+
+    ctx = Map.merge(ctx, %{current_proj: proj, current_kind: kind, current_items: indexed})
 
     {questions, shared_meta} =
       build_shared_choice_questions(shared_mode, qspec, indexed, criteria)
@@ -6153,9 +6165,50 @@ defmodule PremeAgents.DecisionClient do
     {if(is_binary(chosen), do: chosen, else: fallback_key), next_rng}
   end
 
-  # --- HTTP Transport (Jev & Gemini Decision) ---
+  # --- Local ML Scorer & HTTP Transport (Jev & Gemini Decision) ---
 
-  defp call_api(input, questions, ctx, attempt \\ 1) do
+  defp call_api(input, questions, ctx, attempt \\ 1)
+
+  defp call_api(input, questions, %{backend: :local, local_scorer: scorer} = ctx, _attempt)
+       when is_function(scorer, 1) do
+    t0 = System.monotonic_time(:millisecond)
+
+    req = %{
+      observation: input,
+      questions: questions,
+      proj: Map.get(ctx, :current_proj),
+      kind: Map.get(ctx, :current_kind),
+      items: Map.get(ctx, :current_items),
+      determinize_fn: Map.get(ctx, :determinize_fn),
+      ctx: ctx
+    }
+
+    case scorer.(req) do
+      {:ok, answers} when is_map(answers) ->
+        elapsed = System.monotonic_time(:millisecond) - t0
+
+        meta = %{
+          latency_ms: elapsed,
+          input_tokens: 0,
+          prompt_requests: [
+            %{
+              field: questions |> Map.keys() |> List.first() || "local",
+              model: ctx.model,
+              observation: input,
+              questions: questions,
+              label: nil
+            }
+          ]
+        }
+
+        {:ok, answers, meta, record_call(ctx, 0, elapsed)}
+
+      {:error, reason} ->
+        {:error, reason, bump_api_error(ctx, reason)}
+    end
+  end
+
+  defp call_api(input, questions, ctx, attempt) do
     {endpoint, payload, auth_header} = build_api_request(ctx, input, questions)
     body = JSON.encode!(payload)
     est_tokens = max(div(byte_size(body), 4), 100)
@@ -6620,6 +6673,7 @@ defmodule PremeAgents.DecisionClient do
 
   defp default_player_name(:jev), do: "Jev"
   defp default_player_name(:gemini), do: "Gemini Decision"
+  defp default_player_name(:local), do: "Local ML"
   defp default_player_name(:heuristic), do: "Heuristic"
 
   defp card_id(%{object_id: oid}), do: oid

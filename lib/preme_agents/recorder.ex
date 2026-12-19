@@ -135,11 +135,17 @@ defmodule PremeAgents.Recorder do
   end
 
   defp check_players(spec, opts) do
-    case Enum.find([spec.seat1, spec.seat2], fn seat ->
-           not DecisionClient.available?(seat.backend, Keyword.take(opts, [:http_fun]))
+    seat_checks = [
+      {spec.seat1, Keyword.get(opts, :seat1_client_opts, [])},
+      {spec.seat2, Keyword.get(opts, :seat2_client_opts, [])}
+    ]
+
+    case Enum.find(seat_checks, fn {seat, seat_opts} ->
+           avail_opts = Keyword.merge(Keyword.take(opts, [:http_fun]), seat_opts)
+           not DecisionClient.available?(seat.backend, avail_opts)
          end) do
       nil -> :ok
-      seat -> {:error, {:missing_provider_key, seat.backend}}
+      {seat, _} -> {:error, {:missing_provider_key, seat.backend}}
     end
   end
 
@@ -245,12 +251,12 @@ defmodule PremeAgents.Recorder do
   defp decide_and_apply_prompt(state, pid, prompt) do
     seat_proj = Projection.for_player(state.engine_state, pid)
     recent = Map.get(state.recent_events_by_player, pid, [])
-    ctx = Map.fetch!(state.decision_ctxs, pid)
+    ctx = attach_local_determinizer(Map.fetch!(state.decision_ctxs, pid), state.engine_state, pid)
 
     {answer, trace, next_ctx} =
       DecisionClient.answer_prompt(seat_proj, prompt, recent, ctx)
 
-    state = put_in(state.decision_ctxs[pid], next_ctx)
+    state = put_in(state.decision_ctxs[pid], clear_local_determinizer(next_ctx))
     {state, tagged_trace} = tag_decision(state, trace)
     emit_progress(state, tagged_trace)
 
@@ -329,14 +335,14 @@ defmodule PremeAgents.Recorder do
   defp decide_and_apply_priority(state, pid, legal) do
     seat_proj = Projection.for_player(state.engine_state, pid)
     recent = Map.get(state.recent_events_by_player, pid, [])
-    ctx = Map.fetch!(state.decision_ctxs, pid)
+    ctx = attach_local_determinizer(Map.fetch!(state.decision_ctxs, pid), state.engine_state, pid)
 
     {action, trace, next_ctx} =
       DecisionClient.choose_action(seat_proj, legal, recent, ctx)
 
     state =
       state
-      |> put_in([:decision_ctxs, pid], next_ctx)
+      |> put_in([:decision_ctxs, pid], clear_local_determinizer(next_ctx))
       |> Map.put(:last_decision_action, action)
 
     {state, tagged_trace} = tag_decision(state, trace)
@@ -707,6 +713,81 @@ defmodule PremeAgents.Recorder do
       deck_era: seat_spec.deck.era,
       deck_cards: Enum.map(seat_spec.deck.cards, &%{card: &1.card, count: &1.count})
     }
+  end
+
+  defp attach_local_determinizer(%{backend: :local} = ctx, engine_state, viewer_id) do
+    Map.put(ctx, :determinize_fn, fn det_seed ->
+      determinize_engine_state(engine_state, viewer_id, det_seed)
+    end)
+  end
+
+  defp attach_local_determinizer(ctx, _engine_state, _viewer_id), do: ctx
+
+  defp clear_local_determinizer(ctx) do
+    ctx
+    |> Map.put(:determinize_fn, nil)
+    |> Map.delete(:current_proj)
+    |> Map.delete(:current_kind)
+    |> Map.delete(:current_items)
+  end
+
+  # Hidden-information-safe determinization for local lookahead/ISMCTS:
+  # Reshuffles opponent's unseen {hand ++ library} back into {hand (same size), library}
+  # and reshuffles viewer's own library, keeping viewer's hand and all public zones intact.
+  defp determinize_engine_state(gs, viewer_id, det_seed) do
+    opp_id = Enum.find(gs.turn_order, &(&1 != viewer_id))
+    rng = :rand.seed_s(:exsss, det_seed)
+
+    opp_hand_key = {:hand, opp_id}
+    opp_lib_key = {:library, opp_id}
+    my_lib_key = {:library, viewer_id}
+
+    opp_hand = Map.get(gs.zones, opp_hand_key, [])
+    opp_lib = Map.get(gs.zones, opp_lib_key, [])
+    opp_hand_n = length(opp_hand)
+
+    {shuffled_opp, rng} = det_shuffle(opp_hand ++ opp_lib, rng)
+    {new_opp_hand, new_opp_lib} = Enum.split(shuffled_opp, opp_hand_n)
+
+    my_lib = Map.get(gs.zones, my_lib_key, [])
+    {new_my_lib, rng} = det_shuffle(my_lib, rng)
+
+    new_zones =
+      gs.zones
+      |> Map.put(opp_hand_key, new_opp_hand)
+      |> Map.put(opp_lib_key, new_opp_lib)
+      |> Map.put(my_lib_key, new_my_lib)
+
+    new_objects =
+      gs.objects
+      |> reassign_zone(new_opp_hand, :hand)
+      |> reassign_zone(new_opp_lib, :library)
+      |> reassign_zone(new_my_lib, :library)
+
+    %{gs | zones: new_zones, objects: new_objects, rng: rng}
+  end
+
+  defp det_shuffle(list, rng) do
+    {tagged, rng2} =
+      Enum.map_reduce(list, rng, fn x, r ->
+        {u, r2} = :rand.uniform_s(r)
+        {{u, x}, r2}
+      end)
+
+    {tagged |> Enum.sort_by(&elem(&1, 0)) |> Enum.map(&elem(&1, 1)), rng2}
+  end
+
+  defp reassign_zone(objects, oids, zone) do
+    Enum.reduce(oids, objects, fn oid, acc ->
+      case Map.fetch(acc, oid) do
+        {:ok, obj} when is_map(obj) ->
+          updated = if Map.has_key?(obj, :zone), do: %{obj | zone: zone}, else: obj
+          Map.put(acc, oid, updated)
+
+        _ ->
+          acc
+      end
+    end)
   end
 
   defp build_decision_ctx(seat_spec, opp_spec, store, opts, extra_client_opts) do

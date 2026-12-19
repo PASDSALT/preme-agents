@@ -45,6 +45,16 @@ defmodule PremeAgents.Matchup do
     }
   end
 
+  defp build_seat(player_id, :local, deck, opts) do
+    %{
+      player_id: player_id,
+      backend: :local,
+      model: model_override(player_id, opts) || "local-ml",
+      display_name: name_override(player_id, opts) || "Local ML",
+      deck: deck
+    }
+  end
+
   defp build_seat(player_id, :heuristic, deck, _opts) do
     label = if player_id == "seat1", do: "Heuristic A", else: "Heuristic B"
 
@@ -59,6 +69,9 @@ defmodule PremeAgents.Matchup do
 
   defp model_override("seat1", opts), do: opts[:seat1_model]
   defp model_override("seat2", opts), do: opts[:seat2_model]
+
+  defp name_override("seat1", opts), do: opts[:seat1_name]
+  defp name_override("seat2", opts), do: opts[:seat2_name]
 
   defp random_seed do
     <<seed::unsigned-integer-size(63), _::1>> = :crypto.strong_rand_bytes(8)
