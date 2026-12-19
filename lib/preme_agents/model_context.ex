@@ -334,7 +334,7 @@ defmodule PremeAgents.ModelContext do
   # --- Universal Tactical Snapshot & Opening-Hand Mulligan Summary ---
 
   defp format_tactical_snapshot(proj, ctx, me, opp_id) do
-    if Map.get(ctx, :tactical_hints?, false) and Map.get(proj, :turn_number, 0) > 0 and
+    if Map.get(ctx, :tactical_snapshot?, false) and Map.get(proj, :turn_number, 0) > 0 and
          is_binary(opp_id) do
       bf = Map.get(proj, :battlefield, [])
       {my_cr, my_pwr, my_untr_eq} = board_creature_summary(bf, me)
@@ -405,7 +405,7 @@ defmodule PremeAgents.ModelContext do
 
           {land_colors, taplands} = summarize_hand_lands(lands)
 
-          {needed_colors, early_spells, castable_early} =
+          {needed_colors, early_spells, castable_early, castable_one_drops} =
             summarize_hand_spells(spells, land_colors)
 
           missing =
@@ -420,7 +420,7 @@ defmodule PremeAgents.ModelContext do
 
           miss_str =
             if missing != [],
-              do: " | MISSING colors for hand: #{Enum.join(missing, "/")}",
+              do: " | MISSING early colors: #{Enum.join(missing, "/")}",
               else: ""
 
           flag =
@@ -428,13 +428,13 @@ defmodule PremeAgents.ModelContext do
               n_lands == 0 ->
                 " [ALERT: 0 LANDS — MULLIGAN!]"
 
-              n_lands == 1 and n_cards >= 6 ->
-                " [WARNING: 1-land hand — usually MULLIGAN unless very low curve with 1-drop cantrips]"
+              n_lands == 1 and n_cards >= 7 and castable_one_drops < 2 ->
+                " [WARNING: 1-land 7-card hand with few 1-drops — usually MULLIGAN]"
 
-              n_lands >= 5 and n_cards >= 6 and early_spells == 0 ->
+              n_lands >= 5 and n_cards >= 7 and early_spells == 0 ->
                 " [WARNING: mana flood (#{n_lands} lands, 0 early plays) — consider MULLIGAN]"
 
-              missing != [] and castable_early == 0 and n_cards >= 6 ->
+              missing != [] and early_spells >= 1 and castable_early == 0 and n_cards >= 7 ->
                 " [WARNING: color-screwed (0 castable T1-T2 spells) — consider MULLIGAN]"
 
               true ->
@@ -507,7 +507,7 @@ defmodule PremeAgents.ModelContext do
   end
 
   defp summarize_hand_spells(spells, land_colors) do
-    Enum.reduce(spells, {MapSet.new(), 0, 0}, fn sp, {needed, early, castable} ->
+    Enum.reduce(spells, {MapSet.new(), 0, 0, 0}, fn sp, {needed, early, castable, one_drops} ->
       cost = Map.get(sp, :mana_cost) || %{}
 
       sp_colors =
@@ -525,9 +525,11 @@ defmodule PremeAgents.ModelContext do
 
       is_early? = mv <= 2
       is_castable? = is_early? and MapSet.subset?(sp_colors, land_colors)
+      is_one_drop? = mv <= 1 and MapSet.subset?(sp_colors, land_colors)
+      next_needed = if mv <= 3, do: MapSet.union(needed, sp_colors), else: needed
 
-      {MapSet.union(needed, sp_colors), early + if(is_early?, do: 1, else: 0),
-       castable + if(is_castable?, do: 1, else: 0)}
+      {next_needed, early + if(is_early?, do: 1, else: 0),
+       castable + if(is_castable?, do: 1, else: 0), one_drops + if(is_one_drop?, do: 1, else: 0)}
     end)
   end
 

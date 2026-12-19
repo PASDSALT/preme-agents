@@ -45,6 +45,8 @@ defmodule PremeAgents.ActionDedup do
         pointless_self_counterspell?(act, all_by_id, proj) or
         pointless_buff_aura_without_creatures?(act, all_by_id, bf) or
         pointless_targeted_removal_without_opp_targets?(act, all_by_id, bf) or
+        pointless_empty_hand_discard?(act, all_by_id, proj) or
+        pointless_defensive_protection_instant?(act, all_by_id, bf, proj) or
         pointless_opp_main_combat_ability?(act, bf_by_id, bf, proj)
     end)
   end
@@ -744,6 +746,90 @@ defmodule PremeAgents.ActionDedup do
   defp has_any_type?(perm, wanted) do
     types = Map.get(perm, :types, [])
     Enum.any?(wanted, &(&1 in types))
+  end
+
+  defp pointless_empty_hand_discard?({:cast_spell, oid, _opts}, all_by_id, proj),
+    do: check_empty_hand_discard(Map.get(all_by_id, oid), proj)
+
+  defp pointless_empty_hand_discard?({:cast_spell, oid}, all_by_id, proj),
+    do: check_empty_hand_discard(Map.get(all_by_id, oid), proj)
+
+  defp pointless_empty_hand_discard?(_act, _all_by_id, _proj), do: false
+
+  defp check_empty_hand_discard(%{abilities: abs} = obj, proj) when is_list(abs) and abs != [] do
+    ctrl = Map.get(obj, :controller_id) || Map.get(obj, :owner_id)
+    text = abs |> Enum.map_join(" ", &to_string(Map.get(&1, :text, ""))) |> String.downcase()
+
+    pure_hand_discard? =
+      String.contains?(text, "reveals their hand") and
+        (String.contains?(text, "discard") or String.contains?(text, "exile")) and
+        not Enum.any?(["damage", "draw", "create ", "search "], &String.contains?(text, &1))
+
+    if pure_hand_discard? do
+      opp_id = Enum.find(Map.get(proj, :turn_order, []), &(&1 != ctrl))
+      opp_hand = if opp_id, do: get_in(proj, [:players, opp_id, :hand]), else: nil
+
+      opp_hand_count =
+        case opp_hand do
+          %{count: n} when is_integer(n) -> n
+          list when is_list(list) -> length(list)
+          _ -> 1
+        end
+
+      opp_hand_count == 0
+    else
+      false
+    end
+  end
+
+  defp check_empty_hand_discard(_, _proj), do: false
+
+  defp pointless_defensive_protection_instant?({:cast_spell, oid, _opts}, all_by_id, bf, proj),
+    do: check_defensive_protection_instant(Map.get(all_by_id, oid), bf, proj)
+
+  defp pointless_defensive_protection_instant?({:cast_spell, oid}, all_by_id, bf, proj),
+    do: check_defensive_protection_instant(Map.get(all_by_id, oid), bf, proj)
+
+  defp pointless_defensive_protection_instant?(_act, _all_by_id, _bf, _proj), do: false
+
+  defp check_defensive_protection_instant(%{types: types, abilities: abs} = obj, bf, proj)
+       when is_list(abs) and abs != [] do
+    ctrl = Map.get(obj, :controller_id) || Map.get(obj, :owner_id)
+    stack = Map.get(proj, :stack, [])
+    phase = Map.get(proj, :phase)
+    step = Map.get(proj, :step) || phase
+    text = abs |> Enum.map_join(" ", &to_string(Map.get(&1, :text, ""))) |> String.downcase()
+
+    pure_defensive_instant? =
+      :instant in List.wrap(types) and
+        (String.contains?(text, "gains hexproof") or
+           String.contains?(text, "gains indestructible") or
+           String.contains?(text, "gains protection")) and
+        not Regex.match?(~r/gets \+[1-9]/, text) and
+        not Enum.any?(
+          ["choose one", "choose two", "draw", "scry", "damage", "destroy", "exile", "counter "],
+          &String.contains?(text, &1)
+        )
+
+    pure_defensive_instant? and
+      no_destruction_danger?(stack, step, proj) and
+      not controls_noncreature_cast_trigger?(bf, ctrl)
+  end
+
+  defp check_defensive_protection_instant(_, _bf, _proj), do: false
+
+  defp controls_noncreature_cast_trigger?(bf, ctrl) do
+    Enum.any?(bf, fn perm ->
+      perm.controller_id == ctrl and
+        (:prowess in Map.get(perm, :keywords, []) or
+           Enum.any?(Map.get(perm, :abilities, []), fn ab ->
+             d = String.downcase(to_string(Map.get(ab, :text, "")))
+
+             String.contains?(d, "whenever you cast a noncreature") or
+               String.contains?(d, "whenever you cast an instant") or
+               String.contains?(d, "whenever you cast a spell")
+           end))
+    end)
   end
 
   defp pointless_opp_main_combat_ability?({:activate_ability, oid, ab_id}, by_id, bf, proj) do

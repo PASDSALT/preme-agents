@@ -1899,8 +1899,8 @@ defmodule PremeAgents.ModelEnhancementsTest do
 
     mull_obs = ModelContext.format_view(mull_proj, %{mulligan_summary?: true}, [])
     assert mull_obs =~ "OPENING HAND SUMMARY: 1/7 lands"
-    assert mull_obs =~ "MISSING colors for hand: W"
-    assert mull_obs =~ "1-land hand"
+    assert mull_obs =~ "MISSING early colors: W"
+    assert mull_obs =~ "1-land 7-card hand"
 
     # 4. CoordinatedDecision annotates lethal attacks & crackback lethal risk + Face-down 2/2 morph
     big_atk =
@@ -1950,7 +1950,8 @@ defmodule PremeAgents.ModelEnhancementsTest do
         [1013],
         [{:player, "seat2"}],
         fn _, _ -> "seat2" end,
-        tactical_hints?: true
+        tactical_hints?: true,
+        crackback_hint?: true
       )
 
     assert Enum.any?(cb_items, fn {_a, api, _p} -> api =~ "lethal crackback at 5 life" end)
@@ -2043,5 +2044,155 @@ defmodule PremeAgents.ModelEnhancementsTest do
       )
 
     assert chosen_off == :pass_priority
+  end
+
+  test "Iteration 6: menace blocking, combat trade outcome simulation (first/double strike, indestructible), Dive Down & empty-hand Thoughtseize pruning" do
+    # 1. Menace attacker with only 1 potential blocker auto-resolves to empty blocks
+    nullpriest =
+      card(1020, "Nullpriest of Oblivion",
+        zone: :battlefield,
+        controller_id: "seat2",
+        types: [:creature],
+        power: 2,
+        toughness: 1,
+        keywords: [:lifelink, :menace]
+      )
+
+    druid =
+      card(1021, "Druid of the Cowl",
+        zone: :battlefield,
+        controller_id: "seat1",
+        types: [:creature],
+        power: 1,
+        toughness: 3
+      )
+
+    druid2 = %{druid | object_id: 1022}
+
+    assert {:auto, %{}} ==
+             CoordinatedDecision.plan_blockers(
+               base_proj(%{battlefield: [nullpriest, druid]}),
+               [1021],
+               [1020]
+             )
+
+    # With 2 blockers, ONLY empty blocks and double-block are legal (no illegal 1-blocker plan!)
+    {:joint, menace_plans} =
+      CoordinatedDecision.plan_blockers(
+        base_proj(%{battlefield: [nullpriest, druid, druid2]}),
+        [1021, 1022],
+        [1020]
+      )
+
+    assert Enum.all?(menace_plans, fn {assigns, _api, _p} -> map_size(assigns) in [0, 2] end)
+    assert Enum.any?(menace_plans, fn {_a, api, _p} -> api =~ "FREE KILL — yours survives" end)
+
+    # 2. First strike & Indestructible combat math
+    paladin =
+      card(1023, "Paladin en-Vec",
+        zone: :battlefield,
+        controller_id: "seat2",
+        types: [:creature],
+        power: 2,
+        toughness: 2,
+        keywords: [:first_strike]
+      )
+
+    bear =
+      card(1024, "Grizzly Bears",
+        zone: :battlefield,
+        controller_id: "seat1",
+        types: [:creature],
+        power: 2,
+        toughness: 2
+      )
+
+    {:joint, fs_plans} =
+      CoordinatedDecision.plan_blockers(
+        base_proj(%{battlefield: [paladin, bear]}),
+        [1024],
+        [1023],
+        combat_math?: true
+      )
+
+    assert Enum.any?(fs_plans, fn {_a, api, _p} -> api =~ "CHUMP — loses 1, attacker survives" end)
+
+    # Double Strike + Indestructible (Zetalpa) counts 8 unblocked damage and marks indestructible chump!
+    zetalpa =
+      card(1025, "Zetalpa, Primal Dawn",
+        zone: :battlefield,
+        controller_id: "seat2",
+        types: [:creature],
+        power: 4,
+        toughness: 8,
+        keywords: [:flying, :double_strike, :trample, :indestructible]
+      )
+
+    angel =
+      card(1026, "Baneslayer Angel",
+        zone: :battlefield,
+        controller_id: "seat1",
+        types: [:creature],
+        power: 5,
+        toughness: 5,
+        keywords: [:flying]
+      )
+
+    {:joint, zet_plans} =
+      CoordinatedDecision.plan_blockers(
+        base_proj(%{battlefield: [zetalpa, angel]}),
+        [1026],
+        [1025],
+        combat_math?: true
+      )
+
+    assert Enum.any?(zet_plans, fn {_a, api, _p} -> api =~ "take 8 combat damage" end)
+    assert Enum.any?(zet_plans, fn {_a, api, _p} -> api =~ "indestructible" end)
+
+    # 3. Dive Down pruned on empty stack (no prowess), preserved on removal stack
+    dive_down =
+      card(1027, "Dive Down",
+        zone: :hand,
+        types: [:instant],
+        abilities: [
+          %{
+            id: 1,
+            text: "Target creature you control gets +0/+3 and gains hexproof until end of turn."
+          }
+        ]
+      )
+
+    empty_dive =
+      base_proj(%{battlefield: [bear], stack: []})
+      |> put_in([:players, "seat1", :hand], [dive_down])
+
+    assert ActionDedup.prune_redundant_actions(
+             [:pass_priority, {:cast_spell, 1027, %{}}],
+             empty_dive
+           ) == [:pass_priority]
+
+    # 4. Thoughtseize pruned when opponent hand is empty
+    thoughtseize =
+      card(1028, "Thoughtseize",
+        zone: :hand,
+        types: [:sorcery],
+        abilities: [
+          %{
+            id: 1,
+            text:
+              "Target player reveals their hand. You choose a nonland card from it. That player discards that card. You lose 2 life."
+          }
+        ]
+      )
+
+    empty_opp_hand =
+      base_proj()
+      |> put_in([:players, "seat1", :hand], [thoughtseize])
+      |> put_in([:players, "seat2", :hand], %{count: 0})
+
+    assert ActionDedup.prune_redundant_actions(
+             [:pass_priority, {:cast_spell, 1028, %{}}],
+             empty_opp_hand
+           ) == [:pass_priority]
   end
 end

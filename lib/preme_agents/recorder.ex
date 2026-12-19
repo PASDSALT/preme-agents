@@ -285,6 +285,8 @@ defmodule PremeAgents.Recorder do
         :choose_cast_from_exile -> [heur_ans, :done]
         :pay_optional_cost -> [heur_ans, false]
         :confirm_may -> [heur_ans, false]
+        :declare_blockers -> [heur_ans, %{}]
+        :declare_attackers -> [heur_ans, %{}]
         _ -> [heur_ans]
       end
 

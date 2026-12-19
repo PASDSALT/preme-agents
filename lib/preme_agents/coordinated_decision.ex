@@ -57,7 +57,14 @@ defmodule PremeAgents.CoordinatedDecision do
 
       atk_ctx =
         if Keyword.get(opts, :tactical_hints?, true),
-          do: build_attack_tactical_ctx(proj, candidates, only_target, by_id),
+          do:
+            build_attack_tactical_ctx(
+              proj,
+              candidates,
+              only_target,
+              by_id,
+              Keyword.get(opts, :crackback_hint?, false)
+            ),
           else: nil
 
       items =
@@ -95,7 +102,14 @@ defmodule PremeAgents.CoordinatedDecision do
 
       atk_ctx =
         if Keyword.get(opts, :tactical_hints?, true),
-          do: build_attack_tactical_ctx(proj, candidates, nil, by_id),
+          do:
+            build_attack_tactical_ctx(
+              proj,
+              candidates,
+              nil,
+              by_id,
+              Keyword.get(opts, :crackback_hint?, false)
+            ),
           else: nil
 
       items =
@@ -247,15 +261,15 @@ defmodule PremeAgents.CoordinatedDecision do
     * `{:joint, items}` where each item is `{assignments_map, api_desc, pretty_desc}`
     * `{:sequential, blocker_legal_pairs}` when unique joint plans exceed `#{@max_joint_options}`
   """
-  @spec plan_blockers(map(), [integer()], [integer()]) ::
+  @spec plan_blockers(map(), [integer()], [integer()], keyword()) ::
           {:auto, map()}
           | {:joint, [{map(), String.t(), String.t()}]}
           | {:sequential, [{integer(), [integer()]}]}
-  def plan_blockers(proj, candidates, attackers) do
+  def plan_blockers(proj, candidates, attackers, opts \\ []) do
     by_id = StateFormatter.index_objects(proj)
     attached = ActionDedup.attachments_by_host(proj)
 
-    legal_pairs =
+    raw_pairs =
       candidates
       |> Enum.map(fn bid ->
         b_obj = Map.get(by_id, bid)
@@ -269,23 +283,71 @@ defmodule PremeAgents.CoordinatedDecision do
       end)
       |> Enum.reject(fn {_bid, atks} -> atks == [] end)
 
+    # Filter out :menace attackers that fewer than 2 blockers can legally block
+    unblockable_menace =
+      attackers
+      |> Enum.filter(fn aid ->
+        menace?(Map.get(by_id, aid)) and
+          Enum.count(raw_pairs, fn {_bid, atks} -> aid in atks end) < 2
+      end)
+      |> MapSet.new()
+
+    legal_pairs =
+      raw_pairs
+      |> Enum.map(fn {bid, atks} ->
+        {bid, Enum.reject(atks, &MapSet.member?(unblockable_menace, &1))}
+      end)
+      |> Enum.reject(fn {_bid, atks} -> atks == [] end)
+
     if legal_pairs == [] do
       {:auto, %{}}
     else
-      build_blocker_strategy(proj, legal_pairs, attackers, by_id, attached)
+      build_blocker_strategy(proj, legal_pairs, attackers, by_id, attached, opts)
     end
   end
 
-  defp build_blocker_strategy(proj, legal_pairs, attackers, by_id, attached) do
+  @doc """
+  Removes any lone blocker assigned to a `:menace` attacker so sequential
+  fallback assignments always obey MTG menace blocking rules.
+  """
+  @spec sanitize_menace_blocks(map(), map()) :: map()
+  def sanitize_menace_blocks(assignments, by_id) when is_map(assignments) do
+    counts_by_atk =
+      Enum.reduce(assignments, %{}, fn {_bid, [aid]}, acc ->
+        Map.update(acc, aid, 1, &(&1 + 1))
+      end)
+
+    assignments
+    |> Enum.reject(fn {_bid, [aid]} ->
+      menace?(Map.get(by_id, aid)) and Map.get(counts_by_atk, aid, 0) < 2
+    end)
+    |> Map.new()
+  end
+
+  defp menace?(nil), do: false
+  defp menace?(obj), do: :menace in Map.get(obj, :keywords, [])
+
+  defp menace_valid_plan?(assignments, by_id) do
+    counts =
+      Enum.reduce(assignments, %{}, fn {_bid, [aid]}, acc ->
+        Map.update(acc, aid, 1, &(&1 + 1))
+      end)
+
+    not Enum.any?(counts, fn {aid, n} -> menace?(Map.get(by_id, aid)) and n == 1 end)
+  end
+
+  defp build_blocker_strategy(proj, legal_pairs, attackers, by_id, attached, opts) do
     legal_by_bid = Map.new(legal_pairs)
     eligible_bids = Enum.map(legal_pairs, &elem(&1, 0))
     groups = group_symmetric_blockers(eligible_bids, legal_by_bid, by_id, attached)
     total_combos = count_blocker_combos(groups, legal_by_bid)
+    combat_math? = Keyword.get(opts, :combat_math?, true)
 
     if total_combos <= 96 do
       deduped_plans =
         groups
         |> enumerate_blocker_assignments(legal_by_bid)
+        |> Enum.filter(&menace_valid_plan?(&1, by_id))
         |> dedup_by_signature(&canonical_block_signature(&1, attackers, by_id, attached))
 
       if length(deduped_plans) <= @max_joint_options do
@@ -293,7 +355,9 @@ defmodule PremeAgents.CoordinatedDecision do
 
         items =
           Enum.map(deduped_plans, fn assignments ->
-            {api, pretty} = format_block_plan(assignments, attackers, by_id, life_ctx)
+            {api, pretty} =
+              format_block_plan(assignments, attackers, by_id, life_ctx, combat_math?)
+
             {assignments, api, pretty}
           end)
 
@@ -332,7 +396,7 @@ defmodule PremeAgents.CoordinatedDecision do
     no_block_player_dmg =
       attackers
       |> Enum.filter(&MapSet.member?(player_attackers, &1))
-      |> Enum.reduce(0, fn aid, acc -> acc + creature_power(Map.get(by_id, aid)) end)
+      |> Enum.reduce(0, fn aid, acc -> acc + unblocked_combat_damage(Map.get(by_id, aid)) end)
 
     %{
       my_life: my_life,
@@ -433,14 +497,17 @@ defmodule PremeAgents.CoordinatedDecision do
     with_head ++ without_head
   end
 
-  defp format_block_plan(assignments, attackers, by_id, life_ctx)
+  defp format_block_plan(assignments, attackers, by_id, life_ctx, _combat_math?)
        when map_size(assignments) == 0 do
-    dmg = Enum.reduce(attackers, 0, fn aid, acc -> acc + creature_power(Map.get(by_id, aid)) end)
+    dmg =
+      Enum.reduce(attackers, 0, fn aid, acc ->
+        acc + unblocked_combat_damage(Map.get(by_id, aid))
+      end)
 
     player_dmg =
       attackers
       |> Enum.filter(&MapSet.member?(life_ctx.player_attackers, &1))
-      |> Enum.reduce(0, fn aid, acc -> acc + creature_power(Map.get(by_id, aid)) end)
+      |> Enum.reduce(0, fn aid, acc -> acc + unblocked_combat_damage(Map.get(by_id, aid)) end)
 
     lethal_suffix = format_lethal_suffix(player_dmg, life_ctx)
 
@@ -448,7 +515,7 @@ defmodule PremeAgents.CoordinatedDecision do
      "No blocks (take #{dmg})"}
   end
 
-  defp format_block_plan(assignments, attackers, by_id, life_ctx) do
+  defp format_block_plan(assignments, attackers, by_id, life_ctx, combat_math?) do
     by_atk =
       Enum.reduce(assignments, %{}, fn {bid, [aid]}, acc ->
         Map.update(acc, aid, [bid], &(&1 ++ [bid]))
@@ -459,21 +526,29 @@ defmodule PremeAgents.CoordinatedDecision do
       |> Enum.filter(&Map.has_key?(by_atk, &1))
       |> Enum.map(fn aid ->
         bids = Map.fetch!(by_atk, aid)
-        a_api = StateFormatter.short_obj_label(Map.get(by_id, aid), aid)
-        a_short = short_creature_name(Map.get(by_id, aid), aid)
+        a_obj = Map.get(by_id, aid)
+        a_api = StateFormatter.short_obj_label(a_obj, aid)
+        a_short = short_creature_name(a_obj, aid)
 
         b_api =
           Enum.map_join(bids, " + ", &StateFormatter.short_obj_label(Map.get(by_id, &1), &1))
 
         b_short = Enum.map_join(bids, " + ", &short_creature_name(Map.get(by_id, &1), &1))
-        tag = if length(bids) > 1, do: " [double-block]", else: ""
-        {"#{b_api} blocks #{a_api}#{tag}", "#{b_short} → #{a_short}"}
+
+        outcome_tag =
+          if combat_math? do
+            format_combat_trade_tag(a_obj, Enum.map(bids, &Map.get(by_id, &1)))
+          else
+            if length(bids) > 1, do: " [double-block]", else: ""
+          end
+
+        {"#{b_api} blocks #{a_api}#{outcome_tag}", "#{b_short} → #{a_short}"}
       end)
 
     unblocked_dmg =
       attackers
       |> Enum.reject(&Map.has_key?(by_atk, &1))
-      |> Enum.reduce(0, fn aid, acc -> acc + creature_power(Map.get(by_id, aid)) end)
+      |> Enum.reduce(0, fn aid, acc -> acc + unblocked_combat_damage(Map.get(by_id, aid)) end)
 
     trample_dmg =
       attackers
@@ -487,7 +562,7 @@ defmodule PremeAgents.CoordinatedDecision do
       |> Enum.filter(&MapSet.member?(life_ctx.player_attackers, &1))
       |> Enum.reduce(0, fn aid, acc ->
         case Map.get(by_atk, aid) do
-          nil -> acc + creature_power(Map.get(by_id, aid))
+          nil -> acc + unblocked_combat_damage(Map.get(by_id, aid))
           bids -> acc + estimate_trample_overflow(Map.get(by_id, aid), bids, by_id)
         end
       end)
@@ -500,13 +575,145 @@ defmodule PremeAgents.CoordinatedDecision do
     {api_blocks <> rem_note, pretty_blocks}
   end
 
+  defp unblocked_combat_damage(nil), do: 0
+
+  defp unblocked_combat_damage(atk) do
+    pwr = creature_power(atk)
+    if :double_strike in Map.get(atk, :keywords, []), do: pwr * 2, else: pwr
+  end
+
+  defp format_combat_trade_tag(nil, _blockers), do: ""
+
+  defp format_combat_trade_tag(atk, blockers) do
+    blockers = Enum.reject(blockers, &is_nil/1)
+
+    if blockers == [] do
+      ""
+    else
+      {atk_dies?, dead_blockers} = simulate_combat_outcome(atk, blockers)
+      n = length(blockers)
+
+      cond do
+        atk_dies? and dead_blockers == 0 ->
+          " [FREE KILL — yours survives]"
+
+        atk_dies? and n == 1 and dead_blockers == 1 ->
+          " [trades 1-for-1]"
+
+        atk_dies? ->
+          " [kills attacker, loses #{dead_blockers} of #{n}]"
+
+        dead_blockers == 0 ->
+          " [bounce — both survive]"
+
+        true ->
+          ind_note =
+            if :indestructible in Map.get(atk, :keywords, []), do: " (indestructible)", else: ""
+
+          " [CHUMP — loses #{dead_blockers}, attacker survives#{ind_note}]"
+      end
+    end
+  end
+
+  defp simulate_combat_outcome(atk, blockers) do
+    a_kws = Map.get(atk, :keywords, [])
+    a_pwr = creature_power(atk)
+    a_fs? = :first_strike in a_kws or :double_strike in a_kws
+    a_reg? = :first_strike not in a_kws or :double_strike in a_kws
+    a_dt? = :deathtouch in a_kws
+    a_ind? = :indestructible in a_kws
+    a_rem_t = max((Map.get(atk, :toughness) || 0) - Map.get(atk, :damage_marked, 0), 0)
+
+    # First strike combat damage step
+    fs_blockers =
+      Enum.filter(blockers, fn b ->
+        kws = Map.get(b, :keywords, [])
+        :first_strike in kws or :double_strike in kws
+      end)
+
+    fs_dmg_to_atk = Enum.reduce(fs_blockers, 0, &(&2 + creature_power(&1)))
+
+    fs_dt_to_atk? =
+      Enum.any?(
+        fs_blockers,
+        &(:deathtouch in Map.get(&1, :keywords, []) and creature_power(&1) > 0)
+      )
+
+    atk_dies_fs? =
+      not a_ind? and (fs_dmg_to_atk >= a_rem_t or fs_dt_to_atk?)
+
+    {surviving_after_fs, dead_fs} =
+      if a_fs? do
+        assign_attacker_damage_to_blockers(a_pwr, a_dt?, blockers)
+      else
+        {blockers, 0}
+      end
+
+    if atk_dies_fs? do
+      {true, dead_fs}
+    else
+      # Regular combat damage step
+      reg_blockers =
+        Enum.filter(surviving_after_fs, fn b ->
+          kws = Map.get(b, :keywords, [])
+          :first_strike not in kws or :double_strike in kws
+        end)
+
+      reg_dmg_to_atk = Enum.reduce(reg_blockers, 0, &(&2 + creature_power(&1)))
+
+      reg_dt_to_atk? =
+        Enum.any?(
+          reg_blockers,
+          &(:deathtouch in Map.get(&1, :keywords, []) and creature_power(&1) > 0)
+        )
+
+      atk_dies? =
+        not a_ind? and
+          (fs_dmg_to_atk + reg_dmg_to_atk >= a_rem_t or fs_dt_to_atk? or reg_dt_to_atk?)
+
+      dead_reg =
+        if a_reg? do
+          {_rem, d} = assign_attacker_damage_to_blockers(a_pwr, a_dt?, surviving_after_fs)
+          d
+        else
+          0
+        end
+
+      {atk_dies?, dead_fs + dead_reg}
+    end
+  end
+
+  defp assign_attacker_damage_to_blockers(dmg, _dt?, blockers) when dmg <= 0, do: {blockers, 0}
+
+  defp assign_attacker_damage_to_blockers(dmg, dt?, blockers) do
+    # Order blockers strongest-first (worst-case attacker kill priority)
+    ordered = Enum.sort_by(blockers, &(-creature_stat_rank(&1)))
+
+    {survivors_rev, dead, _left} =
+      Enum.reduce(ordered, {[], 0, dmg}, fn b, {surv, d, left} ->
+        rem_t = max((Map.get(b, :toughness) || 0) - Map.get(b, :damage_marked, 0), 1)
+        needed = if dt?, do: 1, else: rem_t
+        ind? = :indestructible in Map.get(b, :keywords, [])
+
+        if left >= needed do
+          if ind?,
+            do: {[b | surv], d, left - needed},
+            else: {surv, d + 1, left - needed}
+        else
+          {[b | surv], d, 0}
+        end
+      end)
+
+    {Enum.reverse(survivors_rev), dead}
+  end
+
   defp estimate_trample_overflow(nil, _bids, _by_id), do: 0
 
   defp estimate_trample_overflow(atk, bids, by_id) do
     a_kws = Map.get(atk, :keywords, [])
 
     if :trample in a_kws do
-      atk_pwr = creature_power(atk)
+      atk_pwr = unblocked_combat_damage(atk)
       deathtouch? = :deathtouch in a_kws
 
       absorbed =
@@ -844,7 +1051,7 @@ defmodule PremeAgents.CoordinatedDecision do
   defp short_creature_name(%{name: name}, _id) when is_binary(name) and name != "", do: name
   defp short_creature_name(_, id), do: "##{id}"
 
-  defp build_attack_tactical_ctx(proj, candidates, only_target, by_id) do
+  defp build_attack_tactical_ctx(proj, candidates, only_target, by_id, crackback_hint?) do
     me = Map.get(proj, :viewer_id)
     opp_id = Enum.find(Map.get(proj, :turn_order, []), &(&1 != me))
     my_life = get_in(proj, [:players, me, :life])
@@ -862,7 +1069,7 @@ defmodule PremeAgents.CoordinatedDecision do
     opp_crackback_powers =
       opp_creatures
       |> Enum.reject(&(:defender in Map.get(&1, :keywords, [])))
-      |> Enum.map(&creature_power/1)
+      |> Enum.map(&unblocked_combat_damage/1)
       |> Enum.filter(&(&1 > 0))
       |> Enum.sort(:desc)
 
@@ -876,6 +1083,7 @@ defmodule PremeAgents.CoordinatedDecision do
     %{
       my_life: my_life,
       opp_life: opp_life,
+      crackback_hint?: crackback_hint?,
       player_target?: is_nil(only_target) or match?({:player, _}, only_target),
       opp_untapped_blockers: opp_untapped_blockers,
       opp_crackback_powers: opp_crackback_powers,
@@ -894,7 +1102,7 @@ defmodule PremeAgents.CoordinatedDecision do
       |> Enum.filter(fn atk ->
         atk != nil and not Enum.any?(ctx.opp_untapped_blockers, &legal_block?(&1, atk))
       end)
-      |> Enum.reduce(0, fn atk, acc -> acc + creature_power(atk) end)
+      |> Enum.reduce(0, fn atk, acc -> acc + unblocked_combat_damage(atk) end)
 
     guaranteed_player_pwr =
       if ctx.opp_untapped_blockers == [],
@@ -905,7 +1113,7 @@ defmodule PremeAgents.CoordinatedDecision do
       is_integer(ctx.opp_life) and ctx.opp_life > 0 and guaranteed_player_pwr >= ctx.opp_life ->
         " — LETHAL at #{ctx.opp_life} life! WINS THE GAME"
 
-      crackback_lethal_warning?(chosen_ids, by_id, ctx) ->
+      ctx.crackback_hint? and crackback_lethal_warning?(chosen_ids, by_id, ctx) ->
         " — CAUTION: leaves you open to lethal crackback at #{ctx.my_life} life"
 
       true ->

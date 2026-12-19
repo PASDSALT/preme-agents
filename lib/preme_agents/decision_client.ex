@@ -126,6 +126,9 @@ defmodule PremeAgents.DecisionClient do
       anti_vote_split?: Keyword.get(opts, :anti_vote_split?, true),
       mulligan_summary?: Keyword.get(opts, :mulligan_summary?, true),
       tactical_hints?: Keyword.get(opts, :tactical_hints?, true),
+      combat_math?: Keyword.get(opts, :combat_math?, true),
+      crackback_hint?: Keyword.get(opts, :crackback_hint?, false),
+      tactical_snapshot?: Keyword.get(opts, :tactical_snapshot?, false),
       strategy_guide: Keyword.get(opts, :strategy_guide),
       stats: %{
         api_calls: 0,
@@ -1143,9 +1146,17 @@ defmodule PremeAgents.DecisionClient do
 
       has_instant_draw_or_flash? =
         Enum.any?(items, fn
-          {{:cast_spell, oid, _}, _, _} -> instant_draw_or_flash?(Map.get(by_id, oid))
-          {{:cast_spell, oid}, _, _} -> instant_draw_or_flash?(Map.get(by_id, oid))
-          _ -> false
+          {{:cast_spell, oid, _}, _, _} ->
+            instant_draw_or_flash?(Map.get(by_id, oid))
+
+          {{:cast_spell, oid}, _, _} ->
+            instant_draw_or_flash?(Map.get(by_id, oid))
+
+          {{:activate_ability, oid, ab_id}, _, _} ->
+            instant_draw_ability?(Map.get(by_id, oid), ab_id)
+
+          _ ->
+            false
         end)
 
       ""
@@ -1199,6 +1210,22 @@ defmodule PremeAgents.DecisionClient do
   end
 
   defp instant_draw_or_flash?(_), do: false
+
+  defp instant_draw_ability?(%{abilities: abs}, ab_id) when is_list(abs) do
+    case Enum.find(abs, &(Map.get(&1, :id) == ab_id)) do
+      %{text: t} when is_binary(t) ->
+        d = String.downcase(t)
+
+        String.contains?(d, "draw a card") and
+          not String.contains?(d, "only as a sorcery") and
+          not String.contains?(d, "sacrifice")
+
+      _ ->
+        false
+    end
+  end
+
+  defp instant_draw_ability?(_, _), do: false
 
   # --- Divide Among Targets ---
 
@@ -2457,7 +2484,8 @@ defmodule PremeAgents.DecisionClient do
              candidates,
              valid_targets,
              &describe_target/2,
-             tactical_hints?: Map.get(ctx, :tactical_hints?, true)
+             tactical_hints?: Map.get(ctx, :tactical_hints?, true),
+             crackback_hint?: Map.get(ctx, :crackback_hint?, false)
            ) do
         {:joint, items} ->
           qspec = %{
@@ -2568,7 +2596,12 @@ defmodule PremeAgents.DecisionClient do
     if candidates == [] or attackers == [] do
       {%{}, nil, ctx}
     else
-      case CoordinatedDecision.plan_blockers(proj, candidates, attackers) do
+      case CoordinatedDecision.plan_blockers(
+             proj,
+             candidates,
+             attackers,
+             combat_math?: Map.get(ctx, :combat_math?, true)
+           ) do
         {:auto, empty} ->
           {empty, nil, ctx}
 
@@ -2580,7 +2613,7 @@ defmodule PremeAgents.DecisionClient do
             kind: :blockers,
             question: "Declare blockers",
             instructions:
-              "Choose your complete coordinated blocking plan for this combat. Prefer profitable blocks, clean trades against bigger threats, double-blocks that kill an attacker, or chump-blocking to prevent lethal damage."
+              "Choose your complete coordinated blocking plan for this combat. Prefer FREE KILL blocks, clean trades against bigger threats, double-blocks that kill an attacker, or chump-blocking only to prevent lethal damage."
           }
 
           ask_choice(qspec, items, ctx, fallback)
@@ -2602,7 +2635,8 @@ defmodule PremeAgents.DecisionClient do
       )
 
     case result do
-      {:ok, assignments, _committed, subs_rev, call_meta, c2} ->
+      {:ok, raw_assignments, _committed, subs_rev, call_meta, c2} ->
+        assignments = CoordinatedDecision.sanitize_menace_blocks(raw_assignments, by_id)
         headline = combat_headline(:blockers, map_size(assignments))
 
         trace =
@@ -2844,7 +2878,9 @@ defmodule PremeAgents.DecisionClient do
   defp decode_choice_response(qspec, indexed, by_key, ans, call_meta, ctx, fallback) do
     {raw_key, sampled_non_top?, ctx} = sample_choice_answer(ans, ctx)
     probs = Map.get(ans, "probabilities", %{})
-    chosen_key = maybe_resolve_pass_vote_split(raw_key, qspec.kind, indexed, by_key, probs, ctx)
+
+    chosen_key =
+      maybe_resolve_pass_vote_split(raw_key, qspec.kind, indexed, by_key, probs, ctx, qspec.proj)
 
     case Map.fetch(by_key, chosen_key) do
       {:ok, {val, pretty_chosen}} ->
@@ -2882,25 +2918,32 @@ defmodule PremeAgents.DecisionClient do
   # Marginalized Act-vs-Pass tie-breaker: when :pass_priority wins argmax ONLY
   # because multiple legal plays split >50% combined Act probability mass, pick
   # the highest-probability non-pass action (exact argmax_{a != pass} P(a | Act)).
-  defp maybe_resolve_pass_vote_split(raw_key, :priority, indexed, by_key, probs, ctx)
+  defp maybe_resolve_pass_vote_split(raw_key, :priority, indexed, by_key, probs, ctx, proj)
        when is_map(probs) do
     if Map.get(ctx, :anti_vote_split?, true) and (ctx.temperature || 0.0) <= 0.0 do
       case Map.get(by_key, raw_key) do
         {:pass_priority, _} ->
           p_pass = Map.get(probs, raw_key) || 0.0
+          stack_nonempty? = Map.get(proj, :stack, []) != []
 
           non_pass =
             indexed
             |> Enum.filter(fn {_k, val, _api, _pretty} -> val != :pass_priority end)
-            |> Enum.map(fn {k, _val, _api, _pretty} -> {k, Map.get(probs, k) || 0.0} end)
+            |> Enum.map(fn {k, val, _api, _pretty} -> {k, val, Map.get(probs, k) || 0.0} end)
 
-          non_pass_sum = Enum.reduce(non_pass, 0.0, fn {_k, p}, acc -> acc + p end)
+          non_pass_sum = Enum.reduce(non_pass, 0.0, fn {_k, _v, p}, acc -> acc + p end)
 
-          case Enum.max_by(non_pass, &elem(&1, 1), fn -> {nil, 0.0} end) do
-            {best_k, best_p}
-            when is_binary(best_k) and p_pass > 0.0 and p_pass < 0.50 and
-                   non_pass_sum > p_pass and best_p >= 0.15 ->
-              best_k
+          case Enum.max_by(non_pass, &elem(&1, 2), fn -> {nil, nil, 0.0} end) do
+            {best_k, best_val, best_p} when is_binary(best_k) and p_pass > 0.0 ->
+              override? =
+                if stack_nonempty? do
+                  p_pass < 0.50 and non_pass_sum > p_pass and best_p >= 0.18
+                else
+                  p_pass <= 0.42 and non_pass_sum > p_pass and best_p >= 0.25 and
+                    not own_main_cantrip_while_reactive?(best_val, proj)
+                end
+
+              if override?, do: best_k, else: raw_key
 
             _ ->
               raw_key
@@ -2914,7 +2957,27 @@ defmodule PremeAgents.DecisionClient do
     end
   end
 
-  defp maybe_resolve_pass_vote_split(raw_key, _kind, _indexed, _by_key, _probs, _ctx), do: raw_key
+  defp maybe_resolve_pass_vote_split(raw_key, _kind, _indexed, _by_key, _probs, _ctx, _proj),
+    do: raw_key
+
+  defp own_main_cantrip_while_reactive?(act, proj) do
+    own_main? =
+      proj.active_player_id == proj.viewer_id and
+        proj.phase in [:precombat_main, :postcombat_main]
+
+    if own_main? do
+      by_id = StateFormatter.index_objects(proj)
+
+      case act do
+        {:cast_spell, oid, _} -> instant_draw_or_flash?(Map.get(by_id, oid))
+        {:cast_spell, oid} -> instant_draw_or_flash?(Map.get(by_id, oid))
+        {:activate_ability, oid, ab_id} -> instant_draw_ability?(Map.get(by_id, oid), ab_id)
+        _ -> false
+      end
+    else
+      false
+    end
+  end
 
   defp answer_partition(%{keys: {yes_key, no_key}}, [], ctx, _fallback) do
     {%{yes_key => [], no_key => []}, nil, ctx}
