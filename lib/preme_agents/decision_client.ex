@@ -130,6 +130,7 @@ defmodule PremeAgents.DecisionClient do
       crackback_hint?: Keyword.get(opts, :crackback_hint?, false),
       tactical_snapshot?: Keyword.get(opts, :tactical_snapshot?, false),
       debias_margin: Keyword.get(opts, :debias_margin, 0.0),
+      shared_choice_mode: Keyword.get(opts, :shared_choice_mode, :single),
       strategy_guide: Keyword.get(opts, :strategy_guide),
       stats: %{
         api_calls: 0,
@@ -3471,7 +3472,7 @@ defmodule PremeAgents.DecisionClient do
   end
 
   defp ask_choice(
-         %{proj: proj, input: input, qkey: qkey, kind: kind, question: question} = qspec,
+         %{proj: proj, input: input, kind: kind, question: question} = qspec,
          items,
          ctx,
          fallback
@@ -3488,17 +3489,24 @@ defmodule PremeAgents.DecisionClient do
 
     criteria = Map.new(indexed, fn {k, _v, api_desc, _pretty} -> {k, api_desc} end)
     by_key = Map.new(indexed, fn {k, v, _api, pretty} -> {k, {v, pretty}} end)
+    shared_mode = effective_shared_choice_mode(ctx, indexed)
 
-    questions = %{
-      qkey => %{"type" => "choice", "instructions" => qspec.instructions, "criteria" => criteria}
-    }
+    {questions, shared_meta} =
+      build_shared_choice_questions(shared_mode, qspec, indexed, criteria)
 
     case call_api(input, questions, ctx) do
       {:ok, answers, call_meta, ctx} ->
-        ans = Map.get(answers, qkey, %{})
+        ans = merge_shared_choice_answers(shared_mode, qspec, indexed, answers, shared_meta)
 
         {final_ans, final_meta, ctx} =
-          maybe_debias_choice_answer(qspec, indexed, ans, call_meta, ctx)
+          if shared_mode == :single do
+            maybe_debias_choice_answer(qspec, indexed, ans, call_meta, ctx)
+          else
+            {ans, call_meta, ctx}
+          end
+
+        effective_ctx =
+          if shared_mode == :score_only, do: Map.put(ctx, :anti_vote_split?, false), else: ctx
 
         decode_choice_response(
           qspec,
@@ -3506,7 +3514,7 @@ defmodule PremeAgents.DecisionClient do
           by_key,
           final_ans,
           final_meta,
-          ctx,
+          effective_ctx,
           fallback
         )
 
@@ -3514,6 +3522,295 @@ defmodule PremeAgents.DecisionClient do
         {val, ctx2} = fallback.(ctx)
         {val, build_fallback_trace(proj, ctx2, kind, question, inspect(reason)), ctx2}
     end
+  end
+
+  defp effective_shared_choice_mode(ctx, indexed) do
+    mode = Map.get(ctx, :shared_choice_mode, :single)
+
+    cond do
+      mode == :single or length(indexed) < 2 or (ctx.temperature || 0.0) > 0.0 ->
+        :single
+
+      mode in [:score_only, :score_ensemble] and length(indexed) > 8 ->
+        :debias
+
+      mode in [:debias, :factored, :score_only, :score_ensemble] ->
+        mode
+
+      true ->
+        :single
+    end
+  end
+
+  defp build_shared_choice_questions(:single, qspec, _indexed, criteria) do
+    {%{
+       qspec.qkey => %{
+         "type" => "choice",
+         "instructions" => qspec.instructions,
+         "criteria" => criteria
+       }
+     }, %{}}
+  end
+
+  defp build_shared_choice_questions(:debias, qspec, indexed, criteria) do
+    {rev_criteria, rev_to_orig} = build_reversed_criteria(indexed)
+
+    {%{
+       qspec.qkey => %{
+         "type" => "choice",
+         "instructions" => qspec.instructions,
+         "criteria" => criteria
+       },
+       "#{qspec.qkey}_rev" => %{
+         "type" => "choice",
+         "instructions" => qspec.instructions,
+         "criteria" => rev_criteria
+       }
+     }, %{rev_to_orig: rev_to_orig}}
+  end
+
+  defp build_shared_choice_questions(:factored, qspec, indexed, criteria) do
+    {rev_criteria, rev_to_orig} = build_reversed_criteria(indexed)
+
+    base_qs = %{
+      qspec.qkey => %{
+        "type" => "choice",
+        "instructions" => qspec.instructions,
+        "criteria" => criteria
+      },
+      "#{qspec.qkey}_rev" => %{
+        "type" => "choice",
+        "instructions" => qspec.instructions,
+        "criteria" => rev_criteria
+      }
+    }
+
+    passive = find_passive_option(qspec.kind, indexed)
+
+    if passive != nil and length(indexed) >= 3 do
+      {pass_k, _pv, pass_api, _pp} = passive
+      active = Enum.reject(indexed, fn {k, _, _, _} -> k == pass_k end)
+
+      act_indexed =
+        active
+        |> Enum.with_index()
+        |> Enum.map(fn {{orig_k, _v, api_desc, _p}, i} ->
+          {"a" <> String.pad_leading(Integer.to_string(i), 3, "0"), orig_k, api_desc}
+        end)
+
+      act_criteria = Map.new(act_indexed, fn {ak, _ok, api} -> {ak, api} end)
+      act_to_orig = Map.new(act_indexed, fn {ak, ok, _api} -> {ak, ok} end)
+
+      extra_qs = %{
+        "#{qspec.qkey}_act" => %{
+          "type" => "noul",
+          "instructions" =>
+            "#{qspec.instructions} Should you take an active play right now rather than '#{pass_api}'?"
+        },
+        "#{qspec.qkey}_active" => %{
+          "type" => "choice",
+          "instructions" => "#{qspec.instructions} Assuming you act, which active play is best?",
+          "criteria" => act_criteria
+        }
+      }
+
+      {Map.merge(base_qs, extra_qs),
+       %{rev_to_orig: rev_to_orig, pass_k: pass_k, act_to_orig: act_to_orig}}
+    else
+      {base_qs, %{rev_to_orig: rev_to_orig}}
+    end
+  end
+
+  defp build_shared_choice_questions(:score_only, qspec, indexed, _criteria) do
+    qs =
+      Map.new(indexed, fn {k, _v, api_desc, _p} ->
+        {"s_#{k}",
+         %{
+           "type" => "score",
+           "instructions" => "#{qspec.instructions}\nRate this option right now: #{api_desc}",
+           "criteria" => ["Terrible", "Weak", "Okay", "Strong", "Best"]
+         }}
+      end)
+
+    {qs, %{}}
+  end
+
+  defp build_shared_choice_questions(:score_ensemble, qspec, indexed, criteria) do
+    {rev_criteria, rev_to_orig} = build_reversed_criteria(indexed)
+
+    choice_qs = %{
+      qspec.qkey => %{
+        "type" => "choice",
+        "instructions" => qspec.instructions,
+        "criteria" => criteria
+      },
+      "#{qspec.qkey}_rev" => %{
+        "type" => "choice",
+        "instructions" => qspec.instructions,
+        "criteria" => rev_criteria
+      }
+    }
+
+    score_qs =
+      Map.new(indexed, fn {k, _v, api_desc, _p} ->
+        {"s_#{k}",
+         %{
+           "type" => "score",
+           "instructions" => "#{qspec.instructions}\nRate this option right now: #{api_desc}",
+           "criteria" => ["Terrible", "Weak", "Okay", "Strong", "Best"]
+         }}
+      end)
+
+    {Map.merge(choice_qs, score_qs), %{rev_to_orig: rev_to_orig}}
+  end
+
+  defp build_reversed_criteria(indexed) do
+    rev_indexed =
+      indexed
+      |> Enum.reverse()
+      |> Enum.with_index()
+      |> Enum.map(fn {{orig_k, _val, api_desc, _pretty}, rev_idx} ->
+        rev_k = "o" <> String.pad_leading(Integer.to_string(rev_idx), 3, "0")
+        {rev_k, orig_k, api_desc}
+      end)
+
+    {Map.new(rev_indexed, fn {rk, _ok, api} -> {rk, api} end),
+     Map.new(rev_indexed, fn {rk, ok, _api} -> {rk, ok} end)}
+  end
+
+  defp find_passive_option(:priority, indexed),
+    do: Enum.find(indexed, fn {_k, v, _a, _p} -> v == :pass_priority end)
+
+  defp find_passive_option(kind, indexed) when kind in [:attackers, :blockers],
+    do: Enum.find(indexed, fn {_k, v, _a, _p} -> is_map(v) and map_size(v) == 0 end)
+
+  defp find_passive_option(_kind, _indexed), do: nil
+
+  defp merge_shared_choice_answers(:single, qspec, _indexed, answers, _meta) do
+    Map.get(answers, qspec.qkey, %{})
+  end
+
+  defp merge_shared_choice_answers(:debias, qspec, indexed, answers, %{rev_to_orig: rev_to_orig}) do
+    avg = average_fwd_rev_probs(qspec.qkey, indexed, answers, rev_to_orig)
+    {best_k, _} = Enum.max_by(avg, &elem(&1, 1))
+    %{"choice" => best_k, "probabilities" => avg}
+  end
+
+  defp merge_shared_choice_answers(:factored, qspec, indexed, answers, meta) do
+    avg = average_fwd_rev_probs(qspec.qkey, indexed, answers, meta.rev_to_orig)
+
+    case Map.get(meta, :pass_k) do
+      nil ->
+        {best_k, _} = Enum.max_by(avg, &elem(&1, 1))
+        %{"choice" => best_k, "probabilities" => avg}
+
+      pass_k ->
+        p_pass_debias = Map.get(avg, pass_k) || 0.0
+
+        p_act_noul =
+          clamp_prob(get_in(answers, ["#{qspec.qkey}_act", "noul"]) || 1.0 - p_pass_debias)
+
+        p_act_joint = 0.5 * (1.0 - p_pass_debias) + 0.5 * p_act_noul
+        p_pass_joint = 1.0 - p_act_joint
+
+        active_ks = indexed |> Enum.map(&elem(&1, 0)) |> Enum.reject(&(&1 == pass_k))
+        debias_act_sum = Enum.reduce(active_ks, 0.0, &(Map.get(avg, &1, 0.0) + &2))
+
+        raw_act_probs = get_in(answers, ["#{qspec.qkey}_active", "probabilities"]) || %{}
+
+        act_probs_by_orig =
+          Enum.reduce(raw_act_probs, %{}, fn {ak, p}, acc ->
+            case Map.fetch(meta.act_to_orig, ak) do
+              {:ok, ok} -> Map.put(acc, ok, p)
+              :error -> acc
+            end
+          end)
+
+        act_q_sum = Enum.reduce(active_ks, 0.0, &(Map.get(act_probs_by_orig, &1, 0.0) + &2))
+
+        final_probs =
+          Enum.reduce(active_ks, %{pass_k => Float.round(p_pass_joint, 4)}, fn k, acc ->
+            p_d =
+              if debias_act_sum > 0.0,
+                do: Map.get(avg, k, 0.0) / debias_act_sum,
+                else: 1.0 / length(active_ks)
+
+            p_a =
+              if act_q_sum > 0.0,
+                do: Map.get(act_probs_by_orig, k, 0.0) / act_q_sum,
+                else: p_d
+
+            Map.put(acc, k, Float.round(p_act_joint * (0.5 * p_d + 0.5 * p_a), 4))
+          end)
+
+        {best_k, _} = Enum.max_by(final_probs, &elem(&1, 1))
+        %{"choice" => best_k, "probabilities" => final_probs}
+    end
+  end
+
+  defp merge_shared_choice_answers(:score_only, _qspec, indexed, answers, _meta) do
+    probs = score_answers_to_probs(indexed, answers, 1.8)
+    {best_k, _} = Enum.max_by(probs, &elem(&1, 1))
+    %{"choice" => best_k, "probabilities" => probs}
+  end
+
+  defp merge_shared_choice_answers(
+         :score_ensemble,
+         qspec,
+         indexed,
+         answers,
+         %{rev_to_orig: rev_to_orig}
+       ) do
+    p_debias = average_fwd_rev_probs(qspec.qkey, indexed, answers, rev_to_orig)
+    p_score = score_answers_to_probs(indexed, answers, 1.8)
+
+    blended =
+      Map.new(indexed, fn {k, _v, _a, _p} ->
+        {k, Float.round(0.5 * Map.get(p_debias, k, 0.0) + 0.5 * Map.get(p_score, k, 0.0), 4)}
+      end)
+
+    {best_k, _} = Enum.max_by(blended, &elem(&1, 1))
+    %{"choice" => best_k, "probabilities" => blended}
+  end
+
+  defp average_fwd_rev_probs(qkey, indexed, answers, rev_to_orig) do
+    fwd = get_in(answers, [qkey, "probabilities"]) || %{}
+    rev_raw = get_in(answers, ["#{qkey}_rev", "probabilities"]) || %{}
+
+    rev =
+      Enum.reduce(rev_raw, %{}, fn {rk, p}, acc ->
+        case Map.fetch(rev_to_orig, rk) do
+          {:ok, ok} -> Map.put(acc, ok, p)
+          :error -> acc
+        end
+      end)
+
+    Map.new(indexed, fn {ok, _v, _a, _p} ->
+      pf = Map.get(fwd, ok) || 0.0
+      pr = Map.get(rev, ok) || 0.0
+      {ok, Float.round((pf + pr) / 2.0, 4)}
+    end)
+  end
+
+  defp score_answers_to_probs(indexed, answers, beta) do
+    scores =
+      Enum.map(indexed, fn {k, _v, _a, _p} ->
+        sc =
+          case get_in(answers, ["s_#{k}", "score"]) do
+            n when is_number(n) -> n * 1.0
+            _ -> 2.0
+          end
+
+        {k, sc}
+      end)
+
+    max_sc = scores |> Enum.map(&elem(&1, 1)) |> Enum.max(fn -> 2.0 end)
+    exps = Enum.map(scores, fn {k, sc} -> {k, :math.exp(beta * (sc - max_sc))} end)
+    z = Enum.reduce(exps, 0.0, fn {_k, e}, acc -> acc + e end)
+
+    Map.new(exps, fn {k, e} ->
+      {k, Float.round(if(z > 0.0, do: e / z, else: 1.0 / length(indexed)), 4)}
+    end)
   end
 
   # Adaptive order-reversal debiasing: when a choice is genuinely close

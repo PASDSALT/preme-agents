@@ -3014,4 +3014,187 @@ defmodule PremeAgents.ModelEnhancementsTest do
     assert ctx_429.stats.api_errors == 1
     assert ctx_429.stats.fallbacks == 1
   end
+
+  test "iteration 12: shared-state multi-question modes (:debias, :factored, :score_only, :score_ensemble) run in a single HTTP call" do
+    test_pid = self()
+
+    mtn =
+      card(1110, "Mountain",
+        zone: :battlefield,
+        types: [:land],
+        subtypes: ["Mountain"],
+        abilities: [%{id: 1, text: "{T}: Add {R}."}]
+      )
+
+    bolt =
+      card(1111, "Lightning Bolt",
+        zone: :hand,
+        types: [:instant],
+        mana_cost: %{R: 1},
+        abilities: [%{id: 1, text: "Lightning Bolt deals 3 damage to any target."}]
+      )
+
+    guide =
+      card(1112, "Goblin Guide",
+        zone: :hand,
+        types: [:creature],
+        mana_cost: %{R: 1},
+        power: 2,
+        toughness: 2,
+        keywords: [:haste]
+      )
+
+    proj =
+      base_proj(%{battlefield: [mtn]})
+      |> put_in([:players, "seat1", :hand], [bolt, guide])
+
+    legal = [:pass_priority, {:cast_spell, 1111, %{}}, {:cast_spell, 1112, %{}}]
+
+    # 1. :debias sends q_fwd + q_rev in ONE call and cancels recency bias
+    debias_http = fn _u, _h, body ->
+      payload = JSON.decode!(body)
+      send(test_pid, {:shared_debias_qs, Map.keys(payload["questions"])})
+
+      answers =
+        Map.new(payload["questions"], fn {qk, %{"criteria" => crit}} ->
+          # Strong +0.10 recency bias on o002, true utility: guide=0.50, pass=0.45, bolt=0.05
+          probs =
+            Map.new(crit, fn {k, v} ->
+              base =
+                cond do
+                  v =~ "Goblin Guide" -> 0.50
+                  v =~ "Pass" -> 0.45
+                  true -> 0.05
+                end
+
+              bias = if k == "o002", do: 0.12, else: if(k == "o000", do: -0.12, else: 0.0)
+              {k, max(0.01, base + bias)}
+            end)
+
+          {top, _} = Enum.max_by(probs, &elem(&1, 1))
+          {qk, %{"choice" => top, "probabilities" => probs}}
+        end)
+
+      {:ok, {200, [], JSON.encode!(%{"usage" => %{"input_tokens" => 90}, "answers" => answers})}}
+    end
+
+    {ch_d, _tr, ctx_d} =
+      DecisionClient.choose_action(
+        proj,
+        legal,
+        [],
+        DecisionClient.new_ctx(
+          backend: :jev,
+          api_key: "test",
+          http_fun: debias_http,
+          shared_choice_mode: :debias,
+          seed: 7
+        )
+      )
+
+    assert ch_d == {:cast_spell, 1112, %{}}
+    assert ctx_d.stats.api_calls == 1
+    assert_received {:shared_debias_qs, d_qs}
+    assert Enum.sort(d_qs) == ["action", "action_rev"]
+
+    # 2. :score_ensemble sends choice + rev + per-option scores in ONE call and lets strong score override weak choice
+    ens_http = fn _u, _h, body ->
+      payload = JSON.decode!(body)
+      send(test_pid, {:shared_ens_qs, Map.keys(payload["questions"])})
+
+      answers =
+        Map.new(payload["questions"], fn
+          {qk, %{"type" => "choice", "criteria" => crit}} ->
+            # Choice slightly favors Pass (0.40) vs Guide (0.35) vs Bolt (0.25)
+            probs =
+              Map.new(crit, fn {k, v} ->
+                p =
+                  cond do
+                    v =~ "Pass" -> 0.40
+                    v =~ "Goblin Guide" -> 0.35
+                    true -> 0.25
+                  end
+
+                {k, p}
+              end)
+
+            {top, _} = Enum.max_by(probs, &elem(&1, 1))
+            {qk, %{"choice" => top, "probabilities" => probs}}
+
+          {qk, %{"type" => "score", "instructions" => inst}} ->
+            sc =
+              cond do
+                inst =~ "Goblin Guide" -> 3.6
+                inst =~ "Lightning Bolt" -> 1.8
+                true -> 1.0
+              end
+
+            {qk, %{"score" => sc}}
+        end)
+
+      {:ok, {200, [], JSON.encode!(%{"usage" => %{"input_tokens" => 110}, "answers" => answers})}}
+    end
+
+    {ch_e, _tr, ctx_e} =
+      DecisionClient.choose_action(
+        proj,
+        legal,
+        [],
+        DecisionClient.new_ctx(
+          backend: :jev,
+          api_key: "test",
+          http_fun: ens_http,
+          shared_choice_mode: :score_ensemble,
+          seed: 7
+        )
+      )
+
+    assert ch_e == {:cast_spell, 1112, %{}}
+    assert ctx_e.stats.api_calls == 1
+    assert_received {:shared_ens_qs, e_qs}
+    assert length(e_qs) == 5
+
+    # 3. :factored sends action + action_rev + action_act + action_active in ONE call
+    fac_http = fn _u, _h, body ->
+      payload = JSON.decode!(body)
+      send(test_pid, {:shared_fac_qs, Map.keys(payload["questions"])})
+
+      answers =
+        Map.new(payload["questions"], fn
+          {qk, %{"type" => "noul"}} ->
+            {qk, %{"noul" => 0.85}}
+
+          {qk, %{"type" => "choice", "criteria" => crit}} ->
+            probs =
+              Map.new(crit, fn {k, v} ->
+                p = if v =~ "Goblin Guide", do: 0.60, else: 0.20
+                {k, p}
+              end)
+
+            {top, _} = Enum.max_by(probs, &elem(&1, 1))
+            {qk, %{"choice" => top, "probabilities" => probs}}
+        end)
+
+      {:ok, {200, [], JSON.encode!(%{"usage" => %{"input_tokens" => 100}, "answers" => answers})}}
+    end
+
+    {ch_f, _tr, ctx_f} =
+      DecisionClient.choose_action(
+        proj,
+        legal,
+        [],
+        DecisionClient.new_ctx(
+          backend: :jev,
+          api_key: "test",
+          http_fun: fac_http,
+          shared_choice_mode: :factored,
+          seed: 7
+        )
+      )
+
+    assert ch_f == {:cast_spell, 1112, %{}}
+    assert ctx_f.stats.api_calls == 1
+    assert_received {:shared_fac_qs, f_qs}
+    assert Enum.sort(f_qs) == ["action", "action_act", "action_active", "action_rev"]
+  end
 end
