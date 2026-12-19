@@ -1807,4 +1807,241 @@ defmodule PremeAgents.ModelEnhancementsTest do
     atk_labels = Enum.map(atk_items, &elem(&1, 2))
     assert length(Enum.uniq(atk_labels)) == length(atk_labels)
   end
+
+  test "Iteration 5: anti-vote-splitting, color-aware unpayable pruning, Pacifism guard, mulligan summary, lethal attack/burn tags, and crackback warnings" do
+    # 1. Color-aware prune_unpayable_unsure prunes Savannah Lions {W} when only R/G painlands are untapped
+    karplusan =
+      card(1001, "Karplusan Forest",
+        zone: :battlefield,
+        types: [:land],
+        abilities: [
+          %{id: 1, text: "{T}: Add {C}."},
+          %{id: 2, text: "{T}: Add {R} or {G}. Karplusan Forest deals 1 damage to you."}
+        ]
+      )
+
+    lions =
+      card(1002, "Savannah Lions",
+        zone: :hand,
+        types: [:creature],
+        mana_cost: %{W: 1}
+      )
+
+    bolt =
+      card(1003, "Lightning Bolt",
+        zone: :hand,
+        types: [:instant],
+        mana_cost: %{R: 1},
+        abilities: [%{id: 1, text: "Lightning Bolt deals 3 damage to any target."}]
+      )
+
+    proj_rg =
+      base_proj(%{battlefield: [karplusan, %{karplusan | object_id: 1004}]})
+      |> put_in([:players, "seat1", :hand], [lions, bolt])
+
+    assert ActionDedup.prune_unpayable_unsure(
+             [:pass_priority, {:cast_spell, 1002, %{}}, {:cast_spell, 1003, %{}}],
+             [{:cast_spell, 1002, %{}}, {:cast_spell, 1003, %{}}],
+             proj_rg,
+             "seat1"
+           ) == [:pass_priority, {:cast_spell, 1003, %{}}]
+
+    # 2. Pacifism pruned when opponent controls 0 creatures
+    pacifism =
+      card(1005, "Pacifism",
+        zone: :hand,
+        types: [:enchantment],
+        subtypes: ["Aura"],
+        abilities: [
+          %{id: 1, text: "Enchant creature"},
+          %{id: 2, text: "Enchanted creature can't attack or block."}
+        ]
+      )
+
+    my_cat =
+      card(1006, "Savannah Lions",
+        zone: :battlefield,
+        controller_id: "seat1",
+        types: [:creature],
+        power: 2,
+        toughness: 1
+      )
+
+    proj_pac =
+      base_proj(%{battlefield: [my_cat]})
+      |> put_in([:players, "seat1", :hand], [pacifism])
+
+    assert ActionDedup.prune_redundant_actions(
+             [:pass_priority, {:cast_spell, 1005, %{}}],
+             proj_pac
+           ) == [:pass_priority]
+
+    # 3. Opening-hand mulligan summary flags 1-land / color-screwed 7-card hands
+    mtn =
+      card(1007, "Mountain",
+        zone: :hand,
+        types: [:land],
+        subtypes: ["Mountain"],
+        abilities: [%{id: 1, text: "{T}: Add {R}."}]
+      )
+
+    mull_proj =
+      base_proj(%{turn_number: 0})
+      |> put_in([:players, "seat1", :hand], [
+        mtn,
+        lions,
+        %{lions | object_id: 1008},
+        %{lions | object_id: 1009},
+        %{lions | object_id: 1010},
+        %{lions | object_id: 1011},
+        %{lions | object_id: 1012}
+      ])
+
+    mull_obs = ModelContext.format_view(mull_proj, %{mulligan_summary?: true}, [])
+    assert mull_obs =~ "OPENING HAND SUMMARY: 1/7 lands"
+    assert mull_obs =~ "MISSING colors for hand: W"
+    assert mull_obs =~ "1-land hand"
+
+    # 4. CoordinatedDecision annotates lethal attacks & crackback lethal risk + Face-down 2/2 morph
+    big_atk =
+      card(1013, "Siege Rhino",
+        zone: :battlefield,
+        controller_id: "seat1",
+        types: [:creature],
+        power: 4,
+        toughness: 5
+      )
+
+    lethal_atk_proj =
+      base_proj(%{battlefield: [big_atk]})
+      |> put_in([:players, "seat2", :life], 4)
+
+    {:joint, lethal_items} =
+      CoordinatedDecision.plan_attackers(
+        lethal_atk_proj,
+        [1013],
+        [{:player, "seat2"}],
+        fn _, _ -> "seat2" end,
+        tactical_hints?: true
+      )
+
+    assert Enum.any?(lethal_items, fn {_a, api, _p} ->
+             api =~ "LETHAL at 4 life! WINS THE GAME"
+           end)
+
+    opp_crack =
+      card(1014, "Baneslayer Angel",
+        zone: :battlefield,
+        controller_id: "seat2",
+        types: [:creature],
+        power: 5,
+        toughness: 5,
+        tapped?: true
+      )
+
+    crackback_proj =
+      base_proj(%{battlefield: [big_atk, opp_crack]})
+      |> put_in([:players, "seat1", :life], 5)
+      |> put_in([:players, "seat2", :life], 20)
+
+    {:joint, cb_items} =
+      CoordinatedDecision.plan_attackers(
+        crackback_proj,
+        [1013],
+        [{:player, "seat2"}],
+        fn _, _ -> "seat2" end,
+        tactical_hints?: true
+      )
+
+    assert Enum.any?(cb_items, fn {_a, api, _p} -> api =~ "lethal crackback at 5 life" end)
+
+    # 5. Anti-vote-splitting overrides :pass_priority when sum(non-pass) > pass & p_pass < 0.50
+    counter1 =
+      card(1015, "Counterspell",
+        zone: :hand,
+        types: [:instant],
+        mana_cost: %{U: 2},
+        abilities: [%{id: 1, text: "Counter target spell."}]
+      )
+
+    counter2 =
+      card(1016, "Forbid",
+        zone: :hand,
+        types: [:instant],
+        mana_cost: %{U: 2, generic: 1},
+        abilities: [%{id: 1, text: "Counter target spell."}]
+      )
+
+    opp_spell = %{
+      object_id: 1017,
+      name: "Soltari Priest",
+      controller_id: "seat2",
+      kind: :spell,
+      stack_info: %{kind: :spell},
+      abilities: []
+    }
+
+    split_proj =
+      base_proj(%{stack: [opp_spell]})
+      |> put_in([:players, "seat1", :hand], [counter1, counter2])
+
+    split_http = fn _url, _headers, body ->
+      payload = JSON.decode!(body)
+      {qkey, %{"criteria" => crit}} = Enum.at(payload["questions"], 0)
+
+      probs =
+        Map.new(crit, fn {k, desc} ->
+          cond do
+            desc =~ "Pass priority" -> {k, 0.40}
+            desc =~ "Counterspell" -> {k, 0.34}
+            true -> {k, 0.26}
+          end
+        end)
+
+      {pass_k, _} = Enum.find(crit, fn {_k, d} -> d =~ "Pass priority" end)
+
+      {:ok,
+       {200, [],
+        JSON.encode!(%{
+          "usage" => %{"input_tokens" => 80},
+          "answers" => %{qkey => %{"choice" => pass_k, "probabilities" => probs}}
+        })}}
+    end
+
+    ctx_on =
+      DecisionClient.new_ctx(
+        backend: :jev,
+        api_key: "test",
+        http_fun: split_http,
+        anti_vote_split?: true
+      )
+
+    {chosen_on, _tr_on, _} =
+      DecisionClient.choose_action(
+        split_proj,
+        [:pass_priority, {:cast_spell, 1015, %{}}, {:cast_spell, 1016, %{}}],
+        [],
+        ctx_on
+      )
+
+    assert chosen_on == {:cast_spell, 1015, %{}}
+
+    ctx_off =
+      DecisionClient.new_ctx(
+        backend: :jev,
+        api_key: "test",
+        http_fun: split_http,
+        anti_vote_split?: false
+      )
+
+    {chosen_off, _tr_off, _} =
+      DecisionClient.choose_action(
+        split_proj,
+        [:pass_priority, {:cast_spell, 1015, %{}}, {:cast_spell, 1016, %{}}],
+        [],
+        ctx_off
+      )
+
+    assert chosen_off == :pass_priority
+  end
 end

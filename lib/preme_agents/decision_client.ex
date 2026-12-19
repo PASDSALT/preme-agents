@@ -123,6 +123,10 @@ defmodule PremeAgents.DecisionClient do
       opponent_deck_cards: Keyword.get(opts, :opponent_deck_cards, []),
       opponent_deck_strategy: Keyword.get(opts, :opponent_deck_strategy, ""),
       known_opp_hand: Keyword.get(opts, :known_opp_hand, []),
+      anti_vote_split?: Keyword.get(opts, :anti_vote_split?, true),
+      mulligan_summary?: Keyword.get(opts, :mulligan_summary?, true),
+      tactical_hints?: Keyword.get(opts, :tactical_hints?, true),
+      strategy_guide: Keyword.get(opts, :strategy_guide),
       stats: %{
         api_calls: 0,
         input_tokens: 0,
@@ -235,6 +239,9 @@ defmodule PremeAgents.DecisionClient do
 
       {chosen, trace, next_ctx}
     else
+      tactical? = Map.get(ctx, :tactical_hints?, true)
+      items = if tactical?, do: annotate_priority_items(items, proj), else: items
+
       land_hint =
         if proj.active_player_id == proj.viewer_id and
              proj.phase in [:precombat_main, :postcombat_main] and
@@ -246,7 +253,7 @@ defmodule PremeAgents.DecisionClient do
           ""
         end
 
-      extra_cautions = priority_contextual_cautions(items)
+      extra_cautions = priority_contextual_cautions(items, proj, tactical?)
 
       qspec = %{
         proj: proj,
@@ -964,7 +971,85 @@ defmodule PremeAgents.DecisionClient do
     {if(keep?, do: :keep, else: :mulligan), trace, ctx}
   end
 
-  defp priority_contextual_cautions(items) do
+  defp annotate_priority_items(items, proj) do
+    me = proj.viewer_id
+    opp_id = Enum.find(Map.get(proj, :turn_order, []), &(&1 != me))
+    opp_life = if opp_id, do: get_in(proj, [:players, opp_id, :life]), else: nil
+    by_id = StateFormatter.index_objects(proj)
+
+    Enum.map(items, fn {act, api, pretty} ->
+      extra =
+        ""
+        |> then(&maybe_tag_lethal_burn(&1, act, by_id, opp_life))
+        |> then(&maybe_tag_unequipped_equip(&1, act, by_id))
+
+      {act, api <> extra, pretty}
+    end)
+  end
+
+  defp maybe_tag_lethal_burn(acc, {:cast_spell, oid, _opts}, by_id, opp_life),
+    do: tag_lethal_burn_obj(acc, Map.get(by_id, oid), opp_life)
+
+  defp maybe_tag_lethal_burn(acc, {:cast_spell, oid}, by_id, opp_life),
+    do: tag_lethal_burn_obj(acc, Map.get(by_id, oid), opp_life)
+
+  defp maybe_tag_lethal_burn(acc, _act, _by_id, _opp_life), do: acc
+
+  defp tag_lethal_burn_obj(acc, %{abilities: abs}, opp_life)
+       when is_list(abs) and is_integer(opp_life) and opp_life > 0 do
+    text = Enum.map_join(abs, " ", &to_string(Map.get(&1, :text, "")))
+    dmg = extract_face_burn_damage(text)
+
+    if dmg >= opp_life,
+      do: acc <> " [LETHAL — deals #{dmg} to opponent at #{opp_life} life!]",
+      else: acc
+  end
+
+  defp tag_lethal_burn_obj(acc, _obj, _opp_life), do: acc
+
+  defp extract_face_burn_damage(text) when is_binary(text) do
+    down = String.downcase(text)
+
+    case Regex.run(
+           ~r/deals (\d+) damage to (?:any target|target player|target opponent|each opponent|each player)/,
+           down
+         ) do
+      [_, n_str] ->
+        case Integer.parse(n_str) do
+          {n, ""} -> n
+          _ -> 0
+        end
+
+      _ ->
+        0
+    end
+  end
+
+  defp maybe_tag_unequipped_equip(acc, {:activate_ability, oid, ab_id}, by_id) do
+    case Map.get(by_id, oid) do
+      %{attached_to: nil, subtypes: subtypes} = obj ->
+        if "Equipment" in List.wrap(subtypes) and equip_ab_id?(obj, ab_id),
+          do: acc <> " [currently unequipped]",
+          else: acc
+
+      _ ->
+        acc
+    end
+  end
+
+  defp maybe_tag_unequipped_equip(acc, _act, _by_id), do: acc
+
+  defp equip_ab_id?(obj, ab_id) do
+    case Enum.find(Map.get(obj, :abilities, []), &(Map.get(&1, :id) == ab_id)) do
+      %{text: t} when is_binary(t) ->
+        String.starts_with?(String.downcase(String.trim(t)), "equip")
+
+      _ ->
+        false
+    end
+  end
+
+  defp priority_contextual_cautions(items, proj, tactical?) do
     descs = Enum.map(items, fn {_act, api, _pretty} -> String.downcase(api) end)
 
     wipe? =
@@ -987,26 +1072,133 @@ defmodule PremeAgents.DecisionClient do
     sac? = Enum.any?(descs, &String.contains?(&1, "sacrifice"))
     pain? = Enum.any?(descs, &String.contains?(&1, "painland"))
 
-    ""
-    |> then(
-      &if(wipe?,
-        do: &1 <> " Don't wipe the board when you are already ahead.",
-        else: &1
+    base =
+      ""
+      |> then(
+        &if(wipe?,
+          do: &1 <> " Don't wipe the board when you are already ahead.",
+          else: &1
+        )
       )
-    )
-    |> then(
-      &if(sac?,
-        do: &1 <> " Don't sacrifice permanents without a decisive reason.",
-        else: &1
+      |> then(
+        &if(sac?,
+          do: &1 <> " Don't sacrifice permanents without a decisive reason.",
+          else: &1
+        )
       )
-    )
-    |> then(
-      &if(pain?,
-        do: &1 <> " Don't die to painland damage.",
-        else: &1
+      |> then(
+        &if(pain?,
+          do: &1 <> " Don't die to painland damage.",
+          else: &1
+        )
       )
-    )
+
+    if tactical? do
+      base <> universal_tactical_cues(items, proj)
+    else
+      base
+    end
   end
+
+  defp universal_tactical_cues(items, proj) do
+    own_main? =
+      proj.active_player_id == proj.viewer_id and
+        proj.phase in [:precombat_main, :postcombat_main]
+
+    if own_main? do
+      by_id = StateFormatter.index_objects(proj)
+      hand = get_in(proj, [:players, proj.viewer_id, :hand]) || []
+
+      has_pw_act? =
+        Enum.any?(items, fn
+          {{:activate_ability, oid, _}, _, _} ->
+            :planeswalker in Map.get(Map.get(by_id, oid) || %{}, :types, [])
+
+          _ ->
+            false
+        end)
+
+      has_unequipped_or_free? =
+        Enum.any?(items, fn
+          {_act, api, _} ->
+            String.contains?(api, "[currently unequipped]")
+
+          _ ->
+            false
+        end) or
+          Enum.any?(items, fn
+            {{:cast_spell, oid, _}, _, _} -> zero_mana_permanent?(Map.get(by_id, oid))
+            {{:cast_spell, oid}, _, _} -> zero_mana_permanent?(Map.get(by_id, oid))
+            _ -> false
+          end)
+
+      holding_reactive? =
+        Enum.any?(hand, fn card ->
+          :instant in Map.get(card, :types, []) and
+            Enum.any?(Map.get(card, :abilities, []), fn ab ->
+              d = String.downcase(to_string(Map.get(ab, :text, "")))
+              String.contains?(d, "counter target") or String.contains?(d, "destroy target")
+            end)
+        end)
+
+      has_instant_draw_or_flash? =
+        Enum.any?(items, fn
+          {{:cast_spell, oid, _}, _, _} -> instant_draw_or_flash?(Map.get(by_id, oid))
+          {{:cast_spell, oid}, _, _} -> instant_draw_or_flash?(Map.get(by_id, oid))
+          _ -> false
+        end)
+
+      ""
+      |> then(
+        &if(has_pw_act?,
+          do:
+            &1 <>
+              " Activate planeswalkers on your main phase (card-draw/selection loyalty abilities build strong advantage when the board is stable).",
+          else: &1
+        )
+      )
+      |> then(
+        &if(has_unequipped_or_free?,
+          do:
+            &1 <>
+              " Deploy {0}-cost permanents and equip unequipped Equipment before combat when safe.",
+          else: &1
+        )
+      )
+      |> then(
+        &if(holding_reactive? and has_instant_draw_or_flash?,
+          do:
+            &1 <>
+              " Prefer passing to hold up counters/removal and cast instant-speed draw or flash spells on the opponent's end step.",
+          else: &1
+        )
+      )
+    else
+      ""
+    end
+  end
+
+  defp zero_mana_permanent?(%{types: types, mana_cost: cost}) when is_map(cost) do
+    (:artifact in types or :creature in types) and
+      Enum.all?(cost, fn {_k, v} -> not is_integer(v) or v == 0 end)
+  end
+
+  defp zero_mana_permanent?(_), do: false
+
+  defp instant_draw_or_flash?(%{types: types, keywords: kws, abilities: abs}) do
+    :flash in List.wrap(kws) or
+      (:instant in List.wrap(types) and
+         Enum.any?(List.wrap(abs), fn ab ->
+           d = String.downcase(to_string(Map.get(ab, :text, "")))
+
+           (String.contains?(d, "draw") or String.contains?(d, "look at the top") or
+              String.contains?(d, "surveil")) and
+             not String.contains?(d, "counter target") and
+             not String.contains?(d, "damage")
+         end))
+  end
+
+  defp instant_draw_or_flash?(_), do: false
 
   # --- Divide Among Targets ---
 
@@ -1525,6 +1717,12 @@ defmodule PremeAgents.DecisionClient do
   end
 
   defp pick_discards(kind, proj, input, cards, count, question, ctx, fallback) do
+    reanim_hint =
+      if Map.get(ctx, :tactical_hints?, true) and has_reanimation_synergy?(proj, ctx),
+        do:
+          " Note: you have graveyard reanimation in your deck — discarding expensive uncastable creatures to the graveyard can set up reanimation!",
+        else: ""
+
     answer_card_selection(
       %{
         proj: proj,
@@ -1533,9 +1731,11 @@ defmodule PremeAgents.DecisionClient do
         qkey: "discard",
         question: question,
         single_instructions:
-          "Which card should you DISCARD? Pick the least useful, redundant, or hardest-to-cast card in your hand.",
+          "Which card should you DISCARD? Pick the least useful, redundant, or hardest-to-cast card in your hand." <>
+            reanim_hint,
         score_instructions:
-          "How strongly should you DISCARD this card? (Higher = least valuable / best to discard)",
+          "How strongly should you DISCARD this card? (Higher = least valuable / best to discard)" <>
+            reanim_hint,
         verb: "Discard"
       },
       cards,
@@ -1543,6 +1743,33 @@ defmodule PremeAgents.DecisionClient do
       ctx,
       fallback
     )
+  end
+
+  defp has_reanimation_synergy?(proj, ctx) do
+    hand = get_in(proj, [:players, proj.viewer_id, :hand]) || []
+
+    hand_has? =
+      Enum.any?(hand, fn c ->
+        Enum.any?(Map.get(c, :abilities, []), fn ab ->
+          d = String.downcase(to_string(Map.get(ab, :text, "")))
+          String.contains?(d, "from your graveyard to the battlefield")
+        end)
+      end)
+
+    hand_has? or
+      (is_map(ctx.card_store) and
+         Enum.any?(Map.get(ctx, :deck_card_names, []), fn name ->
+           case Preme.CardStore.fetch_by_name(ctx.card_store, name) do
+             {:ok, %{oracle_text: txt}} when is_binary(txt) ->
+               d = String.downcase(txt)
+
+               String.contains?(d, "creature card from your graveyard to the battlefield") or
+                 String.contains?(d, "from a graveyard to the battlefield")
+
+             _ ->
+               false
+           end
+         end))
   end
 
   defp answer_choose_objects(proj, prompt, opts, input, ctx, fallback) do
@@ -1908,6 +2135,12 @@ defmodule PremeAgents.DecisionClient do
         name = pretty_card(only, proj)
         oid = card_id(only)
 
+        reanim_note =
+          if kind == :surveil and Map.get(ctx, :tactical_hints?, true) and
+               has_reanimation_synergy?(proj, ctx),
+             do: " (Note: putting expensive creatures into your graveyard sets up reanimation!)",
+             else: ""
+
         qspec = %{
           proj: proj,
           input: input,
@@ -1915,7 +2148,8 @@ defmodule PremeAgents.DecisionClient do
           kind: kind,
           question: "#{question}: #{name}",
           instructions:
-            "Keep #{describe_card(only, proj)} on TOP of your library? (YES = #{yl}, NO = #{nl})",
+            "Keep #{describe_card(only, proj)} on TOP of your library? (YES = #{yl}, NO = #{nl})" <>
+              reanim_note,
           labels: {yl, nl}
         }
 
@@ -2218,7 +2452,13 @@ defmodule PremeAgents.DecisionClient do
     if candidates == [] or valid_targets == [] do
       {%{}, nil, ctx}
     else
-      case CoordinatedDecision.plan_attackers(proj, candidates, valid_targets, &describe_target/2) do
+      case CoordinatedDecision.plan_attackers(
+             proj,
+             candidates,
+             valid_targets,
+             &describe_target/2,
+             tactical_hints?: Map.get(ctx, :tactical_hints?, true)
+           ) do
         {:joint, items} ->
           qspec = %{
             proj: proj,
@@ -2602,8 +2842,9 @@ defmodule PremeAgents.DecisionClient do
   end
 
   defp decode_choice_response(qspec, indexed, by_key, ans, call_meta, ctx, fallback) do
-    {chosen_key, sampled_non_top?, ctx} = sample_choice_answer(ans, ctx)
+    {raw_key, sampled_non_top?, ctx} = sample_choice_answer(ans, ctx)
     probs = Map.get(ans, "probabilities", %{})
+    chosen_key = maybe_resolve_pass_vote_split(raw_key, qspec.kind, indexed, by_key, probs, ctx)
 
     case Map.fetch(by_key, chosen_key) do
       {:ok, {val, pretty_chosen}} ->
@@ -2637,6 +2878,43 @@ defmodule PremeAgents.DecisionClient do
          ), ctx2}
     end
   end
+
+  # Marginalized Act-vs-Pass tie-breaker: when :pass_priority wins argmax ONLY
+  # because multiple legal plays split >50% combined Act probability mass, pick
+  # the highest-probability non-pass action (exact argmax_{a != pass} P(a | Act)).
+  defp maybe_resolve_pass_vote_split(raw_key, :priority, indexed, by_key, probs, ctx)
+       when is_map(probs) do
+    if Map.get(ctx, :anti_vote_split?, true) and (ctx.temperature || 0.0) <= 0.0 do
+      case Map.get(by_key, raw_key) do
+        {:pass_priority, _} ->
+          p_pass = Map.get(probs, raw_key) || 0.0
+
+          non_pass =
+            indexed
+            |> Enum.filter(fn {_k, val, _api, _pretty} -> val != :pass_priority end)
+            |> Enum.map(fn {k, _val, _api, _pretty} -> {k, Map.get(probs, k) || 0.0} end)
+
+          non_pass_sum = Enum.reduce(non_pass, 0.0, fn {_k, p}, acc -> acc + p end)
+
+          case Enum.max_by(non_pass, &elem(&1, 1), fn -> {nil, 0.0} end) do
+            {best_k, best_p}
+            when is_binary(best_k) and p_pass > 0.0 and p_pass < 0.50 and
+                   non_pass_sum > p_pass and best_p >= 0.15 ->
+              best_k
+
+            _ ->
+              raw_key
+          end
+
+        _ ->
+          raw_key
+      end
+    else
+      raw_key
+    end
+  end
+
+  defp maybe_resolve_pass_vote_split(raw_key, _kind, _indexed, _by_key, _probs, _ctx), do: raw_key
 
   defp answer_partition(%{keys: {yes_key, no_key}}, [], ctx, _fallback) do
     {%{yes_key => [], no_key => []}, nil, ctx}

@@ -97,8 +97,22 @@ defmodule PremeAgents.Recorder do
         smart_pass?: Keyword.get(opts, :smart_pass?, true),
         seats: seats,
         decision_ctxs: %{
-          @seat1 => build_decision_ctx(spec.seat1, spec.seat2, store, opts),
-          @seat2 => build_decision_ctx(spec.seat2, spec.seat1, store, opts)
+          @seat1 =>
+            build_decision_ctx(
+              spec.seat1,
+              spec.seat2,
+              store,
+              opts,
+              Keyword.get(opts, :seat1_client_opts, [])
+            ),
+          @seat2 =>
+            build_decision_ctx(
+              spec.seat2,
+              spec.seat1,
+              store,
+              opts,
+              Keyword.get(opts, :seat2_client_opts, [])
+            )
         },
         recent_events_by_player: %{@seat1 => [], @seat2 => []},
         cancelled_actions: MapSet.new(),
@@ -693,11 +707,11 @@ defmodule PremeAgents.Recorder do
     }
   end
 
-  defp build_decision_ctx(seat_spec, opp_spec, store, opts) do
+  defp build_decision_ctx(seat_spec, opp_spec, store, opts, extra_client_opts) do
     pacers = Keyword.get(opts, :pacers, %{})
     pacer_pid = Map.get(pacers, seat_spec.backend) || Keyword.get(opts, :pacer_pid)
 
-    DecisionClient.new_ctx(
+    base_opts = [
       backend: seat_spec.backend,
       model: seat_spec.model,
       player_name: seat_spec.display_name,
@@ -712,7 +726,9 @@ defmodule PremeAgents.Recorder do
       temperature: Keyword.get(opts, :temperature, 0.0),
       pacer_pid: pacer_pid,
       http_fun: Keyword.get(opts, :http_fun)
-    )
+    ]
+
+    DecisionClient.new_ctx(Keyword.merge(base_opts, extra_client_opts))
   end
 
   defp optional_cost_payable?(state, pid, %{options: %{has_x?: true}}) do

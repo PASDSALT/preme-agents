@@ -64,10 +64,12 @@ defmodule PremeAgents.ActionDedup do
              (is_binary(pid) or is_atom(pid)) do
     unsure_set = MapSet.new(unsure_actions)
     avail = total_available_mana(proj, pid)
+    profile = ModelContext.analyze_mana_sources(proj, pid)
     by_id = StateFormatter.index_objects(proj)
 
     budget = %{
       avail: avail,
+      color_caps: max_producible_by_color(profile, proj, pid),
       untapped_creatures: count_untapped_creatures(proj, pid),
       gy_count: length(get_in(proj, [:players, pid, :graveyard]) || [])
     }
@@ -676,7 +678,10 @@ defmodule PremeAgents.ActionDedup do
     text = abs |> Enum.map_join(" ", &to_string(Map.get(&1, :text, ""))) |> String.downcase()
 
     pure_removal? =
-      Enum.any?(["destroy target ", "exile target ", "gets -"], &String.contains?(text, &1)) and
+      Enum.any?(
+        ["destroy target ", "exile target ", "gets -", "can't attack", "can't block"],
+        &String.contains?(text, &1)
+      ) and
         not Enum.any?(
           [
             "choose one",
@@ -728,7 +733,7 @@ defmodule PremeAgents.ActionDedup do
       String.contains?(text, "target enchantment") ->
         Enum.any?(opp_perms, &has_any_type?(&1, [:enchantment]))
 
-      String.contains?(text, "target creature") ->
+      String.contains?(text, "target creature") or String.contains?(text, "enchant creature") ->
         Enum.any?(opp_perms, &has_any_type?(&1, [:creature]))
 
       true ->
@@ -965,15 +970,56 @@ defmodule PremeAgents.ActionDedup do
         generic = Map.get(cost, :generic, 0)
         colored = min_mana_value(cost) - generic
 
-        budget.avail < colored or
+        missing_colored_pips?(cost, budget.color_caps) or
+          budget.avail < colored or
           min_mana_value(cost) > budget.avail + min(generic, budget.gy_count)
 
       true ->
-        min_mana_value(cost) > budget.avail
+        min_mana_value(cost) > budget.avail or missing_colored_pips?(cost, budget.color_caps)
     end
   end
 
   defp obj_unpayable?(_, _budget), do: false
+
+  defp max_producible_by_color(profile, proj, pid) do
+    base =
+      Enum.reduce(Map.get(profile, :fixed, %{}), %{}, fn {sym, n}, acc ->
+        Map.update(acc, String.trim_trailing(sym, "*"), n, &(&1 + n))
+      end)
+
+    with_flex =
+      Enum.reduce(Map.get(profile, :flex, []), base, fn entry, acc ->
+        entry
+        |> String.split("/")
+        |> Enum.map(&String.trim_trailing(&1, "*"))
+        |> Enum.uniq()
+        |> Enum.reduce(acc, fn sym, m -> Map.update(m, sym, 1, &(&1 + 1)) end)
+      end)
+
+    with_bonus =
+      Enum.reduce(Map.get(profile, :bonus, []), with_flex, fn {_name, sym, amt}, acc ->
+        Map.update(acc, String.trim_trailing(to_string(sym), "*"), amt, &(&1 + amt))
+      end)
+
+    sac_cap = estimate_sac_mana_upper_bound(proj, pid, Map.get(profile, :sac, []))
+
+    Enum.reduce(Map.get(profile, :sac, []), with_bonus, fn {_name, syms}, acc ->
+      Enum.reduce(List.wrap(syms), acc, fn sym, m ->
+        Map.update(m, String.trim_trailing(to_string(sym), "*"), sac_cap, &(&1 + sac_cap))
+      end)
+    end)
+  end
+
+  defp missing_colored_pips?(cost, caps) when is_map(cost) and is_map(caps) do
+    any_n = Map.get(caps, "any", 0)
+
+    Enum.any?([:W, :U, :B, :R, :G], fn c ->
+      need = Map.get(cost, c, 0)
+      is_integer(need) and need > 0 and Map.get(caps, Atom.to_string(c), 0) + any_n < need
+    end)
+  end
+
+  defp missing_colored_pips?(_, _), do: false
 
   defp has_keyword?(obj, target) do
     Enum.any?(Map.get(obj, :keywords, []), fn

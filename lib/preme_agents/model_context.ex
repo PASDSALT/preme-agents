@@ -82,10 +82,12 @@ defmodule PremeAgents.ModelContext do
       format_matchup_block(proj, ctx, me, List.first(other_ids)),
       format_header(proj, me),
       format_players(proj, me),
+      format_tactical_snapshot(proj, ctx, me, List.first(other_ids)),
       format_stack(proj.stack),
       format_combat(proj.combat, proj, me),
       format_battlefield(proj.battlefield, player_order, me),
       format_hand(Map.get(proj.players, me)),
+      format_mulligan_hand_summary(proj, ctx, me),
       format_graveyards(proj),
       format_exile(Map.get(proj, :exile, []), player_order),
       format_known_opp_hand(Map.get(ctx, :known_opp_hand, [])),
@@ -179,7 +181,14 @@ defmodule PremeAgents.ModelContext do
       opp_line =
         format_opp_deck_section(proj, opp_id, opp_name, opp_plan, opp_cards, include_opp_unseen?)
 
-      lines = Enum.reject([my_line, opp_line], &(&1 == ""))
+      guide = Map.get(ctx, :strategy_guide)
+
+      guide_line =
+        if is_binary(guide) and String.trim(guide) != "",
+          do: "  Matchup coaching: " <> String.trim(guide),
+          else: ""
+
+      lines = Enum.reject([my_line, opp_line, guide_line], &(&1 == ""))
 
       if lines == [],
         do: "",
@@ -320,6 +329,206 @@ defmodule PremeAgents.ModelContext do
     else
       Enum.map_join(pairs, ", ", fn {name, count} -> "#{count}x #{name}" end)
     end
+  end
+
+  # --- Universal Tactical Snapshot & Opening-Hand Mulligan Summary ---
+
+  defp format_tactical_snapshot(proj, ctx, me, opp_id) do
+    if Map.get(ctx, :tactical_hints?, false) and Map.get(proj, :turn_number, 0) > 0 and
+         is_binary(opp_id) do
+      bf = Map.get(proj, :battlefield, [])
+      {my_cr, my_pwr, my_untr_eq} = board_creature_summary(bf, me)
+      {opp_cr, opp_pwr, _} = board_creature_summary(bf, opp_id)
+      my_life = get_in(proj, [:players, me, :life]) || 0
+      opp_life = get_in(proj, [:players, opp_id, :life]) || 0
+
+      clock_parts =
+        []
+        |> then(
+          &if(my_pwr > 0 and opp_life > 0,
+            do: &1 ++ ["your clock=#{ceil_div(opp_life, my_pwr)}T"],
+            else: &1
+          )
+        )
+        |> then(
+          &if(opp_pwr > 0 and my_life > 0,
+            do: &1 ++ ["opp clock=#{ceil_div(my_life, opp_pwr)}T"],
+            else: &1
+          )
+        )
+
+      clock_str = if clock_parts == [], do: "", else: " | " <> Enum.join(clock_parts, ", ")
+
+      eq_str =
+        if my_untr_eq > 0 and my_cr > 0,
+          do: " | #{my_untr_eq} unequipped Equipment",
+          else: ""
+
+      "TACTICAL: Board power YOU=#{my_pwr} (#{my_cr} cr) vs OPP=#{opp_pwr} (#{opp_cr} cr)#{clock_str}#{eq_str}"
+    else
+      ""
+    end
+  end
+
+  defp board_creature_summary(bf, pid) do
+    Enum.reduce(bf, {0, 0, 0}, fn obj, {cr, pwr, eq} ->
+      if obj.controller_id == pid do
+        types = Map.get(obj, :types, [])
+        subtypes = Map.get(obj, :subtypes, [])
+
+        cond do
+          :creature in types ->
+            p = if is_integer(Map.get(obj, :power)), do: max(obj.power, 0), else: 0
+            {cr + 1, pwr + p, eq}
+
+          "Equipment" in subtypes and is_nil(Map.get(obj, :attached_to)) ->
+            {cr, pwr, eq + 1}
+
+          true ->
+            {cr, pwr, eq}
+        end
+      else
+        {cr, pwr, eq}
+      end
+    end)
+  end
+
+  defp ceil_div(a, b) when b > 0, do: div(a + b - 1, b)
+
+  defp format_mulligan_hand_summary(proj, ctx, me) do
+    if Map.get(ctx, :mulligan_summary?, false) and Map.get(proj, :turn_number, 0) == 0 do
+      case get_in(proj, [:players, me, :hand]) do
+        hand when is_list(hand) and hand != [] ->
+          {lands, spells} = Enum.split_with(hand, &(:land in Map.get(&1, :types, [])))
+          n_lands = length(lands)
+          n_cards = length(hand)
+
+          {land_colors, taplands} = summarize_hand_lands(lands)
+
+          {needed_colors, early_spells, castable_early} =
+            summarize_hand_spells(spells, land_colors)
+
+          missing =
+            MapSet.difference(needed_colors, land_colors) |> MapSet.to_list() |> Enum.sort()
+
+          color_str =
+            if MapSet.size(land_colors) == 0,
+              do: "none",
+              else: land_colors |> MapSet.to_list() |> Enum.sort() |> Enum.join("/")
+
+          tap_str = if taplands > 0, do: " (#{taplands} enter tapped)", else: ""
+
+          miss_str =
+            if missing != [],
+              do: " | MISSING colors for hand: #{Enum.join(missing, "/")}",
+              else: ""
+
+          flag =
+            cond do
+              n_lands == 0 ->
+                " [ALERT: 0 LANDS — MULLIGAN!]"
+
+              n_lands == 1 and n_cards >= 6 ->
+                " [WARNING: 1-land hand — usually MULLIGAN unless very low curve with 1-drop cantrips]"
+
+              n_lands >= 5 and n_cards >= 6 and early_spells == 0 ->
+                " [WARNING: mana flood (#{n_lands} lands, 0 early plays) — consider MULLIGAN]"
+
+              missing != [] and castable_early == 0 and n_cards >= 6 ->
+                " [WARNING: color-screwed (0 castable T1-T2 spells) — consider MULLIGAN]"
+
+              true ->
+                ""
+            end
+
+          "OPENING HAND SUMMARY: #{n_lands}/#{n_cards} lands#{tap_str} (produces: #{color_str}) | " <>
+            "T1-T2 spells: #{early_spells} (#{castable_early} castable on colors)#{miss_str}#{flag}"
+
+        _ ->
+          ""
+      end
+    else
+      ""
+    end
+  end
+
+  defp summarize_hand_lands(lands) do
+    Enum.reduce(lands, {MapSet.new(), 0}, fn land, {colors, taps} ->
+      abs = Map.get(land, :abilities, [])
+      text = Enum.map_join(abs, " ", &to_string(Map.get(&1, :text, "")))
+      down = String.downcase(text)
+      subtypes = Map.get(land, :subtypes, [])
+
+      tapped? =
+        String.contains?(down, "enters tapped") or
+          String.contains?(down, "enters the battlefield tapped")
+
+      found =
+        MapSet.new()
+        |> then(
+          &if("Plains" in subtypes or String.contains?(text, "{W}"),
+            do: MapSet.put(&1, "W"),
+            else: &1
+          )
+        )
+        |> then(
+          &if("Island" in subtypes or String.contains?(text, "{U}"),
+            do: MapSet.put(&1, "U"),
+            else: &1
+          )
+        )
+        |> then(
+          &if("Swamp" in subtypes or String.contains?(text, "{B}"),
+            do: MapSet.put(&1, "B"),
+            else: &1
+          )
+        )
+        |> then(
+          &if("Mountain" in subtypes or String.contains?(text, "{R}"),
+            do: MapSet.put(&1, "R"),
+            else: &1
+          )
+        )
+        |> then(
+          &if("Forest" in subtypes or String.contains?(text, "{G}"),
+            do: MapSet.put(&1, "G"),
+            else: &1
+          )
+        )
+        |> then(
+          &if(String.contains?(down, "any color"),
+            do: MapSet.union(&1, MapSet.new(["W", "U", "B", "R", "G"])),
+            else: &1
+          )
+        )
+
+      {MapSet.union(colors, found), taps + if(tapped?, do: 1, else: 0)}
+    end)
+  end
+
+  defp summarize_hand_spells(spells, land_colors) do
+    Enum.reduce(spells, {MapSet.new(), 0, 0}, fn sp, {needed, early, castable} ->
+      cost = Map.get(sp, :mana_cost) || %{}
+
+      sp_colors =
+        [:W, :U, :B, :R, :G]
+        |> Enum.filter(&(Map.get(cost, &1, 0) > 0))
+        |> Enum.map(&Atom.to_string/1)
+        |> MapSet.new()
+
+      mv =
+        Enum.reduce(cost, 0, fn
+          {:X, _}, acc -> acc
+          {_k, n}, acc when is_integer(n) -> acc + n
+          _, acc -> acc
+        end)
+
+      is_early? = mv <= 2
+      is_castable? = is_early? and MapSet.subset?(sp_colors, land_colors)
+
+      {MapSet.union(needed, sp_colors), early + if(is_early?, do: 1, else: 0),
+       castable + if(is_castable?, do: 1, else: 0)}
+    end)
   end
 
   # --- Header & Untapped Mana Colors ---

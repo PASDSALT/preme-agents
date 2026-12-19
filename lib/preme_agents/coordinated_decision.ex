@@ -40,9 +40,11 @@ defmodule PremeAgents.CoordinatedDecision do
     * `{:sequential, ordered_candidates}` when unique squads exceed `#{@max_joint_options}`
       or multiple attack targets exist.
   """
-  @spec plan_attackers(map(), [integer()], [term()], (term(), map() -> String.t())) ::
+  @spec plan_attackers(map(), [integer()], [term()], (term(), map() -> String.t()), keyword()) ::
           {:joint, [{map(), String.t(), String.t()}]} | {:sequential, [integer()]}
-  def plan_attackers(proj, candidates, [only_target], target_desc_fun) do
+  def plan_attackers(proj, candidates, valid_targets, target_desc_fun, opts \\ [])
+
+  def plan_attackers(proj, candidates, [only_target], target_desc_fun, opts) do
     by_id = StateFormatter.index_objects(proj)
     attached = ActionDedup.attachments_by_host(proj)
     groups = group_symmetric_ids(candidates, by_id, attached)
@@ -53,12 +55,20 @@ defmodule PremeAgents.CoordinatedDecision do
       all_count = length(candidates)
       ambig = ambiguous_stat_names(candidates, by_id)
 
+      atk_ctx =
+        if Keyword.get(opts, :tactical_hints?, true),
+          do: build_attack_tactical_ctx(proj, candidates, only_target, by_id),
+          else: nil
+
       items =
         groups
         |> cartesian_counts()
         |> Enum.map(fn chosen_ids ->
           assignments = Map.new(chosen_ids, &{&1, only_target})
-          {api, pretty} = format_attack_plan(chosen_ids, all_count, target_desc, by_id, ambig)
+
+          {api, pretty} =
+            format_attack_plan(chosen_ids, all_count, target_desc, by_id, ambig, atk_ctx)
+
           {assignments, api, pretty}
         end)
 
@@ -68,7 +78,7 @@ defmodule PremeAgents.CoordinatedDecision do
     end
   end
 
-  def plan_attackers(proj, candidates, valid_targets, target_desc_fun)
+  def plan_attackers(proj, candidates, valid_targets, target_desc_fun, opts)
       when is_list(valid_targets) and length(valid_targets) >= 2 do
     by_id = StateFormatter.index_objects(proj)
     attached = ActionDedup.attachments_by_host(proj)
@@ -83,6 +93,11 @@ defmodule PremeAgents.CoordinatedDecision do
     if total_combos <= @max_joint_options do
       ambig = ambiguous_stat_names(candidates, by_id)
 
+      atk_ctx =
+        if Keyword.get(opts, :tactical_hints?, true),
+          do: build_attack_tactical_ctx(proj, candidates, nil, by_id),
+          else: nil
+
       items =
         groups
         |> enumerate_multi_target_attacks(valid_targets)
@@ -94,7 +109,8 @@ defmodule PremeAgents.CoordinatedDecision do
               target_desc_fun,
               proj,
               by_id,
-              ambig
+              ambig,
+              atk_ctx
             )
 
           {assignments, api, pretty}
@@ -106,7 +122,7 @@ defmodule PremeAgents.CoordinatedDecision do
     end
   end
 
-  def plan_attackers(proj, candidates, _valid_targets, _target_desc_fun) do
+  def plan_attackers(proj, candidates, _valid_targets, _target_desc_fun, _opts) do
     by_id = StateFormatter.index_objects(proj)
     {:sequential, sort_creatures_strongest_first(candidates, by_id)}
   end
@@ -134,7 +150,8 @@ defmodule PremeAgents.CoordinatedDecision do
          _target_desc_fun,
          _proj,
          _by_id,
-         _ambig
+         _ambig,
+         _atk_ctx
        )
        when map_size(assignments) == 0 do
     {"Do not attack (hold all creatures back to block)", "Hold back all"}
@@ -146,7 +163,8 @@ defmodule PremeAgents.CoordinatedDecision do
          target_desc_fun,
          proj,
          by_id,
-         ambig
+         ambig,
+         atk_ctx
        ) do
     by_tgt =
       Enum.group_by(assignments, fn {_aid, tgt} -> tgt end, fn {aid, _tgt} -> aid end)
@@ -168,7 +186,13 @@ defmodule PremeAgents.CoordinatedDecision do
         {"#{api_names} -> #{tgt_api} (#{pwr} power)", "#{pretty_names} → #{tgt_pretty}"}
       end)
 
-    api = "Attack: " <> Enum.map_join(parts, "; ", &elem(&1, 0))
+    player_pwr =
+      assignments
+      |> Enum.filter(fn {_aid, tgt} -> match?({:player, _}, tgt) end)
+      |> Enum.reduce(0, fn {aid, _}, acc -> acc + creature_power(Map.get(by_id, aid)) end)
+
+    suffix = format_attack_tactical_suffix(Map.keys(assignments), player_pwr, by_id, atk_ctx)
+    api = "Attack: " <> Enum.map_join(parts, "; ", &elem(&1, 0)) <> suffix
     pretty = "Attack: " <> Enum.map_join(parts, ", ", &elem(&1, 1))
     {api, pretty}
   end
@@ -180,11 +204,11 @@ defmodule PremeAgents.CoordinatedDecision do
 
   defp short_attack_target_name(other, _by_id), do: inspect(other)
 
-  defp format_attack_plan([], _all_count, _target_desc, _by_id, _ambig) do
+  defp format_attack_plan([], _all_count, _target_desc, _by_id, _ambig, _atk_ctx) do
     {"Do not attack (hold all creatures back to block)", "Hold back all"}
   end
 
-  defp format_attack_plan(chosen_ids, all_count, target_desc, by_id, ambig) do
+  defp format_attack_plan(chosen_ids, all_count, target_desc, by_id, ambig, atk_ctx) do
     objs = Enum.map(chosen_ids, &{&1, Map.get(by_id, &1)})
     total_power = Enum.reduce(objs, 0, fn {_id, o}, acc -> acc + creature_power(o) end)
 
@@ -192,9 +216,11 @@ defmodule PremeAgents.CoordinatedDecision do
       Enum.map_join(objs, ", ", fn {id, o} -> StateFormatter.short_obj_label(o, id) end)
 
     pretty_names = format_compact_names(objs, ambig)
+    player_pwr = if atk_ctx && atk_ctx.player_target?, do: total_power, else: 0
+    suffix = format_attack_tactical_suffix(chosen_ids, player_pwr, by_id, atk_ctx)
 
     api =
-      "Attack #{target_desc} with #{api_names} (#{total_power} total power)"
+      "Attack #{target_desc} with #{api_names} (#{total_power} total power)#{suffix}"
 
     pretty =
       cond do
@@ -814,8 +840,106 @@ defmodule PremeAgents.CoordinatedDecision do
     |> Enum.map_join(", ", fn {name, n} -> if(n > 1, do: "#{n}x #{name}", else: name) end)
   end
 
+  defp short_creature_name(%{face_down?: true}, _id), do: "Face-down 2/2"
   defp short_creature_name(%{name: name}, _id) when is_binary(name) and name != "", do: name
   defp short_creature_name(_, id), do: "##{id}"
+
+  defp build_attack_tactical_ctx(proj, candidates, only_target, by_id) do
+    me = Map.get(proj, :viewer_id)
+    opp_id = Enum.find(Map.get(proj, :turn_order, []), &(&1 != me))
+    my_life = get_in(proj, [:players, me, :life])
+    opp_life = if opp_id, do: get_in(proj, [:players, opp_id, :life]), else: nil
+    bf = Map.get(proj, :battlefield, [])
+
+    opp_creatures =
+      Enum.filter(bf, fn o ->
+        o.controller_id != me and :creature in Map.get(o, :types, [])
+      end)
+
+    opp_untapped_blockers =
+      Enum.filter(opp_creatures, &(not Map.get(&1, :tapped?, false)))
+
+    opp_crackback_powers =
+      opp_creatures
+      |> Enum.reject(&(:defender in Map.get(&1, :keywords, [])))
+      |> Enum.map(&creature_power/1)
+      |> Enum.filter(&(&1 > 0))
+      |> Enum.sort(:desc)
+
+    my_non_cand_blockers =
+      bf
+      |> Enum.count(fn o ->
+        o.controller_id == me and :creature in Map.get(o, :types, []) and
+          not Map.get(o, :tapped?, false) and o.object_id not in candidates
+      end)
+
+    %{
+      my_life: my_life,
+      opp_life: opp_life,
+      player_target?: is_nil(only_target) or match?({:player, _}, only_target),
+      opp_untapped_blockers: opp_untapped_blockers,
+      opp_crackback_powers: opp_crackback_powers,
+      my_non_cand_blockers: my_non_cand_blockers,
+      all_candidates: candidates,
+      by_id: by_id
+    }
+  end
+
+  defp format_attack_tactical_suffix(_chosen_ids, _player_pwr, _by_id, nil), do: ""
+
+  defp format_attack_tactical_suffix(chosen_ids, player_pwr, by_id, ctx) do
+    unblockable_pwr =
+      chosen_ids
+      |> Enum.map(&Map.get(by_id, &1))
+      |> Enum.filter(fn atk ->
+        atk != nil and not Enum.any?(ctx.opp_untapped_blockers, &legal_block?(&1, atk))
+      end)
+      |> Enum.reduce(0, fn atk, acc -> acc + creature_power(atk) end)
+
+    guaranteed_player_pwr =
+      if ctx.opp_untapped_blockers == [],
+        do: player_pwr,
+        else: min(player_pwr, unblockable_pwr)
+
+    cond do
+      is_integer(ctx.opp_life) and ctx.opp_life > 0 and guaranteed_player_pwr >= ctx.opp_life ->
+        " — LETHAL at #{ctx.opp_life} life! WINS THE GAME"
+
+      crackback_lethal_warning?(chosen_ids, by_id, ctx) ->
+        " — CAUTION: leaves you open to lethal crackback at #{ctx.my_life} life"
+
+      true ->
+        ""
+    end
+  end
+
+  defp crackback_lethal_warning?(chosen_ids, by_id, ctx) do
+    if is_integer(ctx.my_life) and ctx.my_life > 0 and ctx.opp_crackback_powers != [] do
+      tapped_attackers =
+        Enum.count(chosen_ids, fn id ->
+          o = Map.get(by_id, id)
+          :vigilance not in Map.get(o || %{}, :keywords, [])
+        end)
+
+      if tapped_attackers == 0 do
+        false
+      else
+        rem_blockers = ctx.my_non_cand_blockers + length(ctx.all_candidates) - tapped_attackers
+        # Conservative estimate: each remaining blocker stops one largest opposing attacker
+        unblocked_crackback =
+          ctx.opp_crackback_powers |> Enum.drop(rem_blockers) |> Enum.sum()
+
+        hold_all_crackback =
+          ctx.opp_crackback_powers
+          |> Enum.drop(ctx.my_non_cand_blockers + length(ctx.all_candidates))
+          |> Enum.sum()
+
+        unblocked_crackback >= ctx.my_life and hold_all_crackback < ctx.my_life
+      end
+    else
+      false
+    end
+  end
 
   defp card_id(%{object_id: oid}), do: oid
   defp card_id(oid) when is_integer(oid), do: oid
