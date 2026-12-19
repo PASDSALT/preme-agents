@@ -47,6 +47,7 @@ defmodule PremeAgents.ActionDedup do
         pointless_targeted_removal_without_opp_targets?(act, all_by_id, bf) or
         pointless_empty_hand_discard?(act, all_by_id, proj) or
         pointless_defensive_protection_instant?(act, all_by_id, bf, proj) or
+        pointless_instant_temp_pump_spell?(act, all_by_id, bf, proj) or
         pointless_opp_main_combat_ability?(act, bf_by_id, bf, proj)
     end)
   end
@@ -818,6 +819,68 @@ defmodule PremeAgents.ActionDedup do
 
   defp check_defensive_protection_instant(_, _bf, _proj), do: false
 
+  defp pointless_instant_temp_pump_spell?({:cast_spell, oid, _opts}, all_by_id, bf, proj),
+    do: check_instant_temp_pump_spell(Map.get(all_by_id, oid), bf, proj)
+
+  defp pointless_instant_temp_pump_spell?({:cast_spell, oid}, all_by_id, bf, proj),
+    do: check_instant_temp_pump_spell(Map.get(all_by_id, oid), bf, proj)
+
+  defp pointless_instant_temp_pump_spell?(_act, _all_by_id, _bf, _proj), do: false
+
+  defp check_instant_temp_pump_spell(%{types: types, abilities: abs} = obj, bf, proj)
+       when is_list(abs) and abs != [] do
+    ctrl = Map.get(obj, :controller_id) || Map.get(obj, :owner_id)
+    stack = Map.get(proj, :stack, [])
+    phase = Map.get(proj, :phase)
+    active = Map.get(proj, :active_player_id)
+    text = abs |> Enum.map_join(" ", &to_string(Map.get(&1, :text, ""))) |> String.downcase()
+
+    pure_temp_pump? =
+      :instant in List.wrap(types) and
+        Regex.match?(~r/gets? \+\d+\/\+\d+/, text) and
+        String.contains?(text, "until end of turn") and
+        not Enum.any?(
+          [
+            "choose one",
+            "choose two",
+            "draw",
+            "scry",
+            "damage",
+            "destroy",
+            "exile",
+            "counter ",
+            "create ",
+            "fight",
+            "gain ",
+            "lifelink"
+          ],
+          &String.contains?(text, &1)
+        )
+
+    if pure_temp_pump? and stack == [] and not controls_noncreature_cast_trigger?(bf, ctrl) do
+      cond do
+        phase in [:postcombat_main, :ending] ->
+          true
+
+        ctrl != active and phase == :precombat_main ->
+          true
+
+        ctrl == active and phase == :precombat_main ->
+          not Enum.any?(bf, fn o ->
+            o.controller_id == ctrl and :creature in List.wrap(Map.get(o, :types, [])) and
+              not cannot_attack_this_turn?(o) and :defender not in Map.get(o, :keywords, [])
+          end)
+
+        true ->
+          false
+      end
+    else
+      false
+    end
+  end
+
+  defp check_instant_temp_pump_spell(_, _bf, _proj), do: false
+
   defp controls_noncreature_cast_trigger?(bf, ctrl) do
     Enum.any?(bf, fn perm ->
       perm.controller_id == ctrl and
@@ -852,7 +915,9 @@ defmodule PremeAgents.ActionDedup do
               ((ctrl != active and phase in [:precombat_main, :postcombat_main, :ending]) or
                  (ctrl == active and phase in [:postcombat_main, :ending]) or
                  (ctrl == active and phase == :precombat_main and
-                    self_only_pump?(obj, ab_id) and cannot_attack_this_turn?(obj)))
+                    self_only_pump?(obj, ab_id) and cannot_attack_this_turn?(obj)) or
+                 (ctrl == active and phase == :precombat_main and stack == [] and
+                    tap_self_only_subtype_pump?(obj, ab_id, bf, ctrl)))
 
           true ->
             false
@@ -1000,6 +1065,44 @@ defmodule PremeAgents.ActionDedup do
     Map.get(obj, :tapped?, false) == true or
       (Map.get(obj, :summoning_sick?, false) == true and
          :haste not in Map.get(obj, :keywords, []))
+  end
+
+  # Prunes `{1}, {T}: Target <Subtype> creature gets +1/+1 until end of turn`
+  # (e.g. Blinkmoth Nexus) on own precombat main when no OTHER creature of that
+  # subtype exists, because tapping itself to pump itself prevents attacking.
+  defp tap_self_only_subtype_pump?(obj, ab_id, bf, ctrl) do
+    case Enum.find(Map.get(obj, :abilities, []), &(Map.get(&1, :id) == ab_id)) do
+      %{text: text} when is_binary(text) ->
+        down = String.downcase(text)
+
+        case String.split(down, ":", parts: 2) do
+          [cost, effect] ->
+            if String.contains?(cost, "{t}") do
+              case Regex.run(~r/target ([a-z]+) creature gets \+/, effect) do
+                [_, subtype] when subtype not in ["attacking", "blocking", "other"] ->
+                  not Enum.any?(bf, fn o ->
+                    o.controller_id == ctrl and o.object_id != obj.object_id and
+                      :creature in List.wrap(Map.get(o, :types, [])) and
+                      Enum.any?(
+                        Map.get(o, :subtypes, []),
+                        &(String.downcase(to_string(&1)) == subtype)
+                      )
+                  end)
+
+                _ ->
+                  false
+              end
+            else
+              false
+            end
+
+          _ ->
+            false
+        end
+
+      _ ->
+        false
+    end
   end
 
   defp pure_self_animation?(obj, ab_id) do

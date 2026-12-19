@@ -1133,33 +1133,92 @@ defmodule PremeAgents.DecisionClient do
 
   defp check_optional_cost_context(proj, cost_text) when is_binary(cost_text) do
     trimmed = String.trim(cost_text)
+    down = String.downcase(trimmed)
 
-    if Regex.match?(~r/^(\{[^}]+\})+$/, trimmed) do
-      cost_mv = parse_mana_text_mv(trimmed)
-      avail = ActionDedup.total_available_mana(proj, proj.viewer_id)
+    cond do
+      Regex.match?(~r/^(\{[^}]+\})+$/, trimmed) ->
+        cost_mv = parse_mana_text_mv(trimmed)
+        avail = ActionDedup.total_available_mana(proj, proj.viewer_id)
 
-      has_sac_mana? =
-        proj
-        |> Map.get(:battlefield, [])
-        |> Enum.any?(fn o ->
-          o.controller_id == proj.viewer_id and
-            Enum.any?(Map.get(o, :abilities, []), fn ab ->
-              d = String.downcase(to_string(Map.get(ab, :text, "")))
-              String.contains?(d, "sacrifice") and String.contains?(d, "add {")
-            end)
-        end)
+        has_sac_mana? =
+          proj
+          |> Map.get(:battlefield, [])
+          |> Enum.any?(fn o ->
+            o.controller_id == proj.viewer_id and
+              Enum.any?(Map.get(o, :abilities, []), fn ab ->
+                d = String.downcase(to_string(Map.get(ab, :text, "")))
+                String.contains?(d, "sacrifice") and String.contains?(d, "add {")
+              end)
+          end)
 
-      if is_integer(cost_mv) and cost_mv > 0 and avail < cost_mv and not has_sac_mana? do
-        :unaffordable
-      else
-        {:ask, optional_cost_stack_hint(proj, trimmed, avail)}
-      end
-    else
-      {:ask, ""}
+        if is_integer(cost_mv) and cost_mv > 0 and avail < cost_mv and not has_sac_mana? do
+          :unaffordable
+        else
+          {:ask, optional_cost_stack_hint(proj, trimmed, avail)}
+        end
+
+      String.contains?(down, "2 life") ->
+        {:ask, shockland_curve_hint(proj)}
+
+      true ->
+        {:ask, ""}
     end
   end
 
   defp check_optional_cost_context(_proj, _cost_text), do: {:ask, ""}
+
+  defp shockland_curve_hint(proj) do
+    me = proj.viewer_id
+    avail_now = ActionDedup.total_available_mana(proj, me)
+    next_mana = avail_now + 1
+
+    spells =
+      (get_in(proj, [:players, me, :hand]) || [])
+      |> Enum.reject(&(:land in List.wrap(Map.get(&1, :types, []))))
+
+    mvs =
+      spells
+      |> Enum.map(fn c -> {c.name, object_mana_value(c)} end)
+      |> Enum.filter(fn {_n, mv} -> is_integer(mv) and mv > 0 end)
+
+    unlocked = Enum.find(mvs, fn {_n, mv} -> mv == next_mana end)
+
+    sorted_mvs = mvs |> Enum.map(&elem(&1, 1)) |> Enum.sort()
+
+    can_double_spell? =
+      case sorted_mvs do
+        [a, b | _] -> a + b == next_mana or (a + b <= next_mana and a + b > avail_now)
+        _ -> false
+      end
+
+    # Also check if viewer has a non-mana activated ability (e.g. Equip {2}) on board
+    # that costs > avail_now and <= next_mana.
+    has_equip_or_ab? =
+      proj
+      |> Map.get(:battlefield, [])
+      |> Enum.any?(fn o ->
+        o.controller_id == me and
+          Enum.any?(Map.get(o, :abilities, []), fn ab ->
+            d = String.downcase(to_string(Map.get(ab, :text, "")))
+            String.starts_with?(String.trim(d), "equip")
+          end)
+      end)
+
+    cond do
+      unlocked != nil ->
+        {name, _mv} = unlocked
+        " Paying 2 life gives you #{next_mana} mana to cast #{name} on curve right now!"
+
+      can_double_spell? ->
+        " Paying 2 life gives you #{next_mana} mana to double-spell this turn!"
+
+      has_equip_or_ab? and next_mana >= 2 ->
+        ""
+
+      true ->
+        " NO spell in your hand needs this extra untapped mana right now (you already have #{avail_now} untapped mana) — DECLINE to enter tapped and SAVE 2 LIFE for free!"
+    end
+  end
 
   defp optional_cost_stack_hint(proj, cost_str, avail) do
     case Map.get(proj, :stack, []) do
@@ -1348,6 +1407,7 @@ defmodule PremeAgents.DecisionClient do
         |> then(&maybe_tag_lethal_burn(&1, act, by_id, opp_life))
         |> then(&maybe_tag_land_sacrifice_alt_cost(&1, act, by_id, proj, opp_life, items))
         |> then(&maybe_tag_sac_pump_ability(&1, act, by_id, proj, opp_life))
+        |> then(&maybe_tag_tapland_sequencing(&1, act, by_id, proj, items))
         |> then(&maybe_tag_sweeper_value(&1, act, by_id, proj))
         |> then(&maybe_tag_draw_timing(&1, act, by_id, proj))
         |> then(&maybe_tag_flash_blocker(&1, act, by_id, proj))
@@ -1355,7 +1415,7 @@ defmodule PremeAgents.DecisionClient do
         |> then(&maybe_tag_precombat_attack_bonus(&1, act, by_id, proj))
         |> then(&maybe_tag_precombat_sac_ping(&1, act, by_id, proj, opp_life))
         |> then(&maybe_tag_unequipped_equip(&1, act, by_id))
-        |> then(&maybe_tag_soft_counterspell(&1, act, by_id, opp_untapped))
+        |> then(&maybe_tag_counterspell(&1, act, by_id, proj, opp_untapped))
         |> then(&maybe_tag_free_zero_permanent(&1, act, by_id))
 
       {act, api <> extra, pretty}
@@ -1512,6 +1572,82 @@ defmodule PremeAgents.DecisionClient do
   end
 
   defp maybe_tag_sac_pump_ability(acc, _act, _by_id, _proj, _opp_life), do: acc
+
+  # When multiple land drops are available on own precombat main and NO spell in
+  # hand needs an extra untapped mana this turn (not even a 1-mana instant), play
+  # an unconditional tapland or tapped shockland now for free tempo / 2 life saved.
+  defp maybe_tag_tapland_sequencing(acc, {:play_land, oid, _opts}, by_id, proj, items),
+    do: tag_tapland_obj(acc, Map.get(by_id, oid), proj, items, by_id)
+
+  defp maybe_tag_tapland_sequencing(acc, {:play_land, oid}, by_id, proj, items),
+    do: tag_tapland_obj(acc, Map.get(by_id, oid), proj, items, by_id)
+
+  defp maybe_tag_tapland_sequencing(acc, _act, _by_id, _proj, _items), do: acc
+
+  defp tag_tapland_obj(acc, %{types: types, abilities: abs}, proj, items, by_id)
+       when is_list(abs) do
+    if proj.active_player_id == proj.viewer_id and
+         proj.phase == :precombat_main and
+         Map.get(proj, :stack, []) == [] and
+         :land in List.wrap(types) do
+      text = abs |> Enum.map_join(" ", &to_string(Map.get(&1, :text, ""))) |> String.downcase()
+
+      uncond_tapland? =
+        String.contains?(text, "enters tapped") and not String.contains?(text, "unless") and
+          not String.contains?(text, "pay 2 life")
+
+      shockland? =
+        String.contains?(text, "pay 2 life") and String.contains?(text, "enters tapped")
+
+      if uncond_tapland? or shockland? do
+        has_untapped_land_opt? =
+          Enum.any?(items, fn
+            {{:play_land, oid2, _}, _, _} -> untapped_land_obj?(Map.get(by_id, oid2))
+            {{:play_land, oid2}, _, _} -> untapped_land_obj?(Map.get(by_id, oid2))
+            _ -> false
+          end)
+
+        me = proj.viewer_id
+        avail_now = ActionDedup.total_available_mana(proj, me)
+
+        hand_needs_untapped? =
+          (get_in(proj, [:players, me, :hand]) || [])
+          |> Enum.reject(&(:land in List.wrap(Map.get(&1, :types, []))))
+          |> Enum.any?(fn c ->
+            mv = object_mana_value(c)
+            is_integer(mv) and mv > 0 and mv <= avail_now + 1
+          end)
+
+        cond do
+          has_untapped_land_opt? and not hand_needs_untapped? and uncond_tapland? ->
+            acc <> " [GOOD TAPLAND TURN — no spell in hand needs untapped mana this turn!]"
+
+          has_untapped_land_opt? and not hand_needs_untapped? and shockland? ->
+            acc <> " [GOOD SHOCKLAND-TAPPED TURN — play tapped now to save 2 life for free!]"
+
+          true ->
+            acc
+        end
+      else
+        acc
+      end
+    else
+      acc
+    end
+  end
+
+  defp tag_tapland_obj(acc, _obj, _proj, _items, _by_id), do: acc
+
+  defp untapped_land_obj?(%{types: types, abilities: abs}) do
+    if :land in List.wrap(types) do
+      text = abs |> Enum.map_join(" ", &to_string(Map.get(&1, :text, ""))) |> String.downcase()
+      not String.contains?(text, "enters tapped")
+    else
+      false
+    end
+  end
+
+  defp untapped_land_obj?(_), do: false
 
   defp maybe_tag_flash_blocker(acc, {:cast_spell, oid, _opts}, by_id, proj),
     do: tag_flash_blocker_obj(acc, Map.get(by_id, oid), proj)
@@ -1748,7 +1884,7 @@ defmodule PremeAgents.DecisionClient do
 
     if own_main? do
       case Map.get(by_id, oid) do
-        %{abilities: abs} when is_list(abs) ->
+        %{abilities: abs} = obj when is_list(abs) ->
           case Enum.find(abs, &(Map.get(&1, :id) == ab_id)) do
             %{text: t} when is_binary(t) ->
               down = String.downcase(t)
@@ -1760,10 +1896,38 @@ defmodule PremeAgents.DecisionClient do
                     &String.contains?(down, &1)
                   )
 
-              if pure_draw_ab? and hand_has_instant?(proj, nil),
-                do:
-                  acc <> " [instant-speed draw ability — usually better on opponent's end step]",
-                else: acc
+              cycling_ab? = Regex.match?(~r/^\s*(?:[a-z]*cycling)\b/, down)
+
+              full_text =
+                abs |> Enum.map_join(" ", &to_string(Map.get(&1, :text, ""))) |> String.downcase()
+
+              is_wipe_card? =
+                String.contains?(full_text, "destroy all") or
+                  String.contains?(full_text, "exile all")
+
+              opp_nonland_cnt =
+                proj
+                |> Map.get(:battlefield, [])
+                |> Enum.count(fn o ->
+                  o.controller_id != proj.viewer_id and
+                    :land not in List.wrap(Map.get(o, :types, []))
+                end)
+
+              cond do
+                cycling_ab? and is_wipe_card? and opp_nonland_cnt >= 2 ->
+                  acc <>
+                    " [CAUTION: cycles away your board wipe while opponent has #{opp_nonland_cnt} permanents — consider casting it instead!]"
+
+                cycling_ab? and hand_has_instant?(proj, obj.object_id) ->
+                  acc <>
+                    " [instant-speed cycling — usually better on opponent's end step to keep mana open]"
+
+                pure_draw_ab? and hand_has_instant?(proj, nil) ->
+                  acc <> " [instant-speed draw ability — usually better on opponent's end step]"
+
+                true ->
+                  acc
+              end
 
             _ ->
               acc
@@ -1831,6 +1995,16 @@ defmodule PremeAgents.DecisionClient do
             hand_has_instant?(proj, obj.object_id) ->
           acc <> " [FLASH — can cast on opponent's turn/end step to keep mana open!]"
 
+        :instant in t_list and proj.phase == :precombat_main and
+          Regex.match?(~r/gets? \+\d+\/\+\d+/, text) and
+          String.contains?(text, "until end of turn") and
+            not Enum.any?(
+              ["choose one", "draw", "damage", "destroy", "exile", "counter ", "create "],
+              &String.contains?(text, &1)
+            ) ->
+          acc <>
+            " [instant combat trick — usually stronger during combat after blockers are declared!]"
+
         true ->
           acc
       end
@@ -1890,36 +2064,48 @@ defmodule PremeAgents.DecisionClient do
   end
 
   defp maybe_tag_precombat_sac_ping(acc, {:activate_ability, oid, ab_id}, by_id, proj, opp_life) do
-    if proj.active_player_id == proj.viewer_id and proj.phase == :precombat_main and
-         Map.get(proj, :stack, []) == [] and (not is_integer(opp_life) or opp_life > 1) do
+    if proj.active_player_id == proj.viewer_id and
+         proj.phase in [:precombat_main, :postcombat_main] and
+         Map.get(proj, :stack, []) == [] do
       case Map.get(by_id, oid) do
         %{controller_id: ctrl, types: types} = obj when ctrl == proj.viewer_id ->
           kws = Map.get(obj, :keywords, [])
 
           can_atk? =
-            :creature in List.wrap(types) and not Map.get(obj, :tapped?, false) and
+            proj.phase == :precombat_main and
+              :creature in List.wrap(types) and not Map.get(obj, :tapped?, false) and
               :defender not in kws and
               (not Map.get(obj, :summoning_sick?, false) or :haste in kws)
 
           ab = Enum.find(Map.get(obj, :abilities, []), &(Map.get(&1, :id) == ab_id))
           down = if ab && is_binary(Map.get(ab, :text)), do: String.downcase(ab.text), else: ""
 
-          self_sac_1dmg? =
-            can_atk? and String.contains?(down, "sacrifice ") and
-              String.contains?(down, "deals 1 damage")
+          if String.contains?(down, "sacrifice ") do
+            cond do
+              String.contains?(down, "deals 1 damage") and can_atk? and
+                  (not is_integer(opp_life) or opp_life > 1) ->
+                if opp_has_creature_within_toughness?(proj, ctrl, 1),
+                  do: acc,
+                  else:
+                    acc <>
+                      " [sacrifices attacker — attack first or save to kill a 1-toughness threat!]"
 
-          opp_has_1t? =
-            proj
-            |> Map.get(:battlefield, [])
-            |> Enum.any?(fn o ->
-              o.controller_id != ctrl and :creature in List.wrap(Map.get(o, :types, [])) and
-                is_integer(o.toughness) and o.toughness - Map.get(o, :damage_marked, 0) <= 1
-            end)
+              match = Regex.run(~r/gets -\d+\/-(\d+)/, down) ->
+                [_, mt_str] = match
+                {mt, _} = Integer.parse(mt_str)
 
-          if self_sac_1dmg? and not opp_has_1t?,
-            do:
-              acc <> " [sacrifices attacker — attack first or save to kill a 1-toughness threat!]",
-            else: acc
+                if opp_has_creature_within_toughness?(proj, ctrl, mt),
+                  do: acc,
+                  else:
+                    acc <>
+                      " [CAUTION: sacrifices your creature and CANNOT kill any opponent creature (no opp creature with toughness <= #{mt})!]"
+
+              true ->
+                acc
+            end
+          else
+            acc
+          end
 
         _ ->
           acc
@@ -1931,20 +2117,43 @@ defmodule PremeAgents.DecisionClient do
 
   defp maybe_tag_precombat_sac_ping(acc, _act, _by_id, _proj, _opp_life), do: acc
 
-  defp maybe_tag_soft_counterspell(acc, {:cast_spell, oid, _opts}, by_id, opp_untapped),
-    do: tag_soft_counter_obj(acc, Map.get(by_id, oid), opp_untapped)
+  defp opp_has_creature_within_toughness?(proj, ctrl, threshold) do
+    proj
+    |> Map.get(:battlefield, [])
+    |> Enum.any?(fn o ->
+      o.controller_id != ctrl and :creature in List.wrap(Map.get(o, :types, [])) and
+        is_integer(o.toughness) and o.toughness - Map.get(o, :damage_marked, 0) <= threshold
+    end)
+  end
 
-  defp maybe_tag_soft_counterspell(acc, {:cast_spell, oid}, by_id, opp_untapped),
-    do: tag_soft_counter_obj(acc, Map.get(by_id, oid), opp_untapped)
+  defp maybe_tag_counterspell(acc, {:cast_spell, oid, _opts}, by_id, proj, opp_untapped),
+    do: tag_counterspell_obj(acc, Map.get(by_id, oid), proj, opp_untapped)
 
-  defp maybe_tag_soft_counterspell(acc, _act, _by_id, _opp_untapped), do: acc
+  defp maybe_tag_counterspell(acc, {:cast_spell, oid}, by_id, proj, opp_untapped),
+    do: tag_counterspell_obj(acc, Map.get(by_id, oid), proj, opp_untapped)
 
-  defp tag_soft_counter_obj(acc, %{abilities: abs}, opp_untapped)
+  defp maybe_tag_counterspell(acc, _act, _by_id, _proj, _opp_untapped), do: acc
+
+  defp tag_counterspell_obj(acc, %{abilities: abs} = obj, proj, opp_untapped)
        when is_list(abs) and is_integer(opp_untapped) do
     text = abs |> Enum.map_join(" ", &to_string(Map.get(&1, :text, ""))) |> String.downcase()
 
-    case Regex.run(~r/counter target .*? unless its controller pays \{(\d+)\}/, text) do
-      [_, tax_str] ->
+    opp_spell_name =
+      case Map.get(proj, :stack, []) do
+        [top | _] ->
+          if top.controller_id != proj.viewer_id and
+               get_in(top, [:stack_info, :kind]) in [nil, :spell],
+             do: top.name,
+             else: nil
+
+        _ ->
+          nil
+      end
+
+    cond do
+      match = Regex.run(~r/counter target .*? unless its controller pays \{(\d+)\}/, text) ->
+        [_, tax_str] = match
+
         case Integer.parse(tax_str) do
           {tax, ""} when opp_untapped >= tax ->
             acc <> " [NOTE: opp has #{opp_untapped} untapped mana and CAN pay {#{tax}}]"
@@ -1957,12 +2166,41 @@ defmodule PremeAgents.DecisionClient do
             acc
         end
 
-      _ ->
+      String.contains?(text, "counter target") and String.contains?(text, "pays {x}") and
+          opp_spell_name != nil ->
+        my_avail = ActionDedup.total_available_mana(proj, proj.viewer_id)
+
+        non_x_mv =
+          obj
+          |> Map.get(:mana_cost, %{})
+          |> Enum.reduce(0, fn
+            {:X, _}, s -> s
+            {_k, n}, s when is_integer(n) -> s + n
+            _, s -> s
+          end)
+
+        max_x = max(my_avail - non_x_mv, 0)
+
+        if max_x > opp_untapped do
+          acc <>
+            " [HARD COUNTER — with X=#{opp_untapped + 1} opp cannot pay, counters #{opp_spell_name}!]"
+        else
+          acc <> " [NOTE: opp has #{opp_untapped} untapped mana and CAN pay max X=#{max_x}]"
+        end
+
+      opp_spell_name != nil and
+        Regex.match?(
+          ~r/counter target (?:spell|creature spell|noncreature spell|artifact or enchantment spell|instant or sorcery spell)/,
+          text
+        ) and not String.contains?(text, "unless") ->
+        acc <> " [HARD COUNTER — stops opp's #{opp_spell_name}!]"
+
+      true ->
         acc
     end
   end
 
-  defp tag_soft_counter_obj(acc, _obj, _opp_untapped), do: acc
+  defp tag_counterspell_obj(acc, _obj, _proj, _opp_untapped), do: acc
 
   defp maybe_tag_free_zero_permanent(acc, {:cast_spell, oid, opts}, by_id) do
     if Map.get(opts || %{}, :using) in [nil, :normal] and

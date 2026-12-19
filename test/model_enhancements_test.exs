@@ -4321,4 +4321,404 @@ defmodule PremeAgents.ModelEnhancementsTest do
              &(&1 =~ "Monastery Swiftspear" and &1 =~ "cast BEFORE noncreature spells")
            )
   end
+
+  test "iteration 16: hard counters, tapland/shockland curve, cycling guard, sac -1/-1, Blinkmoth/Claws Out pruning, redundant multi-blocks" do
+    test_pid = self()
+
+    mock_http = fn _u, _h, body ->
+      payload = JSON.decode!(body)
+      send(test_pid, {:v16_req, payload})
+      {qkey, qspec} = Enum.at(payload["questions"], 0)
+
+      ans =
+        case qspec["type"] do
+          "choice" ->
+            first = qspec["criteria"] |> Map.keys() |> Enum.sort() |> hd()
+            %{"choice" => first, "probabilities" => %{first => 1.0}}
+
+          "noul" ->
+            %{"noul" => 0.8}
+        end
+
+      {:ok,
+       {200, [], JSON.encode!(%{"usage" => %{"input_tokens" => 50}, "answers" => %{qkey => ans}})}}
+    end
+
+    ctx = DecisionClient.new_ctx(backend: :jev, api_key: "test", http_fun: mock_http)
+
+    # 1. Hard counterspell (Counterspell) & Power Sink stack tags
+    islands_3 =
+      for i <- 1..3 do
+        card(1300 + i, "Island",
+          controller_id: "seat1",
+          zone: :battlefield,
+          types: [:land],
+          subtypes: ["Island"],
+          abilities: [%{id: 1, text: "{T}: Add {U}."}]
+        )
+      end
+
+    opp_plains =
+      card(1305, "Plains",
+        controller_id: "seat2",
+        zone: :battlefield,
+        types: [:land],
+        subtypes: ["Plains"],
+        tapped?: false,
+        abilities: [%{id: 1, text: "{T}: Add {W}."}]
+      )
+
+    cs =
+      card(1306, "Counterspell",
+        controller_id: "seat1",
+        zone: :hand,
+        types: [:instant],
+        mana_cost: %{U: 2},
+        abilities: [%{id: 1, text: "Counter target spell."}]
+      )
+
+    psink =
+      card(1307, "Power Sink",
+        controller_id: "seat1",
+        zone: :hand,
+        types: [:instant],
+        mana_cost: %{X: 1, U: 1},
+        abilities: [%{id: 1, text: "Counter target spell unless its controller pays {X}."}]
+      )
+
+    champ =
+      card(1308, "Soltari Champion",
+        controller_id: "seat2",
+        zone: :stack,
+        types: [:creature]
+      )
+      |> Map.put(:stack_info, %{kind: :spell})
+
+    p_cnt =
+      base_proj(%{
+        active_player_id: "seat2",
+        battlefield: islands_3 ++ [opp_plains],
+        stack: [champ],
+        players: put_in(base_proj().players, ["seat1", :hand], [cs, psink])
+      })
+
+    DecisionClient.choose_action(
+      p_cnt,
+      [
+        :pass_priority,
+        {:cast_spell, 1306, %{using: :normal}},
+        {:cast_spell, 1307, %{using: :normal}}
+      ],
+      [],
+      ctx
+    )
+
+    assert_received {:v16_req, cnt_req}
+    cnt_vals = cnt_req["questions"]["action"]["criteria"] |> Map.values()
+
+    assert Enum.any?(
+             cnt_vals,
+             &(&1 =~ "Counterspell" and &1 =~ "HARD COUNTER — stops opp's Soltari Champion")
+           )
+
+    assert Enum.any?(
+             cnt_vals,
+             &(&1 =~ "Power Sink" and &1 =~ "HARD COUNTER — with X=2 opp cannot pay")
+           )
+
+    # 2. Tapland & shockland curve sequencing when no 1-drop in hand (checkland untouched!)
+    plains_h =
+      card(1310, "Plains",
+        controller_id: "seat1",
+        zone: :hand,
+        types: [:land],
+        abilities: [%{id: 1, text: "{T}: Add {W}."}]
+      )
+
+    temple_h =
+      card(1311, "Temple of Triumph",
+        controller_id: "seat1",
+        zone: :hand,
+        types: [:land],
+        abilities: [%{id: 1, text: "Temple of Triumph enters tapped."}]
+      )
+
+    shrine_h =
+      card(1312, "Godless Shrine",
+        controller_id: "seat1",
+        zone: :hand,
+        types: [:land],
+        abilities: [
+          %{
+            id: 1,
+            text: "As Godless Shrine enters, you may pay 2 life. If you don't, it enters tapped."
+          }
+        ]
+      )
+
+    check_h =
+      card(1313, "Glacial Fortress",
+        controller_id: "seat1",
+        zone: :hand,
+        types: [:land],
+        abilities: [
+          %{
+            id: 1,
+            text: "Glacial Fortress enters tapped unless you control a Plains or an Island."
+          }
+        ]
+      )
+
+    two_drop =
+      card(1314, "Dark Confidant",
+        controller_id: "seat1",
+        zone: :hand,
+        types: [:creature],
+        mana_cost: %{generic: 1, B: 1}
+      )
+
+    p_land =
+      base_proj(%{
+        turn_number: 1,
+        battlefield: [],
+        stack: [],
+        players:
+          put_in(base_proj().players, ["seat1", :hand], [
+            plains_h,
+            temple_h,
+            shrine_h,
+            check_h,
+            two_drop
+          ])
+      })
+
+    DecisionClient.choose_action(
+      p_land,
+      [
+        :pass_priority,
+        {:play_land, 1310},
+        {:play_land, 1311},
+        {:play_land, 1312},
+        {:play_land, 1313}
+      ],
+      [],
+      ctx
+    )
+
+    assert_received {:v16_req, land_req}
+    land_vals = land_req["questions"]["action"]["criteria"] |> Map.values()
+    assert Enum.any?(land_vals, &(&1 =~ "Temple of Triumph" and &1 =~ "GOOD TAPLAND TURN"))
+    assert Enum.any?(land_vals, &(&1 =~ "Godless Shrine" and &1 =~ "GOOD SHOCKLAND-TAPPED TURN"))
+    refute Enum.any?(land_vals, &(&1 =~ "Glacial Fortress" and &1 =~ "GOOD TAPLAND"))
+
+    # 3. Shockland Pay 2 life curve awareness: no 1-drop -> advises DECLINE; 1-drop present -> advises PAY
+    DecisionClient.answer_prompt(
+      p_land,
+      %{
+        kind: :pay_optional_cost,
+        message: "Pay 2 life for Godless Shrine?",
+        options: %{cost_text: "Pay 2 life"}
+      },
+      [],
+      ctx
+    )
+
+    assert_received {:v16_req, sh_no_req}
+
+    assert sh_no_req["questions"]["pay_opt"]["instructions"] =~
+             "DECLINE to enter tapped and SAVE 2 LIFE"
+
+    one_drop =
+      card(1315, "Kird Ape",
+        controller_id: "seat1",
+        zone: :hand,
+        types: [:creature],
+        mana_cost: %{R: 1}
+      )
+
+    p_land_1d = %{p_land | players: put_in(p_land.players, ["seat1", :hand], [one_drop])}
+
+    DecisionClient.answer_prompt(
+      p_land_1d,
+      %{
+        kind: :pay_optional_cost,
+        message: "Pay 2 life for Stomping Ground?",
+        options: %{cost_text: "Pay 2 life"}
+      },
+      [],
+      ctx
+    )
+
+    assert_received {:v16_req, sh_yes_req}
+
+    assert sh_yes_req["questions"]["pay_opt"]["instructions"] =~
+             "cast Kird Ape on curve right now"
+
+    # 4. Cycling wipe caution + Plagued Rusalka non-kill caution
+    vengeance =
+      card(1320, "Akroma's Vengeance",
+        controller_id: "seat1",
+        zone: :hand,
+        types: [:sorcery],
+        abilities: [
+          %{id: 1, text: "Destroy all artifacts, creatures, and enchantments."},
+          %{id: {:line, 2}, text: "Cycling {3}"}
+        ]
+      )
+
+    rusalka =
+      card(1321, "Plagued Rusalka",
+        controller_id: "seat1",
+        zone: :battlefield,
+        types: [:creature],
+        power: 1,
+        toughness: 1,
+        abilities: [
+          %{
+            id: {:line, 1},
+            text: "{B}, Sacrifice a creature: Target creature gets -1/-1 until end of turn."
+          }
+        ]
+      )
+
+    isamaru =
+      card(1322, "Isamaru, Hound of Konda",
+        controller_id: "seat2",
+        zone: :battlefield,
+        types: [:creature],
+        power: 2,
+        toughness: 2
+      )
+
+    watchwolf =
+      card(1323, "Watchwolf",
+        controller_id: "seat2",
+        zone: :battlefield,
+        types: [:creature],
+        power: 3,
+        toughness: 3
+      )
+
+    p_cyc =
+      base_proj(%{
+        battlefield: [rusalka, isamaru, watchwolf],
+        stack: [],
+        players: put_in(base_proj().players, ["seat1", :hand], [vengeance])
+      })
+
+    DecisionClient.choose_action(
+      p_cyc,
+      [
+        :pass_priority,
+        {:activate_ability, 1320, {:line, 2}},
+        {:activate_ability, 1321, {:line, 1}}
+      ],
+      [],
+      ctx
+    )
+
+    assert_received {:v16_req, cyc_req}
+    cyc_vals = cyc_req["questions"]["action"]["criteria"] |> Map.values()
+
+    assert Enum.any?(
+             cyc_vals,
+             &(&1 =~ "Akroma's Vengeance" and &1 =~ "cycles away your board wipe")
+           )
+
+    assert Enum.any?(
+             cyc_vals,
+             &(&1 =~ "Plagued Rusalka" and &1 =~ "CANNOT kill any opponent creature")
+           )
+
+    # 5. ActionDedup prunes Blinkmoth Nexus solo {T} self-pump & empty-board Claws Out
+    blink =
+      card(1330, "Blinkmoth Nexus",
+        controller_id: "seat1",
+        zone: :battlefield,
+        types: [:land, :artifact, :creature],
+        subtypes: ["Blinkmoth"],
+        power: 1,
+        toughness: 1,
+        abilities: [
+          %{
+            id: {:line, 2},
+            text: "{1}, {T}: Target Blinkmoth creature gets +1/+1 until end of turn."
+          }
+        ]
+      )
+
+    claws =
+      card(1331, "Claws Out",
+        controller_id: "seat1",
+        zone: :hand,
+        types: [:instant],
+        abilities: [%{id: 1, text: "Creatures you control get +2/+2 until end of turn."}]
+      )
+
+    p_blink = base_proj(%{phase: :precombat_main, battlefield: [blink], stack: []})
+
+    pruned_blink =
+      ActionDedup.prune_redundant_actions(
+        [:pass_priority, {:activate_ability, 1330, {:line, 2}}],
+        p_blink
+      )
+
+    assert pruned_blink == [:pass_priority]
+
+    p_empty_claws =
+      base_proj(%{
+        phase: :precombat_main,
+        battlefield: [],
+        stack: [],
+        players: put_in(base_proj().players, ["seat1", :hand], [claws])
+      })
+
+    pruned_claws =
+      ActionDedup.prune_redundant_actions(
+        [:pass_priority, {:cast_spell, 1331, %{using: :normal}}],
+        p_empty_claws
+      )
+
+    assert pruned_claws == [:pass_priority]
+
+    # 6. CoordinatedDecision prunes redundant 2-blocker overblock on 2/1 attacker (1 blocker already kills it with <= dead)
+    pyro =
+      card(1340, "Viashino Pyromancer",
+        controller_id: "seat2",
+        zone: :battlefield,
+        types: [:creature],
+        power: 2,
+        toughness: 1
+      )
+
+    lions =
+      card(1341, "Savannah Lions",
+        controller_id: "seat1",
+        zone: :battlefield,
+        types: [:creature],
+        power: 2,
+        toughness: 1
+      )
+
+    sanct =
+      card(1342, "Hinterland Sanctifier",
+        controller_id: "seat1",
+        zone: :battlefield,
+        types: [:creature],
+        power: 1,
+        toughness: 2
+      )
+
+    p_blk =
+      base_proj(%{
+        active_player_id: "seat2",
+        phase: :combat,
+        step: :declare_blockers,
+        battlefield: [pyro, lions, sanct]
+      })
+
+    {:joint, blk_plans} = CoordinatedDecision.plan_blockers(p_blk, [1341, 1342], [1340])
+
+    refute Enum.any?(blk_plans, fn {assign, _, _} -> map_size(assign) == 2 end)
+  end
 end

@@ -374,11 +374,11 @@ defmodule PremeAgents.CoordinatedDecision do
              length(blockers) >= 2 do
           {full_dies?, full_dead} = simulate_combat_outcome(atk, blockers)
 
-          full_dies? and full_dead >= 2 and
+          full_dies? and
             Enum.any?(0..(length(blockers) - 1), fn idx ->
               sub = List.delete_at(blockers, idx)
               {sub_dies?, sub_dead} = simulate_combat_outcome(atk, sub)
-              sub_dies? and sub_dead < full_dead
+              sub_dies? and sub_dead <= full_dead
             end)
         else
           false
