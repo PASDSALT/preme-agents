@@ -129,6 +129,7 @@ defmodule PremeAgents.DecisionClient do
       combat_math?: Keyword.get(opts, :combat_math?, true),
       crackback_hint?: Keyword.get(opts, :crackback_hint?, false),
       tactical_snapshot?: Keyword.get(opts, :tactical_snapshot?, false),
+      debias_margin: Keyword.get(opts, :debias_margin, 0.0),
       strategy_guide: Keyword.get(opts, :strategy_guide),
       stats: %{
         api_calls: 0,
@@ -1183,11 +1184,75 @@ defmodule PremeAgents.DecisionClient do
       )
 
     if tactical? do
-      base <> universal_tactical_cues(items, proj)
+      base <> combined_lethal_burn_cue(items, proj) <> universal_tactical_cues(items, proj)
     else
       base
     end
   end
+
+  defp combined_lethal_burn_cue(items, proj) do
+    me = proj.viewer_id
+    opp_id = Enum.find(Map.get(proj, :turn_order, []), &(&1 != me))
+    opp_life = if opp_id, do: get_in(proj, [:players, opp_id, :life]), else: nil
+
+    if is_integer(opp_life) and opp_life > 0 and Map.get(proj, :stack, []) == [] do
+      by_id = StateFormatter.index_objects(proj)
+      avail = ActionDedup.total_available_mana(proj, me)
+
+      burn_entries =
+        items
+        |> Enum.flat_map(fn
+          {{:cast_spell, oid, opts}, _api, _p} ->
+            burn_spell_entry(Map.get(by_id, oid), opts)
+
+          {{:cast_spell, oid}, _api, _p} ->
+            burn_spell_entry(Map.get(by_id, oid), %{})
+
+          _ ->
+            []
+        end)
+        |> Enum.sort_by(fn {dmg, mv} -> {-dmg, mv} end)
+
+      {total_dmg, count, _rem} =
+        Enum.reduce(burn_entries, {0, 0, avail}, fn {dmg, mv}, {sum, cnt, left} ->
+          if mv <= left, do: {sum + dmg, cnt + 1, left - mv}, else: {sum, cnt, left}
+        end)
+
+      if count >= 2 and total_dmg >= opp_life do
+        " COMBINED LETHAL BURN IN HAND: Your burn spells deal #{total_dmg} total face damage right now — LETHAL against opponent at #{opp_life} life! Point burn at the opponent to win!"
+      else
+        ""
+      end
+    else
+      ""
+    end
+  end
+
+  defp burn_spell_entry(%{abilities: abs, mana_cost: cost} = _obj, opts) when is_list(abs) do
+    text = Enum.map_join(abs, " ", &to_string(Map.get(&1, :text, "")))
+    dmg = extract_face_burn_damage(text)
+
+    if dmg > 0 do
+      using = Map.get(opts || %{}, :using) || Map.get(opts || %{}, :method) || :normal
+
+      mv =
+        if using == :alternative do
+          0
+        else
+          Enum.reduce(cost || %{}, 0, fn
+            {:X, _}, acc -> acc
+            {_k, n}, acc when is_integer(n) -> acc + n
+            _, acc -> acc
+          end)
+        end
+
+      [{dmg, mv}]
+    else
+      []
+    end
+  end
+
+  defp burn_spell_entry(_, _), do: []
 
   defp universal_tactical_cues(items, proj) do
     own_main? =
@@ -3130,12 +3195,17 @@ defmodule PremeAgents.DecisionClient do
 
     case call_api(input, questions, ctx) do
       {:ok, answers, call_meta, ctx} ->
+        ans = Map.get(answers, qkey, %{})
+
+        {final_ans, final_meta, ctx} =
+          maybe_debias_choice_answer(qspec, indexed, ans, call_meta, ctx)
+
         decode_choice_response(
           qspec,
           indexed,
           by_key,
-          Map.get(answers, qkey, %{}),
-          call_meta,
+          final_ans,
+          final_meta,
           ctx,
           fallback
         )
@@ -3143,6 +3213,77 @@ defmodule PremeAgents.DecisionClient do
       {:error, reason, ctx} ->
         {val, ctx2} = fallback.(ctx)
         {val, build_fallback_trace(proj, ctx2, kind, question, inspect(reason)), ctx2}
+    end
+  end
+
+  # Adaptive order-reversal debiasing: when a choice is genuinely close
+  # (top1 - top2 < debias_margin), re-query with reversed option order and
+  # average calibrated probabilities to cancel both primacy and recency bias.
+  defp maybe_debias_choice_answer(
+         %{input: input, qkey: qkey, instructions: instructions},
+         indexed,
+         ans,
+         call_meta,
+         ctx
+       ) do
+    margin_thresh = Map.get(ctx, :debias_margin, 0.0) || 0.0
+    probs = Map.get(ans, "probabilities", %{})
+
+    close_call? =
+      margin_thresh > 0.0 and
+        length(indexed) >= 2 and
+        (ctx.temperature || 0.0) <= 0.0 and
+        is_map(probs) and
+        case probs |> Map.values() |> Enum.filter(&is_number/1) |> Enum.sort(:desc) do
+          [p1, p2 | _] -> p1 - p2 < margin_thresh
+          _ -> false
+        end
+
+    if close_call? do
+      rev_indexed =
+        indexed
+        |> Enum.reverse()
+        |> Enum.with_index()
+        |> Enum.map(fn {{orig_k, _val, api_desc, _pretty}, rev_idx} ->
+          rev_k = "o" <> String.pad_leading(Integer.to_string(rev_idx), 3, "0")
+          {rev_k, orig_k, api_desc}
+        end)
+
+      rev_criteria = Map.new(rev_indexed, fn {rk, _ok, api} -> {rk, api} end)
+      rev_to_orig = Map.new(rev_indexed, fn {rk, ok, _api} -> {rk, ok} end)
+
+      rev_questions = %{
+        qkey => %{"type" => "choice", "instructions" => instructions, "criteria" => rev_criteria}
+      }
+
+      case call_api(input, rev_questions, ctx) do
+        {:ok, rev_answers, rev_meta, ctx2} ->
+          rev_probs_raw = get_in(rev_answers, [qkey, "probabilities"]) || %{}
+
+          rev_probs_by_orig =
+            Enum.reduce(rev_probs_raw, %{}, fn {rk, p}, acc ->
+              case Map.fetch(rev_to_orig, rk) do
+                {:ok, ok} -> Map.put(acc, ok, p)
+                :error -> acc
+              end
+            end)
+
+          avg_probs =
+            Map.new(indexed, fn {ok, _v, _api, _p} ->
+              p_fwd = Map.get(probs, ok) || 0.0
+              p_rev = Map.get(rev_probs_by_orig, ok) || 0.0
+              {ok, Float.round((p_fwd + p_rev) / 2.0, 4)}
+            end)
+
+          {best_k, _} = Enum.max_by(avg_probs, &elem(&1, 1))
+          merged_ans = Map.merge(ans, %{"choice" => best_k, "probabilities" => avg_probs})
+          {merged_ans, merge_call_meta(call_meta, rev_meta), ctx2}
+
+        {:error, _reason, ctx2} ->
+          {ans, call_meta, ctx2}
+      end
+    else
+      {ans, call_meta, ctx}
     end
   end
 

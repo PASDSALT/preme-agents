@@ -2485,4 +2485,137 @@ defmodule PremeAgents.ModelEnhancementsTest do
 
     assert map_size(atk_ans) == 2
   end
+
+  test "Iteration 9: adaptive order-reversal debiasing cancels positional bias on close calls and detects combined lethal burn" do
+    # 1. Order-reversal debiasing cancels recency bias when top1 - top2 < debias_margin
+    test_pid = self()
+
+    biased_http = fn _url, _headers, body ->
+      payload = JSON.decode!(body)
+      {qkey, %{"criteria" => crit}} = Enum.at(payload["questions"], 0)
+      send(test_pid, {:debias_call, crit})
+
+      # True preference: Counterspell (0.52) > Pass (0.48), but strong +0.08 recency bias on o001!
+      probs =
+        Map.new(crit, fn {k, desc} ->
+          base = if desc =~ "Counterspell", do: 0.52, else: 0.48
+          bias = if k == "o001", do: 0.08, else: -0.08
+          {k, Float.round(base + bias, 4)}
+        end)
+
+      {best_k, _} = Enum.max_by(probs, &elem(&1, 1))
+
+      {:ok,
+       {200, [],
+        JSON.encode!(%{
+          "usage" => %{"input_tokens" => 50},
+          "answers" => %{qkey => %{"choice" => best_k, "probabilities" => probs}}
+        })}}
+    end
+
+    counter =
+      card(1050, "Counterspell",
+        zone: :hand,
+        types: [:instant],
+        mana_cost: %{U: 2},
+        abilities: [%{id: 1, text: "Counter target spell."}]
+      )
+
+    opp_sp = %{
+      object_id: 1051,
+      name: "Siege Rhino",
+      controller_id: "seat2",
+      kind: :spell,
+      stack_info: %{kind: :spell},
+      abilities: []
+    }
+
+    proj_bias =
+      base_proj(%{stack: [opp_sp]})
+      |> put_in([:players, "seat1", :hand], [counter])
+
+    ctx_debias =
+      DecisionClient.new_ctx(
+        backend: :jev,
+        api_key: "test",
+        http_fun: biased_http,
+        debias_margin: 0.20,
+        seed: 42
+      )
+
+    {chosen, trace, _} =
+      DecisionClient.choose_action(
+        proj_bias,
+        [:pass_priority, {:cast_spell, 1050, %{}}],
+        [],
+        ctx_debias
+      )
+
+    # Regardless of shuffle order, averaging forward + reversed cancels the +/-0.08 positional bias!
+    assert chosen == {:cast_spell, 1050, %{}}
+    assert_received {:debias_call, c1}
+    assert_received {:debias_call, c2}
+    assert c1["o000"] == c2["o001"]
+    assert length(trace.prompt_requests) == 2
+
+    # 2. Combined lethal burn in hand detected when Bolt (3) + Fireblast (4) >= 6 life
+    mtn1 =
+      card(1052, "Mountain",
+        zone: :battlefield,
+        types: [:land],
+        subtypes: ["Mountain"],
+        abilities: [%{id: 1, text: "{T}: Add {R}."}]
+      )
+
+    bolt =
+      card(1053, "Lightning Bolt",
+        zone: :hand,
+        types: [:instant],
+        mana_cost: %{R: 1},
+        abilities: [%{id: 1, text: "Lightning Bolt deals 3 damage to any target."}]
+      )
+
+    fireblast =
+      card(1054, "Fireblast",
+        zone: :hand,
+        types: [:instant],
+        mana_cost: %{R: 2, generic: 4},
+        abilities: [%{id: 1, text: "Fireblast deals 4 damage to any target."}]
+      )
+
+    burn_proj =
+      base_proj(%{battlefield: [mtn1, %{mtn1 | object_id: 1055}]})
+      |> put_in([:players, "seat1", :hand], [bolt, fireblast])
+      |> put_in([:players, "seat2", :life], 6)
+
+    DecisionClient.choose_action(
+      burn_proj,
+      [
+        :pass_priority,
+        {:cast_spell, 1053, %{}},
+        {:cast_spell, 1054, %{using: :alternative}}
+      ],
+      [],
+      DecisionClient.new_ctx(
+        backend: :jev,
+        api_key: "test",
+        http_fun: fn _u, _h, body ->
+          payload = JSON.decode!(body)
+          send(test_pid, {:burn_payload, payload})
+          {qkey, %{"criteria" => crit}} = Enum.at(payload["questions"], 0)
+          first = crit |> Map.keys() |> Enum.sort() |> hd()
+
+          {:ok,
+           {200, [],
+            JSON.encode!(%{
+              "usage" => %{"input_tokens" => 50},
+              "answers" => %{qkey => %{"choice" => first, "probabilities" => %{first => 1.0}}}
+            })}}
+        end
+      )
+    )
+
+    assert_received {:burn_payload, bp}
+    assert bp["questions"]["action"]["instructions"] =~ "COMBINED LETHAL BURN IN HAND"
+  end
 end
