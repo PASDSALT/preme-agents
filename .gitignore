@@ -1,0 +1,14 @@
+/_build/
+/deps/
+/cover/
+/doc/
+/tmp/
+/data/
+/replays/
+*.json.gz
+*.jsonl
+*.jsonl.gz
+*.etf
+*.beam
+.env*
+erl_crash.dump

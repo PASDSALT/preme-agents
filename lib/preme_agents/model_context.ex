@@ -1,0 +1,893 @@
+defmodule PremeAgents.ModelContext do
+  @moduledoc """
+  Builds the enriched, rules-legal plain-text observation sent to decision
+  models (`jev-latest`, `gemini-decision-2`) on every decision:
+
+    * **Open Top 8 Decklists** — your deck's archetype plan and remaining
+      library counts (legally computed from cards you've seen), plus the
+      opponent's open decklist and unseen card counts (hand + library).
+    * **Untapped Mana Breakdown** — exact colors producible by your untapped
+      lands/mana sources and floating mana pool.
+    * **Full Public Zones** — Players, Stack, Combat, Battlefield, Your Hand,
+      Graveyards, and **Exile** (face-up cards + face-down count).
+    * **Legal Notepad** — cards legally observed entering the opponent's hand
+      (e.g., via bounce or hand reveal) until played or discarded.
+    * **Recent Plays** — compact turn-grouped history of the last ~14
+      meaningful plays rather than 4 raw engine events.
+  """
+
+  alias Preme.Playtest.StateFormatter
+
+  @max_recent_plays 14
+  @max_graveyard_names 10
+  @max_exile_cards 10
+
+  @deck_plans %{
+    "1998-draw-go" =>
+      "Pure mono-blue control: hold up counters (Counterspell/Force Spike/Power Sink/Dismiss/Forbid), reset with Nevinyrral's Disk, take over with Capsize/Whispers buyback, and close with phasing Rainbow Efreet.",
+    "1998-white-weenie" =>
+      "Fast white aggro: deploy unblockable Soltari shadow creatures and Tithe for lands, pump with Crusade/Empyrial Armor, disrupt with Disenchant, and lock out games with Armageddon or Cataclysm.",
+    "2004-affinity" =>
+      "Explosive Ravager Affinity: flood artifact lands, Ornithopter, Frogmite, Myr Enforcer, equip Cranial Plating, and drain or finish with Arcbound Ravager sacrifices, Disciple of the Vault, and Shrapnel Blast.",
+    "2004-uw-control" =>
+      "Tap-out/counter UW control: disrupt artifacts with Annul/Disenchant/Mana Leak, sweep boards with Wrath of God/Akroma's Vengeance, stabilize with Renewed Faith/morph Exalted Angel, and close with Eternal Dragon or cycled Decree of Justice.",
+    "2006-zoo" =>
+      "Aggressive Naya beatdown + burn: curve Kird Ape, Isamaru, Watchwolf, Burning-Tree Shaman, Tin Street Hooligan, Giant Solifuge, and Umezawa's Jitte; finish with Shock, Lightning Helix, and Char.",
+    "2006-orzhov" =>
+      "Orzhov midrange grind: draw cards with Dark Confidant, disrupt with Castigate/Mortify/Last Gasp/Wrath of God, and dominate combat with Umezawa's Jitte, Paladin en-Vec, Hand of Cruelty, and Ghost Council.",
+    "2009-jund" =>
+      "Three-color midrange value: pressure with Putrid Leech, Sprouting Thrinax, and uncounterable Great Sable Stag, strip hands with Blightning, remove with Bolt/Terminate/Pulse, and grind with Bloodbraid Elf, Bituminous Blast, Garruk, and Broodmate Dragon.",
+    "2009-uw-control" =>
+      "Reactive UW control: dig with Preordain, stall with Wall of Omens/Oblivion Ring/Mana Leak/Negate/Cancel/Day of Judgment, take over with Jace, the Mind Sculptor and Jace's Ingenuity, and close with Baneslayer Angel, Sun Titan, or Celestial Colonnade.",
+    "2015-jeskai-tempo" =>
+      "Aggressive three-color tempo-burn: curve Swiftspear, Seeker of the Way, Mantis Rider, and Monastery Mentor; clear blockers or go upstairs with Magma Jet, Lightning Strike, Jeskai Charm, and Stoke the Flames; protect key threats or kill Siege Rhino with Valorous Stance/Disdainful Stroke; refill with Dig Through Time.",
+    "2015-abzan-midrange" =>
+      "Three-color midrange attrition: disrupt with Thoughtseize, ramp with Sylvan Caryatid, trade efficiently with Bile Blight, Hero's Downfall, Abzan Charm, Utter End, and Languish, stabilize and drain with Siege Rhino and Wingmate Roc, and take over late with Elspeth, Sun's Champion.",
+    "pauper-mono-u-terror" =>
+      "Lean mono-blue tempo: fill your graveyard fast with Thought Scour, Mental Note, Consider, Preordain, and Brainstorm; slam 1-2 mana Tolarian Terrors and Cryptic Serpents; protect your life total from lethal burn with Counterspell, Spell Pierce, Vapor Snag, and Boomerang.",
+    "pauper-fireblast-burn" =>
+      "Relentless mono-red burn: stick Monastery Swiftspear, Kessig Flamebreather, or Thermo-Alchemist early, point Lightning Bolt, Lava Spike, Rift Bolt, Flame Rift, Burst Lightning, and Magma Jet at the opponent's face, and finish through tapped-out shields with zero-mana Fireblast.",
+    "classic-goblins" =>
+      "Explosive tribal aggro-midrange: accelerate with Skirk Prospector and Goblin Warchief, swarm with Goblin Chieftain, Krenko, and Siege-Gang Commander, refill with Goblin Ringleader, pick off small blockers with Mogg Fanatic/Goblin Sharpshooter/Bolt, and steal games with kicked Goblin Bushwhacker.",
+    "classic-elves" =>
+      "Snowballing green tribal ramp: flood mana dorks (Llanowar/Mystic/Fyndhorn), explode mana with Heritage Druid, Nettle Sentinel, Quirion Ranger, and Elvish Archdruid, refill with Elvish Visionary and Beast Whisperer, and close with Ezuri, Renegade Leader Overrun pumps."
+  }
+
+  @meaningful_events MapSet.new([
+                       :play_land,
+                       :cast_spell,
+                       :activate_ability,
+                       :counter_stack_object,
+                       :attackers_declared,
+                       :blockers_declared,
+                       :damage_dealt,
+                       :move_zone,
+                       :card_cycled,
+                       :life_changed
+                     ])
+
+  @doc """
+  Formats the full plain-text observation for `proj` using deck metadata and
+  legal notepad state in `ctx`, plus `recent_events` (player-filtered).
+  """
+  @spec format_view(map(), map(), [map()]) :: String.t()
+  def format_view(proj, ctx \\ %{}, recent_events \\ []) do
+    me = proj.viewer_id
+    other_ids = Enum.reject(proj.turn_order, &(&1 == me))
+    player_order = if me in proj.turn_order, do: [me | other_ids], else: proj.turn_order
+
+    [
+      format_matchup_block(proj, ctx, me, List.first(other_ids)),
+      format_header(proj, me),
+      format_players(proj, me),
+      format_stack(proj.stack),
+      format_combat(proj.combat, proj, me),
+      format_battlefield(proj.battlefield, player_order, me),
+      format_hand(Map.get(proj.players, me)),
+      format_graveyards(proj),
+      format_exile(Map.get(proj, :exile, []), player_order),
+      format_known_opp_hand(Map.get(ctx, :known_opp_hand, [])),
+      format_recent_plays(recent_events)
+    ]
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.join("\n\n")
+  end
+
+  @doc """
+  Returns a concise 1-line strategy description for a deck (by `id` or `source`).
+  """
+  @spec deck_strategy(map() | nil) :: String.t()
+  def deck_strategy(nil), do: ""
+
+  def deck_strategy(deck) when is_map(deck) do
+    id = Map.get(deck, :id) || Map.get(deck, "id")
+    Map.get(@deck_plans, id) || Map.get(deck, :source) || Map.get(deck, "source") || ""
+  end
+
+  @doc """
+  Updates the legally tracked `known_opp_hand` list (multiset of card names) for
+  `viewer_id` from newly observed player-filtered events (`viewer_events`).
+
+  Adds a card name when a public/revealed opponent card moves to the opponent's
+  hand (e.g. bounce from battlefield/graveyard/stack), and removes one copy when
+  the opponent plays, casts, cycles, or discards that card name.
+  """
+  @spec update_known_opp_hand([String.t()], [map()], String.t()) :: [String.t()]
+  def update_known_opp_hand(known, events, viewer_id)
+      when is_list(known) and is_list(events) do
+    Enum.reduce(events, known, &apply_known_event(&1, &2, viewer_id))
+  end
+
+  defp apply_known_event(
+         %{type: :move_zone, to: {:hand, opp_id}, from: from, card: %{name: name}},
+         known,
+         viewer_id
+       )
+       when opp_id != viewer_id and is_binary(name) and name != "" do
+    if public_source_zone?(from), do: known ++ [name], else: known
+  end
+
+  defp apply_known_event(
+         %{type: type, player_id: opp_id} = ev,
+         known,
+         viewer_id
+       )
+       when opp_id != viewer_id and type in [:play_land, :cast_spell, :card_cycled] do
+    case event_card_name(ev) do
+      name when is_binary(name) -> List.delete(known, name)
+      _ -> known
+    end
+  end
+
+  defp apply_known_event(
+         %{type: :move_zone, from: {:hand, opp_id}, to: to, card: %{name: name}},
+         known,
+         viewer_id
+       )
+       when opp_id != viewer_id and is_binary(name) and to != {:hand, opp_id} do
+    List.delete(known, name)
+  end
+
+  defp apply_known_event(_ev, known, _viewer_id), do: known
+
+  defp public_source_zone?(:battlefield), do: true
+  defp public_source_zone?(:stack), do: true
+  defp public_source_zone?(:exile), do: true
+  defp public_source_zone?({:graveyard, _}), do: true
+  defp public_source_zone?(_), do: false
+
+  # --- Matchup & Open Top 8 Decklist Block ---
+
+  defp format_matchup_block(proj, ctx, me, opp_id) do
+    my_cards = Map.get(ctx, :deck_cards, [])
+    opp_cards = Map.get(ctx, :opponent_deck_cards, [])
+
+    if my_cards == [] and opp_cards == [] do
+      ""
+    else
+      my_name = Map.get(ctx, :deck_name, "")
+      my_plan = Map.get(ctx, :deck_strategy, "")
+      opp_name = Map.get(ctx, :opponent_deck_name, "")
+      opp_plan = Map.get(ctx, :opponent_deck_strategy, "")
+
+      my_line = format_my_deck_section(proj, me, my_name, my_plan, my_cards)
+      opp_line = format_opp_deck_section(proj, opp_id, opp_name, opp_plan, opp_cards)
+
+      lines = Enum.reject([my_line, opp_line], &(&1 == ""))
+
+      if lines == [],
+        do: "",
+        else: "TOURNAMENT MATCHUP (Open Top 8 Decklists):\n" <> Enum.join(lines, "\n")
+    end
+  end
+
+  defp format_my_deck_section(_proj, _me, "", "", []), do: ""
+
+  defp format_my_deck_section(proj, me, name, plan, deck_cards) do
+    header = "  Your deck (#{name}): #{plan}" |> String.trim()
+
+    if deck_cards == [] do
+      header
+    else
+      seen = my_seen_card_counts(proj, me)
+      remaining = subtract_counts(deck_cards, seen)
+      lib_n = get_in(proj, [:players, me, :library, :count]) || total_count(remaining)
+
+      "#{header}\n    Remaining in your library (~#{lib_n}): #{format_compact_decklist(remaining)}"
+    end
+  end
+
+  defp format_opp_deck_section(_proj, nil, _name, _plan, _cards), do: ""
+  defp format_opp_deck_section(_proj, _opp, "", "", []), do: ""
+
+  defp format_opp_deck_section(proj, opp_id, name, plan, deck_cards) do
+    header = "  Opponent deck (#{name}): #{plan}" |> String.trim()
+
+    if deck_cards == [] do
+      header
+    else
+      seen = opp_public_card_counts(proj, opp_id)
+      unseen = subtract_counts(deck_cards, seen)
+      unseen_n = total_count(unseen)
+
+      "#{header}\n    Opponent unseen (hand+library, ~#{unseen_n}): #{format_compact_decklist(unseen)}"
+    end
+  end
+
+  defp my_seen_card_counts(proj, me) do
+    hand =
+      case get_in(proj, [:players, me, :hand]) do
+        list when is_list(list) -> list
+        _ -> []
+      end
+
+    gy = get_in(proj, [:players, me, :graveyard]) || []
+    bf = Enum.filter(proj.battlefield || [], &owned_non_token?(&1, me))
+    stack = Enum.filter(proj.stack || [], &owned_non_token?(&1, me))
+    exile = Enum.filter(Map.get(proj, :exile, []), &owned_non_token?(&1, me))
+
+    count_card_names(hand ++ gy ++ bf ++ stack ++ exile)
+  end
+
+  defp opp_public_card_counts(proj, opp_id) do
+    gy = get_in(proj, [:players, opp_id, :graveyard]) || []
+    bf = Enum.filter(proj.battlefield || [], &owned_non_token?(&1, opp_id))
+    stack = Enum.filter(proj.stack || [], &owned_non_token?(&1, opp_id))
+    exile = Enum.filter(Map.get(proj, :exile, []), &owned_face_up_non_token?(&1, opp_id))
+
+    count_card_names(gy ++ bf ++ stack ++ exile)
+  end
+
+  defp owned_non_token?(obj, pid) do
+    owner = Map.get(obj, :owner_id) || Map.get(obj, :controller_id)
+    owner == pid and Map.get(obj, :kind) != :token and Map.get(obj, :kind) != :ability
+  end
+
+  defp owned_face_up_non_token?(obj, pid) do
+    owned_non_token?(obj, pid) and not Map.get(obj, :face_down?, false) and
+      not Map.get(obj, :hidden?, false)
+  end
+
+  defp count_card_names(objs) do
+    Enum.reduce(objs, %{}, fn obj, acc ->
+      case Map.get(obj, :name) do
+        name when is_binary(name) and name != "" -> Map.update(acc, name, 1, &(&1 + 1))
+        _ -> acc
+      end
+    end)
+  end
+
+  defp subtract_counts(deck_cards, seen_counts) do
+    deck_cards
+    |> Enum.map(fn %{card: name, count: n} ->
+      left = max(n - Map.get(seen_counts, name, 0), 0)
+      {name, left}
+    end)
+    |> Enum.filter(fn {_name, left} -> left > 0 end)
+  end
+
+  defp total_count(pairs), do: Enum.reduce(pairs, 0, fn {_n, c}, acc -> acc + c end)
+
+  defp format_compact_decklist([]), do: "(none)"
+
+  defp format_compact_decklist(pairs) do
+    Enum.map_join(pairs, ", ", fn {name, count} -> "#{count}x #{name}" end)
+  end
+
+  # --- Header & Untapped Mana Colors ---
+
+  defp format_header(proj, me) do
+    mana_summary = format_untapped_mana(proj, me)
+
+    "GAME STATE | You: #{me} | Turn #{proj.turn_number} | " <>
+      "Phase: #{proj.phase}/#{proj.step} | Active: #{proj.active_player_id} | " <>
+      "Priority: #{inspect(proj.priority_player_id)} | Untapped mana: #{mana_summary}"
+  end
+
+  @doc """
+  Summarizes total untapped regular mana sources, exact available colors (marking
+  painland colors with `*`), and any separate sacrifice-for-mana sources (such as
+  `Skirk Prospector`) for `player_id`.
+  """
+  @spec format_untapped_mana(map(), String.t()) :: String.t()
+  def format_untapped_mana(proj, player_id) do
+    %{regular_total: total, fixed: fixed, flex: flex, sac: sac} =
+      analyze_mana_sources(proj, player_id)
+
+    detail = format_mana_detail(fixed, flex)
+    pain_note = if String.contains?(detail, "*"), do: ", *=1 life", else: ""
+    base = if detail == "", do: "#{total}", else: "#{total} (#{detail}#{pain_note})"
+    sac_note = format_sac_mana_note(sac)
+    base <> sac_note
+  end
+
+  @doc """
+  Analyzes regular (non-sacrifice) untapped mana sources, painland-only colored
+  sources, and sacrifice-for-mana permanents for `player_id`.
+  """
+  @spec analyze_mana_sources(map(), String.t()) :: map()
+  def analyze_mana_sources(proj, player_id) do
+    pool = get_in(proj, [:players, player_id, :mana_pool]) || %{}
+
+    {pool_total, init_fixed} =
+      Enum.reduce(pool, {0, %{}}, fn {k, v}, {tot, acc} ->
+        if is_integer(v) and v > 0,
+          do: {tot + v, Map.update(acc, to_string(k), v, &(&1 + v))},
+          else: {tot, acc}
+      end)
+
+    proj
+    |> Map.get(:battlefield, [])
+    |> Enum.filter(&(&1.controller_id == player_id))
+    |> Enum.reduce(
+      %{
+        regular_total: pool_total,
+        fixed: init_fixed,
+        flex: [],
+        free_by_color: init_fixed,
+        sac: []
+      },
+      &classify_mana_permanent/2
+    )
+  end
+
+  defp classify_mana_permanent(obj, acc) do
+    tapped? = Map.get(obj, :tapped?, false)
+    {regular_syms, free_syms, sac_syms} = permanent_mana_profile(obj, tapped?)
+
+    acc
+    |> maybe_add_regular_source(regular_syms, free_syms)
+    |> maybe_add_sac_source(obj, sac_syms)
+  end
+
+  defp maybe_add_regular_source(acc, [], _free_syms), do: acc
+
+  defp maybe_add_regular_source(acc, regular_syms, free_syms) do
+    next_free =
+      Enum.reduce(free_syms, acc.free_by_color, fn sym, m ->
+        Map.update(m, sym, 1, &(&1 + 1))
+      end)
+
+    case regular_syms do
+      [single] ->
+        %{
+          acc
+          | regular_total: acc.regular_total + 1,
+            fixed: Map.update(acc.fixed, single, 1, &(&1 + 1)),
+            free_by_color: next_free
+        }
+
+      multi ->
+        %{
+          acc
+          | regular_total: acc.regular_total + 1,
+            flex: [Enum.join(multi, "/") | acc.flex],
+            free_by_color: next_free
+        }
+    end
+  end
+
+  defp maybe_add_sac_source(acc, _obj, []), do: acc
+
+  defp maybe_add_sac_source(acc, obj, sac_syms) do
+    name = Map.get(obj, :name) || "mana source"
+    %{acc | sac: [{name, sac_syms} | acc.sac]}
+  end
+
+  defp permanent_mana_profile(obj, tapped?) do
+    subtypes = Map.get(obj, :subtypes, [])
+    abilities = Map.get(obj, :abilities, [])
+    sick? = :creature in Map.get(obj, :types, []) and Map.get(obj, :summoning_sick?, false)
+    from_subtypes = if tapped?, do: [], else: basic_land_colors(subtypes)
+
+    {ab_regular, ab_free, ab_sac} =
+      Enum.reduce(abilities, {[], [], []}, &accumulate_ability_mana(&1, &2, tapped?, sick?))
+
+    merged_regular = merge_free_and_pain_symbols(from_subtypes ++ ab_free, ab_regular)
+    merged_free = Enum.uniq(from_subtypes ++ ab_free)
+    {merged_regular, merged_free, ab_sac |> Enum.uniq() |> sort_mana_symbols()}
+  end
+
+  defp accumulate_ability_mana(ab, {r_acc, f_acc, s_acc}, tapped?, sick?) do
+    text = Map.get(ab, :text) || ""
+
+    cond do
+      sacrifice_mana_ability?(text) ->
+        {r_acc, f_acc, s_acc ++ extract_ability_mana_colors(text, false)}
+
+      tapped? or (sick? and tap_cost_ability?(text)) ->
+        {r_acc, f_acc, s_acc}
+
+      true ->
+        pain? = pain_mana_ability?(text)
+        syms = extract_ability_mana_colors(text, pain?)
+        free = if pain?, do: [], else: syms
+        {r_acc ++ syms, f_acc ++ free, s_acc}
+    end
+  end
+
+  defp merge_free_and_pain_symbols(free_syms, all_syms) do
+    free_set = MapSet.new(free_syms)
+
+    all_syms
+    |> Enum.reject(fn sym ->
+      String.ends_with?(sym, "*") and MapSet.member?(free_set, String.trim_trailing(sym, "*"))
+    end)
+    |> then(&(free_syms ++ &1))
+    |> Enum.uniq()
+    |> sort_mana_symbols()
+  end
+
+  defp sacrifice_mana_ability?(text) do
+    case String.split(text, ":", parts: 2) do
+      [cost, effect] ->
+        String.contains?(String.downcase(cost), "sacrifice ") and
+          (String.contains?(effect, "Add {") or String.contains?(effect, "Add one mana"))
+
+      _ ->
+        false
+    end
+  end
+
+  defp tap_cost_ability?(text) do
+    case String.split(text, ":", parts: 2) do
+      [cost, _] -> String.contains?(cost, "{T}")
+      _ -> false
+    end
+  end
+
+  defp pain_mana_ability?(text) do
+    down = String.downcase(text)
+
+    String.contains?(down, "deals 1 damage to you") or
+      String.contains?(down, "lose 1 life") or
+      String.contains?(down, "pay 1 life")
+  end
+
+  defp basic_land_colors(subtypes) do
+    mapping = %{
+      "Plains" => "W",
+      "Island" => "U",
+      "Swamp" => "B",
+      "Mountain" => "R",
+      "Forest" => "G"
+    }
+
+    Enum.flat_map(subtypes, fn st ->
+      case Map.fetch(mapping, st) do
+        {:ok, c} -> [c]
+        :error -> []
+      end
+    end)
+  end
+
+  defp extract_ability_mana_colors(text, pain?) do
+    raw =
+      cond do
+        String.contains?(text, "Add one mana of any color") ->
+          ["any"]
+
+        String.contains?(text, "Add {") ->
+          ~r/Add[^.]*\{([WUBRGC])\}/
+          |> Regex.scan(text)
+          |> Enum.flat_map(&scan_mana_symbols(hd(&1)))
+
+        true ->
+          []
+      end
+
+    if pain?, do: Enum.map(raw, &(&1 <> "*")), else: raw
+  end
+
+  defp scan_mana_symbols(fragment) do
+    ~r/\{([WUBRGC])\}/ |> Regex.scan(fragment) |> Enum.map(fn [_, sym] -> sym end)
+  end
+
+  defp sort_mana_symbols(syms) do
+    order = %{"W" => 1, "U" => 2, "B" => 3, "R" => 4, "G" => 5, "C" => 6, "any" => 7}
+
+    Enum.sort_by(syms, fn sym ->
+      base = String.trim_trailing(sym, "*")
+      {Map.get(order, base, 9), if(String.ends_with?(sym, "*"), do: 1, else: 0)}
+    end)
+  end
+
+  defp format_mana_detail(fixed, flex) do
+    order = ["W", "W*", "U", "U*", "B", "B*", "R", "R*", "G", "G*", "C", "C*", "any", "any*"]
+
+    fixed_str =
+      order
+      |> Enum.flat_map(fn sym ->
+        case Map.get(fixed, sym, 0) do
+          n when n > 0 -> ["#{n}#{sym}"]
+          _ -> []
+        end
+      end)
+      |> Enum.join(" ")
+
+    flex_str =
+      flex
+      |> Enum.frequencies()
+      |> Enum.sort()
+      |> Enum.map_join(", ", fn {combo, n} ->
+        if(n > 1, do: "#{n}x[#{combo}]", else: "[#{combo}]")
+      end)
+
+    [fixed_str, flex_str]
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.join(" + ")
+  end
+
+  defp format_sac_mana_note([]), do: ""
+
+  defp format_sac_mana_note(sac_list) do
+    summary =
+      sac_list
+      |> Enum.frequencies()
+      |> Enum.sort()
+      |> Enum.map_join(", ", fn {{name, syms}, n} ->
+        sym_str = Enum.join(syms, "/")
+        qty = if n > 1, do: "#{n}x ", else: ""
+        "#{qty}#{sym_str} via #{name}"
+      end)
+
+    " (+ sacrifice mana: #{summary})"
+  end
+
+  # --- Standard Zones (Players, Stack, Combat, Battlefield, Hand, Graveyards, Exile) ---
+
+  defp format_players(proj, me) do
+    lines =
+      Enum.map(proj.turn_order, fn pid ->
+        p = Map.fetch!(proj.players, pid)
+        tag = if pid == me, do: "#{pid} (YOU)", else: "#{pid} (OPP)"
+        hand_n = if is_list(p.hand), do: length(p.hand), else: Map.get(p.hand, :count, 0)
+        lib_n = Map.get(p.library, :count, 0)
+        gy_n = length(p.graveyard)
+        mana = format_mana_pool(p.mana_pool)
+        counters = if map_size(p.counters) > 0, do: " counters=#{inspect(p.counters)}", else: ""
+        emblems = if p.emblems != [], do: " emblems=#{Enum.join(p.emblems, ", ")}", else: ""
+        lost = if Map.get(p, :lost?, false), do: " [LOST]", else: ""
+
+        "  #{tag}: life=#{p.life} hand=#{hand_n} lib=#{lib_n} gy=#{gy_n}#{mana}#{counters}#{emblems}#{lost}"
+      end)
+
+    "PLAYERS:\n" <> Enum.join(lines, "\n")
+  end
+
+  defp format_mana_pool(pool) when map_size(pool) == 0, do: ""
+
+  defp format_mana_pool(pool) do
+    str =
+      pool
+      |> Enum.sort_by(&elem(&1, 0))
+      |> Enum.map_join("", fn {k, v} -> "#{v}#{k}" end)
+
+    " mana=#{str}"
+  end
+
+  defp format_stack([]), do: ""
+
+  defp format_stack(stack) do
+    lines =
+      stack
+      |> Enum.with_index(1)
+      |> Enum.map(fn {obj, idx} ->
+        info = Map.get(obj, :stack_info, %{})
+        name = obj.name || Map.get(info, :source_name) || "Ability"
+        targets = format_stack_targets(Map.get(info, :targets, []))
+        text = Map.get(info, :rules_text) || Map.get(info, :text) || compact_abilities(obj)
+        suffix = if text == "", do: "", else: " — #{text}"
+        "  #{idx}. [##{obj.object_id}] #{name} (ctrl=#{obj.controller_id})#{targets}#{suffix}"
+      end)
+
+    "STACK (top first):\n" <> Enum.join(lines, "\n")
+  end
+
+  defp format_stack_targets([]), do: ""
+
+  defp format_stack_targets(targets) when is_list(targets) do
+    rendered =
+      Enum.map_join(targets, ", ", fn
+        %{player_id: pid} -> "player #{pid}"
+        %{object_id: oid, name: name} -> "#{name || "obj"} ##{oid}"
+        {:player, pid} -> "player #{pid}"
+        {:object, oid} -> "##{oid}"
+        other -> inspect(other)
+      end)
+
+    " -> [#{rendered}]"
+  end
+
+  defp format_stack_targets(_), do: ""
+
+  defp format_combat(nil, _proj, _me), do: ""
+
+  defp format_combat(combat, proj, me) when is_map(combat) do
+    attackers = Map.get(combat, :attackers, [])
+
+    if attackers == [] do
+      ""
+    else
+      by_id = StateFormatter.index_objects(proj)
+      lines = Enum.map(attackers, &format_attacker_line(&1, by_id, me))
+      "COMBAT:\n" <> Enum.join(lines, "\n")
+    end
+  end
+
+  defp format_attacker_line(atk, by_id, me) do
+    aid = Map.get(atk, :attacker_id) || Map.get(atk, :object_id)
+    a_label = StateFormatter.short_obj_label(Map.get(by_id, aid), aid)
+    target = Map.get(atk, :defending) || Map.get(atk, :target)
+    t_str = format_combat_target(target, by_id, me)
+    b_str = format_blocker_list(Map.get(atk, :blockers, []), by_id)
+    "  #{a_label} -> #{t_str} (#{b_str})"
+  end
+
+  defp format_combat_target(%{kind: :player, player_id: pid}, _by_id, me),
+    do: format_player_tag(pid, me)
+
+  defp format_combat_target({:player, pid}, _by_id, me),
+    do: format_player_tag(pid, me)
+
+  defp format_combat_target(%{object_id: oid}, by_id, _me) when is_integer(oid),
+    do: StateFormatter.short_obj_label(Map.get(by_id, oid), oid)
+
+  defp format_combat_target({kind, oid}, by_id, _me)
+       when kind in [:planeswalker, :object] and is_integer(oid),
+       do: StateFormatter.short_obj_label(Map.get(by_id, oid), oid)
+
+  defp format_combat_target(pid, _by_id, me) when is_binary(pid) or is_atom(pid),
+    do: format_player_tag(pid, me)
+
+  defp format_combat_target(other, _by_id, _me), do: inspect(other)
+
+  defp format_player_tag(pid, me) do
+    if pid == me, do: "#{pid} (YOU)", else: "#{pid} (OPP)"
+  end
+
+  defp format_blocker_list([], _by_id), do: "unblocked"
+
+  defp format_blocker_list(blockers, by_id) do
+    "blocked by " <>
+      Enum.map_join(blockers, ", ", &StateFormatter.short_obj_label(Map.get(by_id, &1), &1))
+  end
+
+  defp format_battlefield(bf, player_order, me) do
+    grouped = Enum.group_by(bf, & &1.controller_id)
+
+    sections =
+      Enum.map(player_order, fn pid ->
+        objs = Map.get(grouped, pid, [])
+
+        {lands, nonlands} =
+          Enum.split_with(objs, &(:land in &1.types and :creature not in &1.types))
+
+        land_summary = summarize_lands(lands)
+        nonland_lines = Enum.map(nonlands, &("    " <> StateFormatter.format_object(&1, true)))
+
+        body =
+          ([land_summary] ++ nonland_lines)
+          |> Enum.reject(&(&1 == ""))
+          |> Enum.join("\n")
+
+        body = if body == "", do: "    (empty)", else: body
+        tag = if pid == me, do: "YOU", else: "OPP"
+        "  #{pid} (#{tag}):\n" <> body
+      end)
+
+    "BATTLEFIELD:\n" <> Enum.join(sections, "\n")
+  end
+
+  defp summarize_lands([]), do: ""
+
+  defp summarize_lands(lands) do
+    {simple, special} =
+      Enum.split_with(lands, fn l ->
+        :basic in l.supertypes and map_size(l.counters) == 0 and is_nil(l.attached_to)
+      end)
+
+    simple_str = format_simple_lands(simple)
+    special_lines = Enum.map(special, &("    " <> StateFormatter.format_object(&1, true)))
+    Enum.reject([simple_str | special_lines], &(&1 == "")) |> Enum.join("\n")
+  end
+
+  defp format_simple_lands([]), do: ""
+
+  defp format_simple_lands(simple) do
+    grouped =
+      simple
+      |> Enum.group_by(fn l -> {l.name, l.tapped?} end)
+      |> Enum.sort()
+      |> Enum.map_join(", ", &format_land_group/1)
+
+    "    Lands: #{grouped}"
+  end
+
+  defp format_land_group({{name, tapped?}, list}) do
+    "#{length(list)}x #{name}(#{if(tapped?, do: "t", else: "u")})"
+  end
+
+  defp format_hand(%{hand: hand}) when is_list(hand) do
+    if hand == [] do
+      "YOUR HAND: (empty)"
+    else
+      lines = Enum.map(hand, &("  " <> StateFormatter.format_object(&1, false)))
+      "YOUR HAND:\n" <> Enum.join(lines, "\n")
+    end
+  end
+
+  defp format_hand(_), do: ""
+
+  defp format_graveyards(proj) do
+    lines = Enum.flat_map(proj.turn_order, &format_player_graveyard(proj, &1))
+    if lines == [], do: "", else: "GRAVEYARDS:\n" <> Enum.join(lines, "\n")
+  end
+
+  defp format_player_graveyard(proj, pid) do
+    case Map.fetch!(proj.players, pid).graveyard do
+      [] ->
+        []
+
+      gy ->
+        names = gy |> Enum.take(@max_graveyard_names) |> Enum.map_join(", ", &(&1.name || "card"))
+        extra = overflow_suffix(length(gy), @max_graveyard_names)
+        ["  #{pid}: #{names}#{extra}"]
+    end
+  end
+
+  defp format_exile([], _player_order), do: ""
+
+  defp format_exile(exile, player_order) do
+    grouped = Enum.group_by(exile, &(Map.get(&1, :owner_id) || Map.get(&1, :controller_id)))
+    lines = Enum.flat_map(player_order, &format_player_exile(Map.get(grouped, &1, []), &1))
+    if lines == [], do: "", else: "EXILE:\n" <> Enum.join(lines, "\n")
+  end
+
+  defp format_player_exile([], _pid), do: []
+
+  defp format_player_exile(objs, pid) do
+    {hidden, visible} =
+      Enum.split_with(objs, &(Map.get(&1, :face_down?, false) or Map.get(&1, :hidden?, false)))
+
+    vis_names =
+      visible |> Enum.take(@max_exile_cards) |> Enum.map_join(", ", &(&1.name || "card"))
+
+    vis_part = vis_names <> overflow_suffix(length(visible), @max_exile_cards)
+    hidden_str = if hidden != [], do: "#{length(hidden)} face-down", else: ""
+
+    summary = [vis_part, hidden_str] |> Enum.reject(&(&1 == "")) |> Enum.join(", ")
+    ["  #{pid}: #{summary}"]
+  end
+
+  defp overflow_suffix(total, limit) when total > limit, do: " (+#{total - limit} more)"
+  defp overflow_suffix(_, _), do: ""
+
+  # --- Legal Notepad & Turn-Grouped Play History ---
+
+  defp format_known_opp_hand([]), do: ""
+
+  defp format_known_opp_hand(known) do
+    formatted =
+      known
+      |> Enum.frequencies()
+      |> Enum.sort()
+      |> Enum.map_join(", ", fn {name, n} -> if(n > 1, do: "#{n}x #{name}", else: name) end)
+
+    "KNOWN OPPONENT CARDS IN HAND (legally revealed/bounced): #{formatted}"
+  end
+
+  defp format_recent_plays([]), do: ""
+
+  defp format_recent_plays(events) do
+    {entries, _turn} = Enum.reduce(events, {[], nil}, &collect_play_entry/2)
+    recent = entries |> Enum.reverse() |> Enum.take(-@max_recent_plays)
+
+    if recent == [] do
+      ""
+    else
+      lines = recent |> Enum.chunk_by(&elem(&1, 0)) |> Enum.map(&format_turn_chunk/1)
+      "RECENT PLAYS:\n" <> Enum.map_join(lines, "\n", &("  " <> &1))
+    end
+  end
+
+  defp collect_play_entry(%{type: :turn_started, turn_number: t}, {acc, _cur}), do: {acc, t}
+
+  defp collect_play_entry(%{type: type} = ev, {acc, cur_turn}) do
+    if MapSet.member?(@meaningful_events, type) do
+      append_summarized_play(summarize_play(ev), cur_turn, acc)
+    else
+      {acc, cur_turn}
+    end
+  end
+
+  defp collect_play_entry(_ev, state), do: state
+
+  defp append_summarized_play(nil, cur_turn, acc), do: {acc, cur_turn}
+  defp append_summarized_play(text, cur_turn, acc), do: {[{cur_turn, text} | acc], cur_turn}
+
+  defp format_turn_chunk(chunk) do
+    turn = chunk |> hd() |> elem(0)
+    prefix = if is_integer(turn), do: "T#{turn}: ", else: ""
+    prefix <> Enum.map_join(chunk, "; ", &elem(&1, 1))
+  end
+
+  defp summarize_play(%{type: :play_land, player_id: pid} = ev) do
+    "#{pid} played #{event_card_name(ev) || "land"}"
+  end
+
+  defp summarize_play(%{type: :cast_spell, player_id: pid} = ev) do
+    "#{pid} cast #{event_card_name(ev) || "spell"}"
+  end
+
+  defp summarize_play(%{type: :activate_ability, player_id: pid} = ev) do
+    "#{pid} activated #{event_card_name(ev) || "ability"}"
+  end
+
+  defp summarize_play(%{type: :counter_stack_object} = ev) do
+    "#{event_card_name(ev) || "spell"} countered"
+  end
+
+  defp summarize_play(%{type: :card_cycled, player_id: pid} = ev) do
+    "#{pid} cycled #{event_card_name(ev) || "card"}"
+  end
+
+  defp summarize_play(%{type: :attackers_declared, player_id: pid, attackers: atks})
+       when is_list(atks) and atks != [] do
+    "#{pid} attacked (#{length(atks)})"
+  end
+
+  defp summarize_play(%{type: :blockers_declared, player_id: pid, blockers: blks})
+       when is_list(blks) and blks != [] do
+    "#{pid} blocked (#{length(blks)})"
+  end
+
+  defp summarize_play(%{type: :damage_dealt, amount: amt} = ev)
+       when is_integer(amt) and amt > 0 do
+    src = event_card_name(ev) || "damage"
+    tgt = format_damage_target(Map.get(ev, :to) || Map.get(ev, :target))
+    "#{src} dealt #{amt}#{tgt}"
+  end
+
+  defp summarize_play(%{type: :move_zone, from: from, to: to} = ev) do
+    summarize_zone_move(from, to, event_card_name(ev))
+  end
+
+  defp summarize_play(_), do: nil
+
+  defp summarize_zone_move(:battlefield, {:graveyard, pid}, name) when is_binary(name),
+    do: "#{pid}'s #{name} died"
+
+  defp summarize_zone_move(:battlefield, {:hand, pid}, name) when is_binary(name),
+    do: "#{pid}'s #{name} bounced to hand"
+
+  defp summarize_zone_move(:battlefield, :exile, name) when is_binary(name),
+    do: "#{name} exiled"
+
+  defp summarize_zone_move({:hand, pid}, {:graveyard, pid}, name) when is_binary(name),
+    do: "#{pid} discarded #{name}"
+
+  defp summarize_zone_move(_, _, _), do: nil
+
+  defp format_damage_target({:player, pid}), do: " to #{pid}"
+  defp format_damage_target(pid) when is_binary(pid) or is_atom(pid), do: " to #{pid}"
+  defp format_damage_target(_), do: ""
+
+  defp event_card_name(ev) do
+    case Map.get(ev, :card) do
+      %{name: n} when is_binary(n) -> n
+      _ -> Map.get(ev, :name) || Map.get(ev, :source_name)
+    end
+  end
+
+  defp compact_abilities(obj) do
+    text =
+      obj
+      |> Map.get(:abilities, [])
+      |> Enum.map(& &1.text)
+      |> Enum.filter(&(is_binary(&1) and &1 != ""))
+      |> Enum.join(" / ")
+
+    if String.length(text) > 180, do: String.slice(text, 0, 179) <> "…", else: text
+  end
+end

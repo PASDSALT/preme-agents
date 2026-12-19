@@ -1,0 +1,944 @@
+defmodule PremeAgents.ModelEnhancementsTest do
+  use ExUnit.Case, async: true
+
+  alias PremeAgents.ActionDedup
+  alias PremeAgents.CoordinatedDecision
+  alias PremeAgents.DecisionClient
+  alias PremeAgents.ModelContext
+  alias PremeAgents.SmartPass
+
+  defp card(oid, name, opts) do
+    %{
+      object_id: oid,
+      name: name,
+      controller_id: Keyword.get(opts, :controller_id, "seat1"),
+      owner_id: Keyword.get(opts, :owner_id, Keyword.get(opts, :controller_id, "seat1")),
+      zone: Keyword.get(opts, :zone, :hand),
+      kind: Keyword.get(opts, :kind, :card),
+      types: Keyword.get(opts, :types, [:instant]),
+      subtypes: Keyword.get(opts, :subtypes, []),
+      supertypes: Keyword.get(opts, :supertypes, []),
+      colors: Keyword.get(opts, :colors, []),
+      mana_cost: Keyword.get(opts, :mana_cost),
+      power: Keyword.get(opts, :power),
+      toughness: Keyword.get(opts, :toughness),
+      loyalty: nil,
+      defense: nil,
+      counters: Keyword.get(opts, :counters, %{}),
+      damage_marked: Keyword.get(opts, :damage_marked, 0),
+      keywords: Keyword.get(opts, :keywords, []),
+      abilities: Keyword.get(opts, :abilities, []),
+      attached_to: Keyword.get(opts, :attached_to),
+      summoning_sick?: Keyword.get(opts, :summoning_sick?, false),
+      tapped?: Keyword.get(opts, :tapped?, false),
+      face_down?: Keyword.get(opts, :face_down?, false)
+    }
+  end
+
+  defp base_proj(overrides \\ %{}) do
+    Map.merge(
+      %{
+        viewer_id: "seat1",
+        status: :in_progress,
+        turn_number: 6,
+        turn_order: ["seat1", "seat2"],
+        active_player_id: "seat1",
+        priority_player_id: "seat1",
+        phase: :precombat_main,
+        step: :precombat_main,
+        combat: nil,
+        battlefield: [
+          card(1, "Island",
+            zone: :battlefield,
+            types: [:land],
+            subtypes: ["Island"],
+            supertypes: [:basic]
+          ),
+          card(2, "Adarkar Wastes",
+            zone: :battlefield,
+            types: [:land],
+            abilities: [%{id: :m1, kind: :mana, text: "{T}: Add {W} / {U}."}]
+          )
+        ],
+        stack: [],
+        exile: [
+          card(90, "Swords to Plowshares", zone: :exile, owner_id: "seat1"),
+          card(91, nil, zone: :exile, owner_id: "seat2", face_down?: true)
+        ],
+        command: [],
+        players: %{
+          "seat1" => %{
+            id: "seat1",
+            name: "Jev",
+            life: 20,
+            counters: %{},
+            mana_pool: %{},
+            emblems: [],
+            hand: [
+              card(10, "Annul", mana_cost: %{U: 1}),
+              card(11, "Annul", mana_cost: %{U: 1})
+            ],
+            library: %{count: 50, top: nil},
+            graveyard: [card(80, "Wrath of God", zone: :graveyard, types: [:sorcery])]
+          },
+          "seat2" => %{
+            id: "seat2",
+            name: "Gemini Decision",
+            life: 18,
+            counters: %{},
+            mana_pool: %{},
+            emblems: [],
+            hand: %{count: 5},
+            library: %{count: 48, top: nil},
+            graveyard: [card(81, "Myr Enforcer", zone: :graveyard, owner_id: "seat2")]
+          }
+        },
+        pending_prompt: nil
+      },
+      overrides
+    )
+  end
+
+  test "ModelContext formats open Top 8 decklists, untapped mana colors, exile, notepad, and recent plays" do
+    proj = base_proj()
+
+    ctx = %{
+      deck_name: "2004 UW Control",
+      deck_strategy: "Counter artifacts and wipe boards.",
+      deck_cards: [
+        %{card: "Annul", count: 4},
+        %{card: "Wrath of God", count: 4},
+        %{card: "Island", count: 12}
+      ],
+      opponent_deck_name: "2004 Mirrodin Affinity",
+      opponent_deck_strategy: "Artifact aggro + Shrapnel Blast.",
+      opponent_deck_cards: [
+        %{card: "Myr Enforcer", count: 4},
+        %{card: "Shrapnel Blast", count: 4}
+      ],
+      known_opp_hand: ["Paladin en-Vec"]
+    }
+
+    events = [
+      %{type: :turn_started, turn_number: 5},
+      %{type: :phase_changed, phase: :main},
+      %{type: :play_land, player_id: "seat2", card: %{name: "Great Furnace"}},
+      %{type: :cast_spell, player_id: "seat2", card: %{name: "Myr Enforcer"}},
+      %{type: :turn_started, turn_number: 6},
+      %{type: :cast_spell, player_id: "seat1", card: %{name: "Wrath of God"}}
+    ]
+
+    text = ModelContext.format_view(proj, ctx, events)
+
+    assert text =~ "TOURNAMENT MATCHUP (Open Top 8 Decklists):"
+    assert text =~ "2x Annul, 3x Wrath of God, 11x Island"
+    assert text =~ "3x Myr Enforcer, 4x Shrapnel Blast"
+    assert text =~ "Untapped mana: 2 (1U + [W/U])"
+    assert text =~ "EXILE:\n  seat1: Swords to Plowshares\n  seat2: 1 face-down"
+    assert text =~ "KNOWN OPPONENT CARDS IN HAND (legally revealed/bounced): Paladin en-Vec"
+    assert text =~ "RECENT PLAYS:"
+    assert text =~ "T5: seat2 played Great Furnace; seat2 cast Myr Enforcer"
+    assert text =~ "T6: seat1 cast Wrath of God"
+  end
+
+  test "ModelContext.update_known_opp_hand legally tracks bounced opponent cards until cast" do
+    known =
+      ModelContext.update_known_opp_hand(
+        [],
+        [
+          %{
+            type: :move_zone,
+            from: :battlefield,
+            to: {:hand, "seat2"},
+            card: %{name: "Paladin en-Vec"}
+          },
+          %{
+            type: :move_zone,
+            from: {:library, "seat2"},
+            to: {:hand, "seat2"},
+            card: %{name: "Secret Card"}
+          }
+        ],
+        "seat1"
+      )
+
+    assert known == ["Paladin en-Vec"]
+
+    after_cast =
+      ModelContext.update_known_opp_hand(
+        known,
+        [%{type: :cast_spell, player_id: "seat2", card: %{name: "Paladin en-Vec"}}],
+        "seat1"
+      )
+
+    assert after_cast == []
+  end
+
+  test "ActionDedup merges duplicate spells in hand and identical untapped permanents, preserving enchanted copies" do
+    col1 =
+      card(21, "Celestial Colonnade",
+        zone: :battlefield,
+        types: [:land],
+        abilities: [%{id: :anim, text: "{3}{W}{U}: Become 4/4."}]
+      )
+
+    col2 =
+      card(22, "Celestial Colonnade",
+        zone: :battlefield,
+        types: [:land],
+        abilities: [%{id: :anim, text: "{3}{W}{U}: Become 4/4."}]
+      )
+
+    wolf1 = card(30, "Watchwolf", zone: :battlefield, types: [:creature], power: 3, toughness: 3)
+    wolf2 = card(31, "Watchwolf", zone: :battlefield, types: [:creature], power: 3, toughness: 3)
+
+    pillory =
+      card(32, "Pillory of the Sleepless",
+        zone: :battlefield,
+        types: [:enchantment],
+        attached_to: 30
+      )
+
+    proj = base_proj(%{battlefield: [col1, col2, wolf1, wolf2, pillory]})
+
+    legal = [
+      :pass_priority,
+      {:cast_spell, 10, %{}},
+      {:cast_spell, 11, %{}},
+      {:activate_ability, 21, :anim},
+      {:activate_ability, 22, :anim}
+    ]
+
+    deduped = ActionDedup.dedup_legal_actions(legal, proj, fn act, _ -> inspect(act) end)
+    assert length(deduped) == 3
+
+    assert Enum.any?(deduped, fn {_act, api, _} ->
+             api =~ "Annul" and api =~ "2 copies in hand"
+           end)
+
+    assert Enum.any?(deduped, fn {_act, api, _} ->
+             api =~ "Celestial Colonnade" and api =~ "2 identical copies"
+           end)
+
+    # Enchanted Watchwolf stays distinct from unenchanted Watchwolf
+    deduped_wolves = ActionDedup.dedup_cards([wolf1, wolf2], proj)
+    assert length(deduped_wolves) == 2
+  end
+
+  test "CoordinatedDecision builds joint attack plans, evasion-filtered block plans, and coordinated Scry 2 plans" do
+    wk1 =
+      card(101, "White Knight", zone: :battlefield, types: [:creature], power: 2, toughness: 2)
+
+    wk2 =
+      card(102, "White Knight", zone: :battlefield, types: [:creature], power: 2, toughness: 2)
+
+    priest =
+      card(103, "Soltari Priest",
+        zone: :battlefield,
+        types: [:creature],
+        power: 2,
+        toughness: 1,
+        colors: [:white],
+        keywords: [:shadow, {:protection, "red"}]
+      )
+
+    rider =
+      card(201, "Tradewind Rider",
+        zone: :battlefield,
+        controller_id: "seat2",
+        types: [:creature],
+        power: 1,
+        toughness: 4,
+        colors: [:blue],
+        keywords: [:flying]
+      )
+
+    proj = base_proj(%{battlefield: [wk1, wk2, priest, rider]})
+
+    # 2 identical White Knights + 1 Soltari Priest = (2+1)*(1+1) = 6 unique attack squads!
+    {:joint, atk_plans} =
+      CoordinatedDecision.plan_attackers(proj, [101, 102, 103], [{:player, "seat2"}], fn _, _ ->
+        "Player seat2"
+      end)
+
+    assert length(atk_plans) == 6
+    assert Enum.any?(atk_plans, fn {map, _, _} -> map_size(map) == 3 end)
+
+    # Tradewind Rider (flying, no shadow) CANNOT block Soltari Priest (shadow) -> auto empty!
+    assert {:auto, %{}} == CoordinatedDecision.plan_blockers(proj, [201], [103])
+
+    # Tradewind Rider CAN block White Knight -> 2 joint plans (No blocks, Block WK)
+    {:joint, blk_plans} = CoordinatedDecision.plan_blockers(proj, [201], [101])
+    assert length(blk_plans) == 2
+
+    # Scry 2 with two distinct cards produces 5 coordinated ordered outcomes
+    c1 = card(301, "Mana Leak", zone: :library)
+    c2 = card(302, "Celestial Colonnade", zone: :library)
+
+    {:joint, scry_plans} =
+      CoordinatedDecision.plan_scry_or_surveil([c1, c2], proj, {:top, :bottom}, {"Top", "Bottom"})
+
+    assert length(scry_plans) == 5
+    assert Enum.any?(scry_plans, fn {res, _, _, _} -> res == %{top: [301, 302], bottom: []} end)
+    assert Enum.any?(scry_plans, fn {res, _, _, _} -> res == %{top: [302, 301], bottom: []} end)
+    assert Enum.any?(scry_plans, fn {res, _, _, _} -> res == %{top: [301], bottom: [302]} end)
+  end
+
+  test "DecisionClient routes previously-heuristic prompts (play_draw, pay_optional_cost, choose_buyback, choose_objects, pay_cost_objects, cleanup_discard, choose_hybrid) to the model API" do
+    http_fun = fn _endpoint, _headers, body ->
+      decoded = JSON.decode!(body)
+
+      answers =
+        Map.new(decoded["questions"], fn
+          {qkey, %{"type" => "noul"}} ->
+            {qkey, %{"noul" => 0.88}}
+
+          {qkey, %{"type" => "choice", "criteria" => criteria}} ->
+            needle =
+              case qkey do
+                "play_draw" -> "Play first"
+                "choose_obj" -> "Nevinyrral"
+                "sac_obj" -> "Ornithopter"
+                "discard" -> "Island"
+                "hybrid" -> "{R}{R}{G}{G}"
+                _ -> ""
+              end
+
+            {picked_key, _} =
+              Enum.find(criteria, fn {_k, desc} -> String.contains?(desc, needle) end) ||
+                hd(Map.to_list(criteria))
+
+            probs =
+              Map.new(criteria, fn {k, _} ->
+                {k, if(k == picked_key, do: 0.85, else: 0.05)}
+              end)
+
+            {qkey, %{"choice" => picked_key, "probabilities" => probs}}
+        end)
+
+      {:ok, {200, [], JSON.encode!(%{"answers" => answers, "usage" => %{"input_tokens" => 250}})}}
+    end
+
+    ctx = DecisionClient.new_ctx(backend: :gemini, api_key: "k", http_fun: http_fun)
+    proj = base_proj()
+
+    # 1. play_draw uses opts[:players]
+    {starter, t1, ctx} =
+      DecisionClient.answer_prompt(
+        proj,
+        %{
+          kind: :choose_starting_player,
+          message: "Play or draw?",
+          options: %{players: ["seat1", "seat2"]}
+        },
+        [],
+        ctx
+      )
+
+    assert starter == "seat1"
+    assert t1.fallback? == false
+
+    # 2. pay_optional_cost (shockland / Mana Leak)
+    {pay?, t2, ctx} =
+      DecisionClient.answer_prompt(
+        proj,
+        %{
+          kind: :pay_optional_cost,
+          message: "Pay 2 life for Temple Garden?",
+          options: %{cost_text: "Pay 2 life"}
+        },
+        [],
+        ctx
+      )
+
+    assert pay? == true
+    assert t2.fallback? == false
+
+    # 3. choose_buyback (Capsize)
+    {buyback?, t3, ctx} =
+      DecisionClient.answer_prompt(
+        proj,
+        %{
+          kind: :choose_buyback,
+          message: "Pay buyback for Capsize?",
+          options: %{buyback_cost_text: "{3}"}
+        },
+        [],
+        ctx
+      )
+
+    assert buyback? == true
+    assert t3.fallback? == false
+
+    # 4. choose_objects (Impulse with duplicate Islands + Disk)
+    disk = card(401, "Nevinyrral's Disk", zone: :library)
+    isl1 = card(402, "Island", zone: :library)
+    isl2 = card(403, "Island", zone: :library)
+
+    {picked_obj, t4, ctx} =
+      DecisionClient.answer_prompt(
+        proj,
+        %{
+          kind: :choose_objects,
+          message: "Choose 1 card to put into your hand.",
+          options: %{candidates: [isl1, isl2, disk], min: 1, max: 1}
+        },
+        [],
+        ctx
+      )
+
+    assert picked_obj == [401]
+    assert t4.fallback? == false
+    assert length(t4.options) == 2
+
+    # 5. pay_cost_objects (Atog sacrifice)
+    thopter = card(501, "Ornithopter", zone: :battlefield)
+    enforcer = card(502, "Myr Enforcer", zone: :battlefield)
+
+    {sac_ids, t5, ctx} =
+      DecisionClient.answer_prompt(
+        proj,
+        %{
+          kind: :pay_cost_objects,
+          message: "Sacrifice an artifact",
+          options: %{candidates: [enforcer, thopter], count: 1, cost_kind: :sacrifice}
+        },
+        [],
+        ctx
+      )
+
+    assert sac_ids == [501]
+    assert t5.fallback? == false
+
+    # 6. cleanup_discard reads opts[:hand]
+    h1 = card(601, "Island", zone: :hand, types: [:land])
+    h2 = card(602, "Baneslayer Angel", zone: :hand, types: [:creature])
+
+    {disc_ids, t6, ctx} =
+      DecisionClient.answer_prompt(
+        proj,
+        %{kind: :cleanup_discard, message: "Discard 1", options: %{hand: [h1, h2], count: 1}},
+        [],
+        ctx
+      )
+
+    assert disc_ids == [601]
+    assert t6.fallback? == false
+
+    # 7. choose_hybrid formats mana cost alternatives cleanly
+    {hyb, t7, _ctx} =
+      DecisionClient.answer_prompt(
+        proj,
+        %{
+          kind: :choose_hybrid,
+          message: "Choose hybrid cost",
+          options: %{alternatives: [%{R: 4}, %{R: 2, G: 2}]}
+        },
+        [],
+        ctx
+      )
+
+    assert hyb == %{R: 2, G: 2}
+    assert t7.fallback? == false
+
+    # 8. SmartPass silently handles bottom-of-library and graveyard ordering
+    assert {:ok, [1, 2]} ==
+             SmartPass.trivial_prompt_answer(%{
+               kind: :order_library_cards,
+               options: %{
+                 cards: [%{object_id: 1}, %{object_id: 2}],
+                 destination: :bottom_any_order
+               }
+             })
+
+    assert {:ok, [1, 2]} ==
+             SmartPass.trivial_prompt_answer(%{
+               kind: :order_graveyard_cards,
+               options: %{cards: [%{object_id: 1}, %{object_id: 2}]}
+             })
+  end
+
+  test "ActionDedup.prune_redundant_actions prunes already-animated and already-stacking manland animations" do
+    animate_ab = %{
+      id: {:line, 2},
+      text:
+        "{1}: Blinkmoth Nexus becomes a 2/3 test artifact creature with flying this turn. It's still a land."
+    }
+
+    pump_ab = %{
+      id: {:line, 3},
+      text: "{1}, {T}: Target allied construct gets +2/+3 this turn."
+    }
+
+    ravine_ab = %{
+      id: {:line, 2},
+      text:
+        "{2}{R}{G}: Until end of turn, Raging Ravine becomes a 3/3 red and green Elemental creature with \"Whenever this creature attacks, put a test marker on it.\""
+    }
+
+    # Case 1: Already a creature -> prune animate, keep targeted pump
+    animated_nexus =
+      card(701, "Blinkmoth Nexus",
+        zone: :battlefield,
+        types: [:land, :artifact, :creature],
+        power: 1,
+        toughness: 1,
+        abilities: [animate_ab, pump_ab]
+      )
+
+    proj_animated = base_proj(%{battlefield: [animated_nexus]})
+
+    legal_1 = [
+      :pass_priority,
+      {:activate_ability, 701, {:line, 2}},
+      {:activate_ability, 701, {:line, 3}}
+    ]
+
+    assert ActionDedup.prune_redundant_actions(legal_1, proj_animated) == [
+             :pass_priority,
+             {:activate_ability, 701, {:line, 3}}
+           ]
+
+    # Case 2: Not yet a creature, but animate ability already on the stack -> prune & SmartPass auto-passes
+    land_nexus =
+      card(702, "Blinkmoth Nexus",
+        zone: :battlefield,
+        types: [:land],
+        abilities: [animate_ab, pump_ab]
+      )
+
+    stack_anim = %{
+      object_id: 999,
+      name: "Blinkmoth Nexus",
+      controller_id: "seat1",
+      stack_info: %{
+        kind: :activated,
+        source: %{object_id: 702, name: "Blinkmoth Nexus"},
+        ability_id: {:line, 2},
+        rules_text: animate_ab.text
+      }
+    }
+
+    proj_stacking = base_proj(%{battlefield: [land_nexus], stack: [stack_anim]})
+    legal_2 = [:pass_priority, {:activate_ability, 702, {:line, 2}}]
+
+    assert ActionDedup.prune_redundant_actions(legal_2, proj_stacking) == [:pass_priority]
+    assert SmartPass.auto_pass?(proj_stacking, "seat1", legal_2, true) == true
+
+    # Case 3: Multi-trigger manland ("whenever") is preserved even when already animated
+    animated_ravine =
+      card(703, "Raging Ravine",
+        zone: :battlefield,
+        types: [:land, :creature],
+        power: 3,
+        toughness: 3,
+        abilities: [ravine_ab]
+      )
+
+    proj_ravine = base_proj(%{battlefield: [animated_ravine]})
+    legal_3 = [:pass_priority, {:activate_ability, 703, {:line, 2}}]
+    assert ActionDedup.prune_redundant_actions(legal_3, proj_ravine) == legal_3
+  end
+
+  test "ActionDedup prunes redundant single-creature re-equip and unpayable unsure casts while preserving Affinity/Morph" do
+    equip_ab = %{id: {:line, 1}, text: "Equip {2}"}
+
+    jitte =
+      card(801, "Umezawa's Jitte",
+        zone: :battlefield,
+        types: [:artifact],
+        subtypes: ["Equipment"],
+        attached_to: 802,
+        abilities: [equip_ab]
+      )
+
+    kami =
+      card(802, "Kami of Ancient Law",
+        zone: :battlefield,
+        types: [:creature],
+        power: 2,
+        toughness: 2
+      )
+
+    bob =
+      card(803, "Dark Confidant", zone: :battlefield, types: [:creature], power: 2, toughness: 1)
+
+    # Only 1 creature (already equipped) -> prune Equip
+    proj_one = base_proj(%{battlefield: [jitte, kami]})
+
+    assert ActionDedup.prune_redundant_actions(
+             [:pass_priority, {:activate_ability, 801, {:line, 1}}],
+             proj_one
+           ) ==
+             [:pass_priority]
+
+    # 2 creatures -> keep Equip so equipment can move
+    proj_two = base_proj(%{battlefield: [jitte, kami, bob]})
+
+    assert ActionDedup.prune_redundant_actions(
+             [:pass_priority, {:activate_ability, 801, {:line, 1}}],
+             proj_two
+           ) ==
+             [:pass_priority, {:activate_ability, 801, {:line, 1}}]
+
+    # Unpayable unsure casts pruned, Affinity & Morph preserved (base_proj has 2 untapped lands)
+    vengeance =
+      card(901, "Akroma's Vengeance",
+        zone: :hand,
+        types: [:sorcery],
+        mana_cost: %{generic: 4, W: 2}
+      )
+
+    solifuge =
+      card(902, "Giant Solifuge",
+        zone: :hand,
+        types: [:creature],
+        mana_cost: %{{:hybrid, :R, :G} => 2, generic: 2}
+      )
+
+    enforcer =
+      card(903, "Myr Enforcer",
+        zone: :hand,
+        types: [:artifact, :creature],
+        mana_cost: %{generic: 7},
+        keywords: [:affinity]
+      )
+
+    angel =
+      card(904, "Exalted Angel", zone: :hand, types: [:creature], mana_cost: %{generic: 4, W: 2})
+
+    proj_hand =
+      put_in(base_proj(), [:players, "seat1", :hand], [vengeance, solifuge, enforcer, angel])
+
+    unsure = [
+      {:cast_spell, 901, %{}},
+      {:cast_spell, 902, %{}},
+      {:cast_spell, 903, %{}},
+      {:cast_spell, 904, %{using: :morph}}
+    ]
+
+    legal = [:pass_priority | unsure]
+
+    assert ActionDedup.prune_unpayable_unsure(legal, unsure, proj_hand, "seat1") == [
+             :pass_priority,
+             {:cast_spell, 903, %{}},
+             {:cast_spell, 904, %{using: :morph}}
+           ]
+  end
+
+  test "DecisionClient handles free Cascade casts, Jace Brainstorm put-backs, double-X caps, clean Pay labels, and summoning-sick Legend rule" do
+    test_pid = self()
+
+    http_fun = fn _endpoint, _headers, body ->
+      decoded = JSON.decode!(body)
+      send(test_pid, {:prompt_payload, decoded})
+
+      answers =
+        Map.new(decoded["questions"], fn
+          {qkey, %{"type" => "noul"}} ->
+            {qkey, %{"noul" => 0.85}}
+
+          {qkey, %{"type" => "score"}} ->
+            {qkey, %{"score" => 3.0}}
+
+          {qkey, %{"type" => "choice", "criteria" => criteria}} ->
+            {picked_key, _} =
+              Enum.find(criteria, fn {_k, desc} -> String.contains?(desc, "FOR FREE") end) ||
+                hd(Map.to_list(criteria))
+
+            probs =
+              Map.new(criteria, fn {k, _} -> {k, if(k == picked_key, do: 0.9, else: 0.1)} end)
+
+            {qkey, %{"choice" => picked_key, "probabilities" => probs}}
+        end)
+
+      {:ok, {200, [], JSON.encode!(%{"answers" => answers, "usage" => %{"input_tokens" => 200}})}}
+    end
+
+    ctx = DecisionClient.new_ctx(backend: :gemini, api_key: "k", http_fun: http_fun)
+
+    # 1. Cascade free cast (without_paying?: true) marks FOR FREE and strips {B}{R}{G} cost
+    thrinax =
+      card(501, "Sprouting Thrinax",
+        zone: :exile,
+        types: [:creature],
+        mana_cost: %{B: 1, R: 1, G: 1},
+        power: 3,
+        toughness: 3
+      )
+
+    {{:cast, 501}, cascade_trace, ctx} =
+      DecisionClient.answer_prompt(
+        base_proj(),
+        %{
+          kind: :choose_cast_from_exile,
+          message: "Choose an exiled card to cast or finish.",
+          options: %{cards: [thrinax], without_paying?: true}
+        },
+        [],
+        ctx
+      )
+
+    assert cascade_trace.headline == "Cast Sprouting Thrinax (free)"
+    assert_received {:prompt_payload, cascade_payload}
+    exile_q = cascade_payload["questions"]["exile_cast"]
+    assert exile_q["instructions"] =~ "FOR FREE"
+
+    assert Enum.any?(
+             Map.values(exile_q["criteria"]),
+             &(&1 =~ "FOR FREE" and not (&1 =~ "{B}{R}{G}"))
+           )
+
+    # 2. Jace Brainstorm put-back explains cards LEAVE your hand and uses "Put back" verb
+    h1 = card(510, "Plains", zone: :hand, types: [:land])
+    h2 = card(511, "Jace, the Mind Sculptor", zone: :hand, types: [:planeswalker])
+    h3 = card(512, "Baneslayer Angel", zone: :hand, types: [:creature])
+
+    {_ids, bs_trace, ctx} =
+      DecisionClient.answer_prompt(
+        base_proj(),
+        %{
+          kind: :choose_objects,
+          message:
+            "Gemini Decision: Choose 2 cards to put on top of your library, top card first.",
+          options: %{candidates: [h1, h2, h3], min: 2, max: 2}
+        },
+        [],
+        ctx
+      )
+
+    assert bs_trace.headline =~ "Put back "
+    assert_received {:prompt_payload, bs_payload}
+    assert bs_payload["questions"]["c_510"]["instructions"] =~ "LEAVE your hand"
+
+    # 3. Decree of Justice {X}{X}{2}{W}{W} with 6 lands caps X at 1 (never offers unaffordable X = 2..6)
+    decree =
+      card(520, "Decree of Justice",
+        zone: :stack,
+        types: [:sorcery],
+        mana_cost: %{X: 2, generic: 2, W: 2}
+      )
+
+    six_lands =
+      for i <- 1..6 do
+        card(600 + i, "Plains",
+          zone: :battlefield,
+          types: [:land],
+          subtypes: ["Plains"],
+          supertypes: [:basic]
+        )
+      end
+
+    proj_6 = base_proj(%{battlefield: six_lands, stack: [decree]})
+
+    {_x, _x_trace, ctx} =
+      DecisionClient.answer_prompt(
+        proj_6,
+        %{
+          kind: :choose_x,
+          message: "Choose value for X for Decree of Justice.",
+          options: %{source_object_id: 520, source_name: "Decree of Justice", min: 0}
+        },
+        [],
+        ctx
+      )
+
+    assert_received {:prompt_payload, x_payload}
+
+    assert Map.values(x_payload["questions"]["x_val"]["criteria"]) |> Enum.sort() == [
+             "X = 0",
+             "X = 1"
+           ]
+
+    # 4. Shockland pay_optional_cost avoids "Pay Pay 2 life"
+    {true, shock_trace, ctx} =
+      DecisionClient.answer_prompt(
+        base_proj(),
+        %{kind: :pay_optional_cost, message: "Pay 2 life?", options: %{cost_text: "Pay 2 life"}},
+        [],
+        ctx
+      )
+
+    assert shock_trace.headline == "Pay 2 life"
+    assert_received {:prompt_payload, _}
+
+    # 5. Legend rule shows summoning sickness on battlefield copies & auto-keeps identical copies
+    iso_ready =
+      card(701, "Isamaru, Hound of Konda",
+        zone: :battlefield,
+        types: [:creature],
+        power: 2,
+        toughness: 2,
+        summoning_sick?: false
+      )
+
+    iso_sick =
+      card(702, "Isamaru, Hound of Konda",
+        zone: :battlefield,
+        types: [:creature],
+        power: 2,
+        toughness: 2,
+        summoning_sick?: true
+      )
+
+    proj_leg = base_proj(%{battlefield: [iso_ready, iso_sick]})
+
+    {_kept, _leg_trace, ctx} =
+      DecisionClient.answer_prompt(
+        proj_leg,
+        %{kind: :legend_rule, message: "Keep one", options: %{candidates: [iso_ready, iso_sick]}},
+        [],
+        ctx
+      )
+
+    assert_received {:prompt_payload, leg_payload}
+    assert Enum.any?(Map.values(leg_payload["questions"]["legend"]["criteria"]), &(&1 =~ "sick"))
+
+    # Identical copies skip API call cleanly
+    iso_dup =
+      card(703, "Isamaru, Hound of Konda",
+        zone: :battlefield,
+        types: [:creature],
+        power: 2,
+        toughness: 2,
+        summoning_sick?: false
+      )
+
+    proj_dup = base_proj(%{battlefield: [iso_ready, iso_dup]})
+
+    {701, nil, _ctx} =
+      DecisionClient.answer_prompt(
+        proj_dup,
+        %{kind: :legend_rule, message: "Keep one", options: %{candidates: [iso_ready, iso_dup]}},
+        [],
+        ctx
+      )
+  end
+
+  test "ModelContext and ActionDedup flag sacrifice mana, painland lethal damage, clean combat targets, and Convoke/Delve bounds" do
+    # 1. Sacrifice-for-mana (Skirk Prospector) excluded from regular untapped mana + cast warning
+    tapped_mtn =
+      card(801, "Mountain",
+        zone: :battlefield,
+        types: [:land],
+        supertypes: [:basic],
+        subtypes: ["Mountain"],
+        tapped?: true,
+        abilities: [%{id: 1, text: "{T}: Add {R}."}]
+      )
+
+    prospector_bf =
+      card(802, "Skirk Prospector",
+        zone: :battlefield,
+        types: [:creature],
+        power: 1,
+        toughness: 1,
+        abilities: [%{id: 1, text: "Sacrifice a test creature: Add {R}."}]
+      )
+
+    prospector_hand =
+      card(803, "Skirk Prospector",
+        zone: :hand,
+        types: [:creature],
+        mana_cost: %{R: 1}
+      )
+
+    proj_sac =
+      base_proj(%{battlefield: [tapped_mtn, prospector_bf]})
+      |> put_in([:players, "seat1", :hand], [prospector_hand])
+
+    assert ModelContext.format_untapped_mana(proj_sac, "seat1") ==
+             "0 (+ sacrifice mana: R via Skirk Prospector)"
+
+    [{_act, sac_api, _pretty}] =
+      ActionDedup.dedup_legal_actions([{:cast_spell, 803, %{}}], proj_sac, fn _, _ -> "Cast" end)
+
+    assert sac_api =~ "[requires sacrificing a mana source]"
+
+    # 2. Painlands tagged with * (=1 life) and lethal warning at 2 life
+    caves1 =
+      card(810, "Caves of Koilos",
+        zone: :battlefield,
+        types: [:land],
+        abilities: [
+          %{id: 1, text: "{T}: Add {C}."},
+          %{id: 2, text: "{T}: Add {W} / {B}. Caves of Koilos deals 1 damage to you."}
+        ]
+      )
+
+    caves2 = %{caves1 | object_id: 811}
+
+    hand_of_honor =
+      card(812, "Hand of Honor", zone: :hand, types: [:creature], mana_cost: %{W: 2})
+
+    proj_pain =
+      base_proj(%{battlefield: [caves1, caves2]})
+      |> put_in([:players, "seat1", :life], 2)
+      |> put_in([:players, "seat1", :hand], [hand_of_honor])
+
+    assert ModelContext.format_untapped_mana(proj_pain, "seat1") ==
+             "2 (2x[W*/B*/C], *=1 life)"
+
+    [{_act, pain_api, _pretty}] =
+      ActionDedup.dedup_legal_actions([{:cast_spell, 812, %{}}], proj_pain, fn _, _ -> "Cast" end)
+
+    assert pain_api =~ "WARNING: requires 2 painland life — LETHAL at 2 life!"
+
+    # 3. COMBAT formats %{kind: :player, player_id: ...} cleanly instead of inspect/1
+    attacker =
+      card(820, "Goblin Bushwhacker",
+        controller_id: "seat2",
+        zone: :battlefield,
+        types: [:creature],
+        power: 2,
+        toughness: 2,
+        tapped?: true
+      )
+
+    proj_combat =
+      base_proj(%{
+        battlefield: [attacker],
+        combat: %{
+          attackers: [
+            %{
+              attacker_id: 820,
+              defending: %{kind: :player, player_id: "seat1"},
+              blockers: []
+            }
+          ]
+        }
+      })
+
+    combat_view = ModelContext.format_view(proj_combat, %{}, [])
+    assert combat_view =~ "Goblin Bushwhacker 2/2 -> seat1 (YOU) (unblocked)"
+    refute combat_view =~ "%{kind:"
+
+    # 4. Convoke & Delve affordability pruning in ActionDedup
+    stoke =
+      card(830, "Stoke the Flames",
+        zone: :hand,
+        types: [:instant],
+        mana_cost: %{generic: 2, R: 2},
+        keywords: [:convoke]
+      )
+
+    dig =
+      card(831, "Dig Through Time",
+        zone: :hand,
+        types: [:instant],
+        mana_cost: %{generic: 6, U: 2},
+        keywords: [:delve]
+      )
+
+    proj_cd =
+      base_proj()
+      |> put_in([:players, "seat1", :hand], [stoke, dig])
+      |> put_in([:players, "seat1", :graveyard], [])
+
+    # base_proj has 2 untapped lands, 0 creatures, 0 gy -> both Stoke (4 > 2+0) and Dig (8 > 2+0) pruned
+    unsure = [{:cast_spell, 830, %{}}, {:cast_spell, 831, %{}}]
+
+    assert ActionDedup.prune_unpayable_unsure([:pass_priority | unsure], unsure, proj_cd, "seat1") ==
+             [:pass_priority]
+  end
+end

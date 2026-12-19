@@ -1,0 +1,247 @@
+defmodule PremeAgents.Replay.Codec do
+  @moduledoc """
+  Lossless, human-inspectable JSON (+ gzip) codec for PREME TV replay files.
+
+  Standard JSON maps directly to string-keyed maps, lists, numbers, booleans,
+  and `nil`. Elixir-specific terms that appear inside `Preme.Projection` and
+  `Preme.Events` are tagged compactly so `zcat replay.json.gz | jq .` remains
+  readable while round-tripping losslessly into the exact maps, atoms, tuples,
+  and integer-keyed maps expected by `Motion.Cues`, `GameLog`, and
+  `BoardComponents`:
+
+    * Atoms -> `%{"$a" => "precombat_main"}`
+    * Tuples -> `%{"$t" => [...]}`
+    * Atom-keyed maps -> `%{"$ak" => true, "turn_number" => 1, ...}`
+    * Mixed / non-string-keyed maps -> `%{"$pairs" => [[k, v], ...]}`
+  """
+
+  # Reference standard engine/UI atoms so `String.to_existing_atom/1` always
+  # resolves them even on a cold BEAM before a game has run.
+  @known_atoms [
+    :W,
+    :U,
+    :B,
+    :R,
+    :G,
+    :C,
+    :generic,
+    :jev,
+    :gemini,
+    :heuristic,
+    :live,
+    :mixed,
+    :demo,
+    :preset,
+    :classic,
+    :custom,
+    :in_progress,
+    :finished,
+    :pregame,
+    :beginning,
+    :precombat_main,
+    :combat,
+    :postcombat_main,
+    :ending,
+    :untap,
+    :upkeep,
+    :draw,
+    :beginning_of_combat,
+    :declare_attackers,
+    :declare_blockers,
+    :first_strike_damage,
+    :combat_damage,
+    :end_of_combat,
+    :end_step,
+    :cleanup,
+    :hand,
+    :library,
+    :battlefield,
+    :graveyard,
+    :stack,
+    :exile,
+    :command,
+    :probability,
+    :yes_no,
+    :score,
+    :priority,
+    :mulligan,
+    :mulligan_bottom,
+    :play_draw,
+    :attackers,
+    :blockers,
+    :targets,
+    :modes,
+    :confirm_may,
+    :kicker,
+    :scry,
+    :surveil,
+    :choose_cards,
+    :choose_color,
+    :choose_option,
+    :creature,
+    :land,
+    :instant,
+    :sorcery,
+    :artifact,
+    :enchantment,
+    :planeswalker,
+    :basic,
+    :legendary,
+    :snow,
+    :win,
+    :draw,
+    :player,
+    :object,
+    :stack_object,
+    :spell,
+    :ability,
+    :triggered,
+    :activated,
+    :turn_started,
+    :step_changed,
+    :phase_changed,
+    :move_zone,
+    :cast_spell,
+    :resolve_spell,
+    :resolve_ability,
+    :counter_stack_object,
+    :activate_ability,
+    :trigger_queued,
+    :play_land,
+    :draw_card,
+    :damage_dealt,
+    :life_changed,
+    :tap_permanent,
+    :untap_permanent,
+    :mana_added,
+    :mana_spent,
+    :attackers_declared,
+    :blockers_declared,
+    :counters_changed,
+    :token_created,
+    :mulligan_taken,
+    :opening_hand_kept,
+    :game_ended,
+    :commentary,
+    :speaker,
+    :role,
+    :voice,
+    :pbp,
+    :color,
+    :intro,
+    :play,
+    :swing,
+    :lethal,
+    :wrap,
+    :prompt_requests,
+    :field,
+    :observation,
+    :questions,
+    :label
+  ]
+
+  @doc false
+  def known_atoms, do: @known_atoms
+
+  @spec encode_gzip!(term()) :: binary()
+  def encode_gzip!(term) do
+    term
+    |> encode_term()
+    |> JSON.encode!()
+    |> :zlib.gzip()
+  end
+
+  @spec decode_gzip(binary()) :: {:ok, term()} | {:error, term()}
+  def decode_gzip(binary) when is_binary(binary) do
+    with {:ok, json} <- safe_gunzip(binary),
+         {:ok, raw} <- JSON.decode(json) do
+      {:ok, decode_term(raw)}
+    end
+  rescue
+    e -> {:error, {:decode_failed, Exception.message(e)}}
+  end
+
+  @spec encode_term(term()) :: term()
+  def encode_term(nil), do: nil
+  def encode_term(v) when is_boolean(v), do: v
+  def encode_term(v) when is_number(v), do: v
+  def encode_term(v) when is_binary(v), do: v
+  def encode_term(v) when is_atom(v), do: %{"$a" => Atom.to_string(v)}
+
+  def encode_term(v) when is_list(v) do
+    Enum.map(v, &encode_term/1)
+  end
+
+  def encode_term(v) when is_tuple(v) do
+    %{"$t" => v |> Tuple.to_list() |> Enum.map(&encode_term/1)}
+  end
+
+  def encode_term(%_{} = struct) do
+    struct |> Map.from_struct() |> encode_term()
+  end
+
+  def encode_term(map) when is_map(map) do
+    keys = Map.keys(map)
+
+    cond do
+      keys == [] ->
+        %{}
+
+      Enum.all?(keys, &is_atom/1) ->
+        map
+        |> Map.new(fn {k, v} -> {Atom.to_string(k), encode_term(v)} end)
+        |> Map.put("$ak", true)
+
+      Enum.all?(keys, &is_binary/1) and not reserved_tag_map?(map) ->
+        Map.new(map, fn {k, v} -> {k, encode_term(v)} end)
+
+      true ->
+        pairs = Enum.map(map, fn {k, v} -> [encode_term(k), encode_term(v)] end)
+        %{"$pairs" => pairs}
+    end
+  end
+
+  @spec decode_term(term()) :: term()
+  def decode_term(%{"$a" => name}) when is_binary(name), do: decode_atom(name)
+
+  def decode_term(%{"$t" => items}) when is_list(items) do
+    items |> Enum.map(&decode_term/1) |> List.to_tuple()
+  end
+
+  def decode_term(%{"$pairs" => pairs}) when is_list(pairs) do
+    Map.new(pairs, fn [k, v] -> {decode_term(k), decode_term(v)} end)
+  end
+
+  def decode_term(%{"$ak" => true} = map) do
+    map
+    |> Map.delete("$ak")
+    |> Map.new(fn {k, v} -> {decode_atom(k), decode_term(v)} end)
+  end
+
+  def decode_term(map) when is_map(map) do
+    Map.new(map, fn {k, v} -> {k, decode_term(v)} end)
+  end
+
+  def decode_term(list) when is_list(list) do
+    Enum.map(list, &decode_term/1)
+  end
+
+  def decode_term(other), do: other
+
+  defp reserved_tag_map?(map) do
+    Map.has_key?(map, "$a") or Map.has_key?(map, "$t") or
+      Map.has_key?(map, "$ak") or Map.has_key?(map, "$pairs")
+  end
+
+  defp decode_atom(name) do
+    String.to_existing_atom(name)
+  rescue
+    ArgumentError -> String.to_atom(name)
+  end
+
+  defp safe_gunzip(binary) do
+    {:ok, :zlib.gunzip(binary)}
+  rescue
+    e -> {:error, {:gunzip_failed, Exception.message(e)}}
+  end
+end

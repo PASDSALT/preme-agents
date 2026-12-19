@@ -1,0 +1,551 @@
+defmodule PremeAgents.CoordinatedDecision do
+  @moduledoc """
+  Coordinates multi-part Magic decisions that previously suffered from
+  independent parallel evaluation:
+
+    * **Declare Attackers** — enumerates unique symmetric attack squads in one
+      joint `choice` call when combinations `<= 16`, or falls back to
+      sequentially conditioned per-creature choices on huge boards.
+    * **Declare Blockers** — filters illegal evasion/protection blocks (shadow,
+      flying/reach, color protection), enumerates unique joint blocking plans in
+      one `choice` call when combinations `<= 16`, or falls back to sequentially
+      conditioned blockers on huge boards.
+    * **Scry / Surveil (2–3 cards)** — enumerates all unique coordinated
+      top/bottom (or top/graveyard) ordered plans in a single `choice` call.
+    * **Top-of-Library Ordering (2–3 cards)** — enumerates exact top-to-bottom
+      permutations in a single `choice` call.
+  """
+
+  alias Preme.Playtest.StateFormatter
+  alias PremeAgents.ActionDedup
+
+  @max_joint_options 16
+
+  @color_map %{
+    "white" => :white,
+    "blue" => :blue,
+    "black" => :black,
+    "red" => :red,
+    "green" => :green
+  }
+
+  # --- Coordinated Attackers ---
+
+  @doc """
+  Plans an attacker declaration for `candidates` and `valid_targets`.
+
+  Returns:
+    * `{:joint, items}` where each item is `{assignments_map, api_desc, pretty_desc}`
+    * `{:sequential, ordered_candidates}` when unique squads exceed `#{@max_joint_options}`
+      or multiple attack targets exist.
+  """
+  @spec plan_attackers(map(), [integer()], [term()], (term(), map() -> String.t())) ::
+          {:joint, [{map(), String.t(), String.t()}]} | {:sequential, [integer()]}
+  def plan_attackers(proj, candidates, [only_target], target_desc_fun) do
+    by_id = StateFormatter.index_objects(proj)
+    attached = ActionDedup.attachments_by_host(proj)
+    groups = group_symmetric_ids(candidates, by_id, attached)
+    total_combos = Enum.reduce(groups, 1, fn ids, acc -> acc * (length(ids) + 1) end)
+
+    if total_combos <= @max_joint_options do
+      target_desc = target_desc_fun.(only_target, proj)
+      all_count = length(candidates)
+
+      items =
+        groups
+        |> cartesian_counts()
+        |> Enum.map(fn chosen_ids ->
+          assignments = Map.new(chosen_ids, &{&1, only_target})
+          {api, pretty} = format_attack_plan(chosen_ids, all_count, target_desc, by_id)
+          {assignments, api, pretty}
+        end)
+
+      {:joint, items}
+    else
+      {:sequential, sort_creatures_strongest_first(candidates, by_id)}
+    end
+  end
+
+  def plan_attackers(proj, candidates, _valid_targets, _target_desc_fun) do
+    by_id = StateFormatter.index_objects(proj)
+    {:sequential, sort_creatures_strongest_first(candidates, by_id)}
+  end
+
+  defp format_attack_plan([], _all_count, _target_desc, _by_id) do
+    {"Do not attack (hold all creatures back to block)", "Hold back all"}
+  end
+
+  defp format_attack_plan(chosen_ids, all_count, target_desc, by_id) do
+    objs = Enum.map(chosen_ids, &{&1, Map.get(by_id, &1)})
+    total_power = Enum.reduce(objs, 0, fn {_id, o}, acc -> acc + creature_power(o) end)
+
+    api_names =
+      Enum.map_join(objs, ", ", fn {id, o} -> StateFormatter.short_obj_label(o, id) end)
+
+    pretty_names = format_compact_names(objs)
+
+    api =
+      "Attack #{target_desc} with #{api_names} (#{total_power} total power)"
+
+    pretty =
+      cond do
+        length(chosen_ids) == all_count and all_count > 1 ->
+          "Attack all #{all_count} (#{total_power} power)"
+
+        length(chosen_ids) == 1 ->
+          "Attack with #{pretty_names}"
+
+        true ->
+          "Attack: #{pretty_names} (#{total_power} power)"
+      end
+
+    {api, pretty}
+  end
+
+  # --- Coordinated Blockers ---
+
+  @doc """
+  Plans a blocker declaration for `candidates` facing `attackers`.
+
+  Filters illegal evasion/protection blocks first, then returns:
+    * `{:auto, %{}}` when no candidate can legally block any attacker
+    * `{:joint, items}` where each item is `{assignments_map, api_desc, pretty_desc}`
+    * `{:sequential, blocker_legal_pairs}` when unique joint plans exceed `#{@max_joint_options}`
+  """
+  @spec plan_blockers(map(), [integer()], [integer()]) ::
+          {:auto, map()}
+          | {:joint, [{map(), String.t(), String.t()}]}
+          | {:sequential, [{integer(), [integer()]}]}
+  def plan_blockers(proj, candidates, attackers) do
+    by_id = StateFormatter.index_objects(proj)
+    attached = ActionDedup.attachments_by_host(proj)
+
+    legal_pairs =
+      candidates
+      |> Enum.map(fn bid ->
+        b_obj = Map.get(by_id, bid)
+
+        legal_atks =
+          Enum.filter(attackers, fn aid ->
+            legal_block?(b_obj, Map.get(by_id, aid))
+          end)
+
+        {bid, legal_atks}
+      end)
+      |> Enum.reject(fn {_bid, atks} -> atks == [] end)
+
+    if legal_pairs == [] do
+      {:auto, %{}}
+    else
+      build_blocker_strategy(legal_pairs, attackers, by_id, attached)
+    end
+  end
+
+  defp build_blocker_strategy(legal_pairs, attackers, by_id, attached) do
+    legal_by_bid = Map.new(legal_pairs)
+    eligible_bids = Enum.map(legal_pairs, &elem(&1, 0))
+    groups = group_symmetric_blockers(eligible_bids, legal_by_bid, by_id, attached)
+    total_combos = count_blocker_combos(groups, legal_by_bid)
+
+    if total_combos <= @max_joint_options do
+      items =
+        groups
+        |> enumerate_blocker_assignments(legal_by_bid)
+        |> Enum.map(fn assignments ->
+          {api, pretty} = format_block_plan(assignments, attackers, by_id)
+          {assignments, api, pretty}
+        end)
+
+      {:joint, items}
+    else
+      ordered =
+        legal_pairs
+        |> Enum.sort_by(fn {bid, _} -> -creature_stat_rank(Map.get(by_id, bid)) end)
+
+      {:sequential, ordered}
+    end
+  end
+
+  defp group_symmetric_blockers(bids, legal_by_bid, by_id, attached) do
+    {map, order_rev} =
+      Enum.reduce(bids, {%{}, []}, fn bid, {acc, order} ->
+        key =
+          {ActionDedup.object_equivalence_key(Map.get(by_id, bid), bid, attached),
+           Map.fetch!(legal_by_bid, bid)}
+
+        if Map.has_key?(acc, key) do
+          {Map.update!(acc, key, &(&1 ++ [bid])), order}
+        else
+          {Map.put(acc, key, [bid]), [key | order]}
+        end
+      end)
+
+    order_rev |> Enum.reverse() |> Enum.map(&Map.fetch!(map, &1))
+  end
+
+  defp count_blocker_combos(groups, legal_by_bid) do
+    Enum.reduce(groups, 1, fn [first | _] = group, acc ->
+      k = length(group)
+      m = length(Map.fetch!(legal_by_bid, first)) + 1
+      acc * combinations_with_replacement_count(m, k)
+    end)
+  end
+
+  defp combinations_with_replacement_count(m, k), do: binomial(m + k - 1, k)
+
+  defp binomial(_n, 0), do: 1
+  defp binomial(n, k) when k > n, do: 0
+
+  defp binomial(n, k) do
+    k = min(k, n - k)
+    Enum.reduce(1..k, 1, fn i, acc -> div(acc * (n - k + i), i) end)
+  end
+
+  defp enumerate_blocker_assignments(groups, legal_by_bid) do
+    Enum.reduce(groups, [%{}], fn [first | _] = group, acc_plans ->
+      choices = [nil | Map.fetch!(legal_by_bid, first)]
+      group_multisets = multiset_choices(choices, length(group))
+
+      for plan <- acc_plans, chosen_targets <- group_multisets do
+        apply_group_blocks(plan, group, chosen_targets)
+      end
+    end)
+  end
+
+  defp apply_group_blocks(plan, group, chosen_targets) do
+    group
+    |> Enum.zip(chosen_targets)
+    |> Enum.reduce(plan, fn
+      {_bid, nil}, p -> p
+      {bid, aid}, p -> Map.put(p, bid, [aid])
+    end)
+  end
+
+  defp multiset_choices(_choices, 0), do: [[]]
+  defp multiset_choices([], _k), do: []
+
+  defp multiset_choices([head | tail] = choices, k) do
+    with_head = for rest <- multiset_choices(choices, k - 1), do: [head | rest]
+    without_head = multiset_choices(tail, k)
+    with_head ++ without_head
+  end
+
+  defp format_block_plan(assignments, attackers, by_id) when map_size(assignments) == 0 do
+    dmg = Enum.reduce(attackers, 0, fn aid, acc -> acc + creature_power(Map.get(by_id, aid)) end)
+    {"Do not block any attacker (take #{dmg} combat damage)", "No blocks (take #{dmg})"}
+  end
+
+  defp format_block_plan(assignments, attackers, by_id) do
+    by_atk =
+      Enum.reduce(assignments, %{}, fn {bid, [aid]}, acc ->
+        Map.update(acc, aid, [bid], &(&1 ++ [bid]))
+      end)
+
+    blocked_parts =
+      attackers
+      |> Enum.filter(&Map.has_key?(by_atk, &1))
+      |> Enum.map(fn aid ->
+        bids = Map.fetch!(by_atk, aid)
+        a_api = StateFormatter.short_obj_label(Map.get(by_id, aid), aid)
+        a_short = short_creature_name(Map.get(by_id, aid), aid)
+
+        b_api =
+          Enum.map_join(bids, " + ", &StateFormatter.short_obj_label(Map.get(by_id, &1), &1))
+
+        b_short = Enum.map_join(bids, " + ", &short_creature_name(Map.get(by_id, &1), &1))
+        tag = if length(bids) > 1, do: " [double-block]", else: ""
+        {"#{b_api} blocks #{a_api}#{tag}", "#{b_short} → #{a_short}"}
+      end)
+
+    unblocked_dmg =
+      attackers
+      |> Enum.reject(&Map.has_key?(by_atk, &1))
+      |> Enum.reduce(0, fn aid, acc -> acc + creature_power(Map.get(by_id, aid)) end)
+
+    api_blocks = Enum.map_join(blocked_parts, "; ", &elem(&1, 0))
+    pretty_blocks = Enum.map_join(blocked_parts, ", ", &elem(&1, 1))
+
+    rem_note =
+      if unblocked_dmg > 0, do: " (take #{unblocked_dmg} unblocked)", else: " (0 unblocked)"
+
+    {api_blocks <> rem_note, pretty_blocks}
+  end
+
+  @doc """
+  Returns `true` if `blocker` can legally block `attacker` under core evasion
+  and color/subtype protection rules.
+  """
+  @spec legal_block?(map() | nil, map() | nil) :: boolean()
+  def legal_block?(nil, _attacker), do: true
+  def legal_block?(_blocker, nil), do: true
+
+  def legal_block?(blocker, attacker) do
+    b_kws = Map.get(blocker, :keywords, [])
+    a_kws = Map.get(attacker, :keywords, [])
+
+    shadow_ok?(b_kws, a_kws) and
+      flying_ok?(b_kws, a_kws) and
+      not protected_from_blocker?(blocker, a_kws)
+  end
+
+  defp shadow_ok?(b_kws, a_kws) do
+    :shadow in b_kws == :shadow in a_kws
+  end
+
+  defp flying_ok?(b_kws, a_kws) do
+    if :flying in a_kws do
+      :flying in b_kws or :reach in b_kws
+    else
+      true
+    end
+  end
+
+  defp protected_from_blocker?(blocker, a_kws) do
+    b_colors = Map.get(blocker, :colors, [])
+    b_subtypes = Map.get(blocker, :subtypes, [])
+
+    Enum.any?(a_kws, fn
+      {:protection, qual} when is_binary(qual) ->
+        down = String.downcase(qual)
+
+        case Map.fetch(@color_map, down) do
+          {:ok, color_atom} -> color_atom in b_colors
+          :error -> Enum.any?(b_subtypes, &subtype_matches_protection?(&1, down))
+        end
+
+      {:protection, color_atom} when is_atom(color_atom) ->
+        color_atom in b_colors
+
+      _ ->
+        false
+    end)
+  end
+
+  defp subtype_matches_protection?(subtype, down_qual) do
+    sub = String.downcase(subtype)
+    sub == down_qual or sub <> "s" == down_qual
+  end
+
+  # --- Coordinated Scry / Surveil ---
+
+  @doc """
+  Plans a coordinated Scry or Surveil decision.
+
+  For 2–3 cards, returns `{:joint, plans}` where each plan is
+  `{result_map, api_desc, pretty_desc, card_outcomes}` (deduplicating symmetric
+  card names and ordering top cards explicitly).
+  """
+  @spec plan_scry_or_surveil([map()], map(), {atom(), atom()}, {String.t(), String.t()}) ::
+          {:single, map()}
+          | {:joint, [{map(), String.t(), String.t(), [map()]}]}
+          | {:partition, [map()]}
+  def plan_scry_or_surveil([only], _proj, _keys, _labels), do: {:single, only}
+
+  def plan_scry_or_surveil(cards, proj, {top_key, rest_key}, {top_lbl, rest_lbl})
+      when length(cards) in 2..3 do
+    indexed =
+      Enum.map(cards, fn c ->
+        oid = card_id(c)
+        name = card_name(c, proj)
+        desc = card_desc(c, proj)
+        {oid, name, desc}
+      end)
+
+    raw_plans =
+      for top_subset <- subsets(indexed),
+          top_ordered <- permutations(top_subset) do
+        top_ids = MapSet.new(top_ordered, &elem(&1, 0))
+        rest_items = Enum.reject(indexed, &MapSet.member?(top_ids, elem(&1, 0)))
+        {top_ordered, rest_items}
+      end
+
+    plans =
+      raw_plans
+      |> dedup_by_signature(fn {top_ord, rest_items} ->
+        {Enum.map(top_ord, &elem(&1, 1)), rest_items |> Enum.map(&elem(&1, 1)) |> Enum.sort()}
+      end)
+      |> Enum.map(fn {top_ord, rest_items} ->
+        result_map = %{
+          top_key => Enum.map(top_ord, &elem(&1, 0)),
+          rest_key => Enum.map(rest_items, &elem(&1, 0))
+        }
+
+        {api, pretty} = format_scry_plan(top_ord, rest_items, top_lbl, rest_lbl)
+        outcomes = build_scry_outcomes(top_ord, rest_items, top_lbl, rest_lbl)
+        {result_map, api, pretty, outcomes}
+      end)
+
+    {:joint, plans}
+  end
+
+  def plan_scry_or_surveil(cards, _proj, _keys, _labels), do: {:partition, cards}
+
+  defp format_scry_plan([], rest_items, _top_lbl, rest_lbl) do
+    names = Enum.map_join(rest_items, ", ", &elem(&1, 1))
+    {"Put all on #{String.downcase(rest_lbl)}: #{names}", "#{rest_lbl}: all (#{names})"}
+  end
+
+  defp format_scry_plan(top_ord, [], top_lbl, _rest_lbl) do
+    top_names = Enum.map_join(top_ord, " → ", &elem(&1, 1))
+    top_descs = Enum.map_join(top_ord, ", then ", &elem(&1, 2))
+
+    {"Keep all on #{String.downcase(top_lbl)} (draw order): #{top_descs}",
+     "#{top_lbl}: #{top_names}"}
+  end
+
+  defp format_scry_plan(top_ord, rest_items, top_lbl, rest_lbl) do
+    top_names = Enum.map_join(top_ord, " → ", &elem(&1, 1))
+    rest_names = Enum.map_join(rest_items, ", ", &elem(&1, 1))
+
+    api =
+      "#{top_lbl} (draw order): #{Enum.map_join(top_ord, ", then ", &elem(&1, 2))} | " <>
+        "#{rest_lbl}: #{rest_names}"
+
+    pretty = "#{top_lbl}: #{top_names} · #{rest_lbl}: #{rest_names}"
+    {api, pretty}
+  end
+
+  defp build_scry_outcomes(top_ord, rest_items, top_lbl, rest_lbl) do
+    top_outcomes =
+      top_ord
+      |> Enum.with_index(1)
+      |> Enum.map(fn {{oid, name, _desc}, idx} ->
+        %{object_id: oid, name: name, dest: top_lbl, order: idx}
+      end)
+
+    rest_outcomes =
+      Enum.map(rest_items, fn {oid, name, _desc} ->
+        %{object_id: oid, name: name, dest: rest_lbl, order: nil}
+      end)
+
+    top_outcomes ++ rest_outcomes
+  end
+
+  # --- Coordinated Top-of-Library Ordering ---
+
+  @doc """
+  Plans a top-of-library ordering decision (`:order_library_cards` with
+  `:top_any_order`). Uses exact permutations in one `choice` call for 2–3 cards.
+  """
+  @spec plan_top_order([map()], map()) ::
+          {:joint, [{[integer()], String.t(), String.t()}]} | :score
+  def plan_top_order(cards, proj) when length(cards) in 2..3 do
+    indexed = Enum.map(cards, &{card_id(&1), card_name(&1, proj), card_desc(&1, proj)})
+
+    items =
+      indexed
+      |> permutations()
+      |> dedup_by_signature(fn perm -> Enum.map(perm, &elem(&1, 1)) end)
+      |> Enum.map(fn perm ->
+        ids = Enum.map(perm, &elem(&1, 0))
+        pretty = "Top → " <> Enum.map_join(perm, ", then ", &elem(&1, 1))
+        api = "Top-to-bottom draw order: " <> Enum.map_join(perm, " -> ", &elem(&1, 2))
+        {ids, api, pretty}
+      end)
+
+    {:joint, items}
+  end
+
+  def plan_top_order(_cards, _proj), do: :score
+
+  # --- Combinatorics & Helpers ---
+
+  defp group_symmetric_ids(ids, by_id, attached) do
+    {map, order_rev} =
+      Enum.reduce(ids, {%{}, []}, fn id, {acc, order} ->
+        key = ActionDedup.object_equivalence_key(Map.get(by_id, id), id, attached)
+
+        if Map.has_key?(acc, key) do
+          {Map.update!(acc, key, &(&1 ++ [id])), order}
+        else
+          {Map.put(acc, key, [id]), [key | order]}
+        end
+      end)
+
+    order_rev |> Enum.reverse() |> Enum.map(&Map.fetch!(map, &1))
+  end
+
+  defp cartesian_counts(groups) do
+    Enum.reduce(groups, [[]], fn group, acc ->
+      for prefix <- acc, count <- 0..length(group) do
+        prefix ++ Enum.take(group, count)
+      end
+    end)
+  end
+
+  defp subsets([]), do: [[]]
+
+  defp subsets([head | tail]) do
+    rest = subsets(tail)
+    rest ++ Enum.map(rest, &[head | &1])
+  end
+
+  defp permutations([]), do: [[]]
+
+  defp permutations(list) do
+    for elem <- list, rest <- permutations(List.delete(list, elem)), do: [elem | rest]
+  end
+
+  defp dedup_by_signature(list, sig_fun) do
+    {kept_rev, _seen} =
+      Enum.reduce(list, {[], MapSet.new()}, fn item, {acc, seen} ->
+        sig = sig_fun.(item)
+
+        if MapSet.member?(seen, sig) do
+          {acc, seen}
+        else
+          {[item | acc], MapSet.put(seen, sig)}
+        end
+      end)
+
+    Enum.reverse(kept_rev)
+  end
+
+  defp sort_creatures_strongest_first(ids, by_id) do
+    Enum.sort_by(ids, fn id -> -creature_stat_rank(Map.get(by_id, id)) end)
+  end
+
+  defp creature_power(%{power: p}) when is_integer(p), do: max(p, 0)
+  defp creature_power(_), do: 0
+
+  defp creature_stat_rank(%{power: p, toughness: t}) when is_integer(p) and is_integer(t),
+    do: p * 10 + t
+
+  defp creature_stat_rank(_), do: 0
+
+  defp format_compact_names(objs) do
+    objs
+    |> Enum.map(fn {id, o} -> short_creature_name(o, id) end)
+    |> Enum.frequencies()
+    |> Enum.sort()
+    |> Enum.map_join(", ", fn {name, n} -> if(n > 1, do: "#{n}x #{name}", else: name) end)
+  end
+
+  defp short_creature_name(%{name: name}, _id) when is_binary(name) and name != "", do: name
+  defp short_creature_name(_, id), do: "##{id}"
+
+  defp card_id(%{object_id: oid}), do: oid
+  defp card_id(oid) when is_integer(oid), do: oid
+
+  defp card_name(%{name: name}, _proj) when is_binary(name) and name != "", do: name
+
+  defp card_name(oid, proj) when is_integer(oid) do
+    case StateFormatter.find_object(proj, oid) do
+      %{name: name} when is_binary(name) and name != "" -> name
+      _ -> "Card ##{oid}"
+    end
+  end
+
+  defp card_name(other, _proj), do: inspect(other)
+
+  defp card_desc(%{object_id: _} = c, _proj), do: StateFormatter.format_object(c, false)
+
+  defp card_desc(oid, proj) when is_integer(oid) do
+    case StateFormatter.find_object(proj, oid) do
+      nil -> "Card ##{oid}"
+      obj -> StateFormatter.format_object(obj, false)
+    end
+  end
+
+  defp card_desc(other, _proj), do: inspect(other)
+end

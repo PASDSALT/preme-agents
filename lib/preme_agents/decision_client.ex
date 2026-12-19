@@ -1,0 +1,2743 @@
+defmodule PremeAgents.DecisionClient do
+  @moduledoc """
+  Instrumented decision-model client for **TypeSafe Jev** (`api.typesafe.ai/v1/systemone`),
+  **Google Gemini Decisions** (`generativelanguage.googleapis.com/v1beta/decisions`), and
+  a local `:heuristic` demo/fallback engine.
+
+  Every real decision returns `{answer, decision_trace, next_ctx}` where
+  `decision_trace` carries the exact options weighed and calibrated
+  probabilities/scores for the PREME TV "Model Brain" broadcast panel.
+  """
+
+  alias Preme.ManaCost
+  alias Preme.Playtest.Policy.Heuristic
+  alias Preme.Playtest.StateFormatter
+  alias Preme.Templates.CreatureTypes
+  alias PremeAgents.ActionDedup
+  alias PremeAgents.CoordinatedDecision
+  alias PremeAgents.ModelContext
+
+  @gemini_endpoint ~c"https://generativelanguage.googleapis.com/v1beta/decisions"
+  @jev_endpoint ~c"https://api.typesafe.ai/v1/systemone"
+  @default_gemini_model "gemini-decision-2"
+  @default_jev_model "jev-latest"
+  @max_choice_options 255
+
+  @type backend :: :jev | :gemini | :heuristic
+
+  @type option_entry :: %{
+          label: String.t(),
+          prob: float() | nil,
+          score: float() | nil,
+          chosen?: boolean()
+        }
+
+  @type sub_decision :: %{
+          subject: String.t(),
+          chosen_label: String.t(),
+          top_prob: float() | nil,
+          options: [option_entry()]
+        }
+
+  @type prompt_request :: %{
+          field: String.t(),
+          model: String.t(),
+          observation: String.t(),
+          questions: map(),
+          label: String.t() | nil
+        }
+
+  @type decision_trace :: %{
+          player_id: String.t(),
+          player_name: String.t(),
+          backend: backend(),
+          model: String.t(),
+          deck_name: String.t(),
+          turn: non_neg_integer(),
+          phase: atom(),
+          step: atom(),
+          kind: atom(),
+          headline: String.t(),
+          question: String.t(),
+          metric: :probability | :score | :yes_no | :heuristic,
+          options: [option_entry()],
+          sub_decisions: [sub_decision()],
+          prompt_requests: [prompt_request()],
+          latency_ms: non_neg_integer(),
+          input_tokens: non_neg_integer(),
+          sampled_non_top?: boolean(),
+          fallback?: boolean(),
+          fallback_reason: String.t() | nil
+        }
+
+  @spec new_ctx(keyword()) :: map()
+  def new_ctx(opts \\ []) do
+    requested_backend = Keyword.get(opts, :backend, :heuristic)
+    {api_key, default_model} = resolve_credentials(requested_backend, opts)
+    backend = resolve_effective_backend(requested_backend, api_key, opts)
+
+    %{
+      backend: backend,
+      api_key: api_key,
+      model: Keyword.get(opts, :model, default_model),
+      player_name: Keyword.get(opts, :player_name, default_player_name(backend)),
+      deck_name: Keyword.get(opts, :deck_name, ""),
+      temperature: Keyword.get(opts, :temperature, 0.0),
+      tpm_limit: Keyword.get(opts, :tpm_limit, default_tpm_limit(backend)),
+      pacer_pid: Keyword.get(opts, :pacer_pid),
+      http_fun: Keyword.get(opts, :http_fun),
+      rng: :rand.seed_s(:exsss, Keyword.get(opts, :seed, 1)),
+      card_store: Keyword.get(opts, :card_store),
+      deck_card_names: Keyword.get(opts, :deck_card_names, []),
+      deck_cards: Keyword.get(opts, :deck_cards, []),
+      deck_strategy: Keyword.get(opts, :deck_strategy, ""),
+      opponent_deck_name: Keyword.get(opts, :opponent_deck_name, ""),
+      opponent_deck_cards: Keyword.get(opts, :opponent_deck_cards, []),
+      opponent_deck_strategy: Keyword.get(opts, :opponent_deck_strategy, ""),
+      known_opp_hand: Keyword.get(opts, :known_opp_hand, []),
+      stats: %{
+        api_calls: 0,
+        input_tokens: 0,
+        total_latency_ms: 0,
+        api_errors: 0,
+        retries: 0,
+        fallbacks: 0,
+        last_error: nil
+      }
+    }
+  end
+
+  defp resolve_credentials(:jev, opts) do
+    key =
+      Enum.find(
+        [opts[:api_key], System.get_env("JEV_KEY"), System.get_env("TYPESAFE_API_KEY")],
+        &present?/1
+      )
+
+    {key, @default_jev_model}
+  end
+
+  defp resolve_credentials(:gemini, opts) do
+    {Keyword.get(opts, :api_key) || System.get_env("GEMINI_API_KEY"), @default_gemini_model}
+  end
+
+  defp resolve_credentials(:heuristic, _opts), do: {nil, "heuristic"}
+
+  defp resolve_effective_backend(backend, api_key, opts) when backend in [:jev, :gemini] do
+    has_key? = present?(api_key)
+    if has_key? or not is_nil(Keyword.get(opts, :http_fun)), do: backend, else: :heuristic
+  end
+
+  defp resolve_effective_backend(backend, _api_key, _opts), do: backend
+
+  defp present?(value), do: is_binary(value) and String.trim(value) != ""
+
+  @doc "Whether a provider is available without falling back to a local player."
+  def available?(backend, opts \\ []) do
+    {key, _} = resolve_credentials(backend, opts)
+    resolve_effective_backend(backend, key, opts) == backend
+  end
+
+  defp default_tpm_limit(:gemini), do: 45_000
+  defp default_tpm_limit(_), do: 0
+
+  @spec start_pacer(non_neg_integer() | nil) :: pid() | nil
+  def start_pacer(nil), do: nil
+  def start_pacer(0), do: nil
+
+  def start_pacer(tpm_limit) when is_integer(tpm_limit) and tpm_limit > 0 do
+    {:ok, pid} = Agent.start_link(fn -> %{limit: tpm_limit, window: []} end)
+    pid
+  end
+
+  @doc """
+  Updates the legally tracked `known_opp_hand` notepad inside `ctx` from
+  player-filtered events observed by `viewer_id`.
+  """
+  @spec update_known_opp_hand(map(), [map()], String.t()) :: map()
+  def update_known_opp_hand(ctx, events, viewer_id) when is_map(ctx) and is_list(events) do
+    updated =
+      ModelContext.update_known_opp_hand(Map.get(ctx, :known_opp_hand, []), events, viewer_id)
+
+    Map.put(ctx, :known_opp_hand, updated)
+  end
+
+  @spec choose_action(map(), [term()], [map()], map()) ::
+          {term(), decision_trace() | nil, map()}
+  def choose_action(proj, legal_actions, recent_events, ctx) do
+    actionable =
+      legal_actions
+      |> Enum.reject(fn
+        :concede -> true
+        {:activate_mana_ability, _, _} -> true
+        _ -> false
+      end)
+      |> ActionDedup.prune_redundant_actions(proj)
+
+    case actionable do
+      [] ->
+        {:pass_priority, nil, ctx}
+
+      [only] ->
+        {only, nil, ctx}
+
+      many ->
+        decide_priority_action(proj, legal_actions, many, recent_events, ctx)
+    end
+  end
+
+  defp decide_priority_action(proj, legal_actions, candidates, recent_events, ctx) do
+    items =
+      candidates
+      |> ActionDedup.dedup_legal_actions(proj, &pretty_legal_action/2)
+      |> Enum.take(@max_choice_options)
+
+    if ctx.backend == :heuristic do
+      {chosen, next_ctx} = Heuristic.choose_action(proj, legal_actions, recent_events, ctx)
+
+      trace =
+        build_heuristic_choice_trace(
+          proj,
+          :priority,
+          "Priority decision",
+          items,
+          chosen,
+          next_ctx
+        )
+
+      {chosen, trace, next_ctx}
+    else
+      qspec = %{
+        proj: proj,
+        input: ModelContext.format_view(proj, ctx, recent_events),
+        qkey: "action",
+        kind: :priority,
+        question: "Priority decision",
+        instructions:
+          "You are player #{proj.viewer_id} playing Magic: The Gathering to win. " <>
+            "Which legal action should you take right now? Prefer playing lands and casting threats on your main phase; " <>
+            "cast removal, burn, counterspells, or use pinging abilities when they kill a threat (including damaged creatures), counter an important spell, deal lethal, or pressure the opponent's life total in an aggressive/burn deck; " <>
+            "do not cast board wipes when you control the only creatures or are already ahead on board, and do not tap painlands for colored mana if the life loss kills you; " <>
+            "otherwise pass priority rather than wasting reactive instants with no good target."
+      }
+
+      ask_choice(qspec, items, ctx, fn c ->
+        Heuristic.choose_action(proj, legal_actions, recent_events, bump_fallback(c))
+      end)
+    end
+  end
+
+  @spec answer_prompt(map(), map(), [map()], map()) ::
+          {term(), decision_trace() | nil, map()}
+  def answer_prompt(proj, %{kind: kind, options: opts} = prompt, recent_events, ctx) do
+    if ctx.backend == :heuristic do
+      answer_prompt_heuristic(proj, prompt, recent_events, ctx)
+    else
+      input =
+        ModelContext.format_view(proj, ctx, recent_events) <>
+          "\n\nPENDING PROMPT (#{kind}): #{Map.get(prompt, :message, "")}"
+
+      fallback = fn c ->
+        Heuristic.answer_prompt(proj, prompt, recent_events, bump_fallback(c))
+      end
+
+      dispatch_prompt(kind, proj, prompt, opts || %{}, input, ctx, fallback)
+    end
+  end
+
+  # --- Prompt Dispatch ---
+
+  defp dispatch_prompt(:choose_starting_player, proj, _prompt, opts, input, ctx, fallback) do
+    viewer = proj.viewer_id
+    players = Map.get(opts, :players) || Map.get(opts, :candidates, [])
+
+    items =
+      Enum.map(players, fn pid ->
+        if pid == viewer,
+          do: {pid, "Play first (#{pid} goes first)", "Play first"},
+          else: {pid, "Draw first (let #{pid} go first)", "Draw first"}
+      end)
+
+    qspec = %{
+      proj: proj,
+      input: input,
+      qkey: "play_draw",
+      kind: :play_draw,
+      question: "Play or draw?",
+      instructions:
+        "You won the die roll. Should you play first or draw first? In almost all constructed Magic matchups, playing first is favored."
+    }
+
+    ask_choice(qspec, items, ctx, fallback)
+  end
+
+  defp dispatch_prompt(:mulligan_decision, proj, _prompt, opts, input, ctx, fallback) do
+    choices = Map.get(opts, :choices, [:keep, :mulligan])
+
+    if :mulligan in choices do
+      ask_mulligan_decision(proj, opts, input, ctx, fallback)
+    else
+      {:keep, nil, ctx}
+    end
+  end
+
+  defp dispatch_prompt(:mulligan_bottom, proj, _prompt, opts, input, ctx, fallback) do
+    cards = Map.get(opts, :hand) || Map.get(opts, :cards, [])
+    count = Map.get(opts, :count, 1)
+
+    answer_card_selection(
+      %{
+        proj: proj,
+        input: input,
+        kind: :mulligan_bottom,
+        qkey: "mull_bottom",
+        question: "Put #{count} card#{plural(count)} on bottom",
+        single_instructions:
+          "Which card should you put on the BOTTOM of your library (choose the weakest / least castable card for your opening hand)?",
+        score_instructions:
+          "How strongly should you put this card on the BOTTOM of your library (higher = worse to keep in opening hand)?",
+        verb: "Bottom"
+      },
+      cards,
+      {count, count},
+      ctx,
+      fallback
+    )
+  end
+
+  defp dispatch_prompt(:declare_attackers, proj, _prompt, opts, input, ctx, fallback) do
+    answer_declare_attackers(proj, input, opts, ctx, fallback)
+  end
+
+  defp dispatch_prompt(:declare_blockers, proj, _prompt, opts, input, ctx, fallback) do
+    answer_declare_blockers(proj, input, opts, ctx, fallback)
+  end
+
+  defp dispatch_prompt(kind, proj, _prompt, opts, input, ctx, fallback)
+       when kind in [:choose_targets, :choose_new_targets] do
+    answer_choose_targets(proj, input, opts, ctx, fallback)
+  end
+
+  defp dispatch_prompt(:choose_modes, proj, _prompt, opts, input, ctx, fallback) do
+    answer_choose_modes(proj, input, opts, ctx, fallback)
+  end
+
+  defp dispatch_prompt(:confirm_may, proj, prompt, opts, input, ctx, fallback) do
+    desc = Map.get(opts, :description) || Map.get(prompt, :message) || "optional effect"
+
+    qspec = %{
+      proj: proj,
+      input: input,
+      qkey: "may",
+      kind: :confirm_may,
+      question: desc,
+      instructions:
+        "As #{proj.viewer_id}, should you choose YES for: #{desc}? Choose YES whenever the optional effect gives you free value, a blocker, a card, or board advantage.",
+      labels: {"Yes", "No"}
+    }
+
+    ask_noul(qspec, ctx, fallback)
+  end
+
+  defp dispatch_prompt(:choose_kicker, proj, _prompt, opts, input, ctx, fallback) do
+    cost = Map.get(opts, :kicker_cost_text, "kicker")
+
+    qspec = %{
+      proj: proj,
+      input: input,
+      qkey: "kicker",
+      kind: :kicker,
+      question: "Pay kicker (#{cost})?",
+      instructions: "Should you pay the kicker cost (#{cost})?",
+      labels: {"Pay kicker", "Cast normally"}
+    }
+
+    ask_noul(qspec, ctx, fallback)
+  end
+
+  defp dispatch_prompt(:choose_buyback, proj, prompt, opts, input, ctx, fallback) do
+    cost = Map.get(opts, :buyback_cost_text, "buyback")
+    msg = Map.get(prompt, :message) || "Pay buyback (#{cost})?"
+
+    qspec = %{
+      proj: proj,
+      input: input,
+      qkey: "buyback",
+      kind: :choose_buyback,
+      question: "Pay buyback (#{cost})?",
+      instructions:
+        "As #{proj.viewer_id}, should you pay the buyback cost (#{cost}) for #{msg} to return the spell to your hand? Pay buyback when you can comfortably afford it and want repeatable value.",
+      labels: {"Pay buyback", "Cast normally"}
+    }
+
+    ask_noul(qspec, ctx, fallback)
+  end
+
+  # Cycling Decree of Justice offers an optional X payment after the cycling cost.
+  defp dispatch_prompt(:pay_optional_cost, proj, prompt, %{has_x?: true}, input, ctx, fallback) do
+    avail = ActionDedup.total_available_mana(proj, proj.viewer_id)
+    max_x = min(avail, 12)
+
+    if max_x <= 0 do
+      {false, nil, ctx}
+    else
+      payments =
+        for x <- 1..max_x, do: {{:auto_pay_x, x, :auto}, "Pay X = #{x}", "Pay X = #{x}"}
+
+      items = payments ++ [{false, "Decline payment", "Decline payment"}]
+
+      qspec = %{
+        proj: proj,
+        input: input,
+        qkey: "optional_x",
+        kind: :pay_optional_cost,
+        question: Map.get(prompt, :message) || "Pay X?",
+        instructions:
+          "Choose how much X to pay (you have #{avail} mana available, so maximum affordable X is #{max_x}) or decline payment."
+      }
+
+      ask_choice(qspec, items, ctx, fallback)
+    end
+  end
+
+  defp dispatch_prompt(:pay_optional_cost, proj, prompt, opts, input, ctx, fallback) do
+    cost = Map.get(opts, :cost_text, "optional cost")
+    pay_lbl = format_pay_label(cost)
+    msg = Map.get(prompt, :message) || "#{pay_lbl}?"
+
+    qspec = %{
+      proj: proj,
+      input: input,
+      qkey: "pay_opt",
+      kind: :pay_optional_cost,
+      question: "#{pay_lbl}?",
+      instructions:
+        "As #{proj.viewer_id}, should you #{String.downcase(pay_lbl)}? Context: #{msg}. " <>
+          "Pay 2 life for a shockland when untapped mana lets you cast a spell on curve; pay mana tax (like Mana Leak/Force Spike) to keep an important spell from being countered.",
+      labels: {pay_lbl, "Decline"}
+    }
+
+    ask_noul(qspec, ctx, fallback)
+  end
+
+  defp dispatch_prompt(:scry, proj, _prompt, opts, input, ctx, fallback) do
+    cards = Map.get(opts, :cards, [])
+
+    answer_scry_or_surveil(
+      proj,
+      input,
+      cards,
+      %{
+        kind: :scry,
+        question: "Scry #{length(cards)}",
+        keys: {:top, :bottom},
+        labels: {"Top", "Bottom"}
+      },
+      ctx,
+      fallback
+    )
+  end
+
+  defp dispatch_prompt(:surveil, proj, _prompt, opts, input, ctx, fallback) do
+    cards = Map.get(opts, :cards, [])
+
+    answer_scry_or_surveil(
+      proj,
+      input,
+      cards,
+      %{
+        kind: :surveil,
+        question: "Surveil #{length(cards)}",
+        keys: {:top, :graveyard},
+        labels: {"Top", "Graveyard"}
+      },
+      ctx,
+      fallback
+    )
+  end
+
+  defp dispatch_prompt(kind, proj, prompt, opts, input, ctx, fallback)
+       when kind in [:discard, :cleanup_discard, :choose_discard] do
+    answer_discard(kind, proj, prompt, opts, input, ctx, fallback)
+  end
+
+  defp dispatch_prompt(:choose_objects, proj, prompt, opts, input, ctx, fallback) do
+    answer_choose_objects(proj, prompt, opts, input, ctx, fallback)
+  end
+
+  defp dispatch_prompt(kind, proj, prompt, opts, input, ctx, fallback)
+       when kind in [:pay_cost_objects, :sacrifice_objects] do
+    answer_sacrifice_or_cost_objects(kind, proj, prompt, opts, input, ctx, fallback)
+  end
+
+  defp dispatch_prompt(:choose_hybrid, proj, prompt, opts, input, ctx, fallback) do
+    answer_choose_hybrid(proj, prompt, opts, input, ctx, fallback)
+  end
+
+  defp dispatch_prompt(:order_library_cards, proj, prompt, opts, input, ctx, fallback) do
+    answer_order_library_cards(proj, prompt, opts, input, ctx, fallback)
+  end
+
+  defp dispatch_prompt(:order_graveyard_cards, _proj, _prompt, opts, _input, ctx, _fallback) do
+    ids = opts |> Map.get(:cards, []) |> Enum.map(&card_id/1)
+    {ids, nil, ctx}
+  end
+
+  defp dispatch_prompt(:choose_cards, proj, prompt, opts, input, ctx, fallback) do
+    cards = Map.get(opts, :cards, [])
+    min_c = Map.get(opts, :min, 1)
+    max_c = Map.get(opts, :max, min_c)
+    desc = Map.get(opts, :description) || Map.get(prompt, :message) || "choose cards"
+
+    answer_card_selection(
+      %{
+        proj: proj,
+        input: input,
+        kind: :choose_cards,
+        qkey: "choose_card",
+        question: desc,
+        single_instructions: "Which card should you choose for: #{desc}?",
+        score_instructions: "How strongly should you choose this card for: #{desc}?",
+        verb: "Choose"
+      },
+      cards,
+      {min_c, max_c},
+      ctx,
+      fallback
+    )
+  end
+
+  defp dispatch_prompt(:choose_from_zone, proj, prompt, opts, input, ctx, fallback) do
+    candidates = Map.get(opts, :candidates, [])
+    min_c = Map.get(opts, :min, 1)
+    max_c = Map.get(opts, :max, min_c)
+    desc = Map.get(opts, :description) || Map.get(prompt, :message) || "choose from zone"
+
+    answer_card_selection(
+      %{
+        proj: proj,
+        input: input,
+        kind: :choose_from_zone,
+        qkey: "choose_zone",
+        question: desc,
+        single_instructions: "Which card should you pick for: #{desc}?",
+        score_instructions: "How strongly should you pick this card for: #{desc}?",
+        verb: "Choose"
+      },
+      candidates,
+      {min_c, max_c},
+      ctx,
+      fallback
+    )
+  end
+
+  defp dispatch_prompt(:search_library, proj, prompt, opts, input, ctx, fallback) do
+    answer_search_library(proj, prompt, opts, input, ctx, fallback)
+  end
+
+  defp dispatch_prompt(kind, proj, prompt, opts, input, ctx, fallback)
+       when kind in [:choose_permanent, :choose_object] do
+    desc = Map.get(opts, :description) || Map.get(prompt, :message) || "Choose card"
+
+    items =
+      opts
+      |> Map.get(:candidates, [])
+      |> ActionDedup.dedup_cards(proj)
+      |> Enum.take(@max_choice_options)
+      |> Enum.map(fn {c, n} ->
+        {card_id(c), describe_card_with_count(c, n, proj), pretty_card(c, proj)}
+      end)
+
+    qspec = %{
+      proj: proj,
+      input: input,
+      qkey: to_string(kind),
+      kind: kind,
+      question: desc,
+      instructions: "Which card should you choose for: #{desc}?"
+    }
+
+    ask_choice(qspec, items, ctx, fallback)
+  end
+
+  defp dispatch_prompt(:legend_rule, proj, _prompt, opts, input, ctx, fallback) do
+    cands = Map.get(opts, :candidates, [])
+    deduped = ActionDedup.dedup_cards(cands, proj)
+
+    case deduped do
+      [{only, _count}] ->
+        {card_id(only), nil, ctx}
+
+      many ->
+        items =
+          many
+          |> Enum.take(@max_choice_options)
+          |> Enum.map(fn {c, n} ->
+            {card_id(c), "Keep " <> describe_card_with_count(c, n, proj),
+             "Keep " <> pretty_legend_candidate(c, proj)}
+          end)
+
+        qspec = %{
+          proj: proj,
+          input: input,
+          qkey: "legend",
+          kind: :legend_rule,
+          question: "Legend rule — keep one",
+          instructions:
+            "Which legendary permanent should you KEEP on the battlefield? Prefer keeping an untapped, non-summoning-sick, undamaged, or attached/equipped copy."
+        }
+
+        ask_choice(qspec, items, ctx, fallback)
+    end
+  end
+
+  defp dispatch_prompt(:choose_attach, proj, prompt, opts, input, ctx, fallback) do
+    items =
+      opts
+      |> Map.get(:legal_targets, [])
+      |> Enum.take(@max_choice_options)
+      |> Enum.map(&{&1, describe_target(&1, proj), pretty_target(&1, proj)})
+
+    qspec = %{
+      proj: proj,
+      input: input,
+      qkey: "attach",
+      kind: :choose_attach,
+      question: Map.get(prompt, :message) || "Choose attachment target",
+      instructions: "What permanent should this attach to?"
+    }
+
+    ask_choice(qspec, items, ctx, fallback)
+  end
+
+  defp dispatch_prompt(:choose_mana, proj, prompt, opts, input, ctx, fallback) do
+    allowed = Map.get(opts, :allowed, [:W])
+    items = Enum.map(allowed, &{&1, "Add {#{&1}} mana", "Add {#{&1}}"})
+
+    qspec = %{
+      proj: proj,
+      input: input,
+      qkey: "mana",
+      kind: :choose_mana,
+      question: Map.get(prompt, :message) || "Choose mana color",
+      instructions: "Which mana color should you produce to cast your spells?"
+    }
+
+    {picked, trace, ctx} = ask_choice(qspec, items, ctx, fallback)
+
+    ans =
+      if Map.get(opts, :any_combination?, false),
+        do: List.duplicate(picked, Map.get(opts, :amount, 1)),
+        else: picked
+
+    {ans, trace, ctx}
+  end
+
+  defp dispatch_prompt(:choose_player, proj, prompt, opts, input, ctx, fallback) do
+    items =
+      opts
+      |> Map.get(:players, [])
+      |> Enum.map(&{&1, describe_target({:player, &1}, proj), pretty_target({:player, &1}, proj)})
+
+    qspec = %{
+      proj: proj,
+      input: input,
+      qkey: "player",
+      kind: :choose_player,
+      question: Map.get(prompt, :message) || "Choose a player",
+      instructions: "Which player should you choose for: #{Map.get(prompt, :message, "")}?"
+    }
+
+    ask_choice(qspec, items, ctx, fallback)
+  end
+
+  defp dispatch_prompt(:choose_option, proj, prompt, opts, input, ctx, fallback) do
+    items =
+      opts
+      |> Map.get(:options, [])
+      |> Enum.map(fn o ->
+        lbl = if is_binary(o), do: o, else: to_string(o)
+        {o, lbl, lbl}
+      end)
+
+    qspec = %{
+      proj: proj,
+      input: input,
+      qkey: "option",
+      kind: :choose_option,
+      question: Map.get(prompt, :message) || "Choose an option",
+      instructions: "Which option is best here?"
+    }
+
+    ask_choice(qspec, items, ctx, fallback)
+  end
+
+  defp dispatch_prompt(:choose_cast_from_exile, proj, _prompt, opts, input, ctx, fallback) do
+    cards = Map.get(opts, :cards, [])
+    free? = Map.get(opts, :without_paying?, false)
+
+    cast_items =
+      Enum.map(cards, fn c ->
+        api =
+          if free?,
+            do:
+              "Cast #{pretty_card(c, proj)} FOR FREE (0 mana, without paying its mana cost) — #{describe_card_without_cost(c, proj)}",
+            else: "Cast " <> describe_card(c, proj)
+
+        pretty =
+          if free?,
+            do: "Cast #{pretty_card(c, proj)} (free)",
+            else: "Cast " <> pretty_card(c, proj)
+
+        {{:cast, card_id(c)}, api, pretty}
+      end)
+
+    decline_item =
+      if free?,
+        do: {:done, "Decline free cast (put exiled cards on bottom of library)", "Decline"},
+        else: {:done, "Stop casting from exile", "Done"}
+
+    items = cast_items ++ [decline_item]
+
+    instructions =
+      if free? do
+        "You may cast an exiled card FOR FREE (0 mana required, without paying its mana cost — even if you are tapped out or lack its colors). " <>
+          "Almost always cast a free creature, removal, or value spell unless casting it would hurt you."
+      else
+        "Should you cast an exiled card now or stop?"
+      end
+
+    qspec = %{
+      proj: proj,
+      input: input,
+      qkey: "exile_cast",
+      kind: :choose_cast_from_exile,
+      question: if(free?, do: "Cast exiled spell for free?", else: "Cast from exile?"),
+      instructions: instructions
+    }
+
+    ask_choice(qspec, items, ctx, fallback)
+  end
+
+  defp dispatch_prompt(:choose_replacement, proj, _prompt, opts, input, ctx, fallback) do
+    items =
+      opts
+      |> Map.get(:candidates, [])
+      |> Enum.map(fn c ->
+        lbl = Map.get(c, :description) || inspect(c)
+        {c.id, lbl, lbl}
+      end)
+
+    qspec = %{
+      proj: proj,
+      input: input,
+      qkey: "replacement",
+      kind: :choose_replacement,
+      question: "Order replacement effect",
+      instructions: "Which replacement effect should apply first?"
+    }
+
+    ask_choice(qspec, items, ctx, fallback)
+  end
+
+  defp dispatch_prompt(:choose_additional_cost, proj, _prompt, opts, input, ctx, fallback) do
+    items =
+      opts
+      |> Map.get(:choices, [])
+      |> Enum.map(fn c ->
+        lbl = Map.get(c, :label) || inspect(c)
+        {c.index, lbl, lbl}
+      end)
+
+    qspec = %{
+      proj: proj,
+      input: input,
+      qkey: "add_cost",
+      kind: :choose_additional_cost,
+      question: "Choose additional cost",
+      instructions: "Which additional cost should you pay?"
+    }
+
+    ask_choice(qspec, items, ctx, fallback)
+  end
+
+  defp dispatch_prompt(:choose_color, proj, prompt, opts, input, ctx, fallback) do
+    colors = Map.get(opts, :colors, [:white, :blue, :black, :red, :green])
+    items = Enum.map(colors, &{&1, color_label(&1), color_label(&1)})
+
+    qspec = %{
+      proj: proj,
+      input: input,
+      qkey: "color",
+      kind: :choose_color,
+      question: Map.get(prompt, :message) || "Choose a color",
+      instructions: "Which color should you choose?"
+    }
+
+    ask_choice(qspec, items, ctx, fallback)
+  end
+
+  defp dispatch_prompt(:choose_creature_type, proj, prompt, opts, input, ctx, fallback) do
+    types =
+      case Map.get(opts, :types) do
+        [_ | _] = list -> list
+        _ -> CreatureTypes.all() |> Enum.take(20)
+      end
+
+    items = Enum.map(types, &{&1, to_string(&1), to_string(&1)})
+
+    qspec = %{
+      proj: proj,
+      input: input,
+      qkey: "creature_type",
+      kind: :choose_creature_type,
+      question: Map.get(prompt, :message) || "Choose creature type",
+      instructions: "Which creature type should you choose?"
+    }
+
+    ask_choice(qspec, items, ctx, fallback)
+  end
+
+  defp dispatch_prompt(:choose_keep_per_type, proj, prompt, opts, input, ctx, fallback) do
+    answer_choose_keep_per_type(proj, prompt, opts, input, ctx, fallback)
+  end
+
+  defp dispatch_prompt(:choose_x, proj, prompt, opts, input, ctx, fallback) do
+    min_x = Map.get(opts, :min, 0)
+    avail = ActionDedup.total_available_mana(proj, proj.viewer_id)
+    {affordable_max, cost_note} = affordable_x_bounds(proj, opts, min_x, avail)
+
+    cap =
+      case Map.get(opts, :max) do
+        m when is_integer(m) -> min(m, affordable_max)
+        _ -> affordable_max
+      end
+
+    max_x = max(min_x, min(cap, min_x + 12))
+
+    if max_x == min_x do
+      {min_x, nil, ctx}
+    else
+      items = Enum.map(min_x..max_x, &{&1, "X = #{&1}", "X = #{&1}"})
+
+      qspec = %{
+        proj: proj,
+        input: input,
+        qkey: "x_val",
+        kind: :choose_x,
+        question: Map.get(prompt, :message) || "Choose value for X",
+        instructions:
+          "What value of X should you choose? You have #{avail} total mana available#{cost_note}, so maximum affordable X is #{max_x}."
+      }
+
+      ask_choice(qspec, items, ctx, fallback)
+    end
+  end
+
+  defp dispatch_prompt(kind, proj, prompt, _opts, _input, ctx, fallback) do
+    desc = Map.get(prompt, :message) || format_kind(kind)
+    fallback_with_trace(proj, kind, desc, ctx, fallback)
+  end
+
+  # --- Specialized Prompt Handlers ---
+
+  defp ask_mulligan_decision(proj, opts, input, ctx, fallback) do
+    mull_n = Map.get(opts, :mulligan_count, 0)
+    keep_cards = max(7 - mull_n, 0)
+
+    question =
+      if mull_n == 0,
+        do: "Keep opening 7-card hand?",
+        else: "Keep hand (keeping #{keep_cards} after mulligan ##{mull_n})?"
+
+    qspec = %{
+      proj: proj,
+      input: input,
+      qkey: "keep_hand",
+      kind: :mulligan,
+      question: question,
+      instructions:
+        "You have taken #{mull_n} mulligans so far (you would keep #{keep_cards} cards). " <>
+          "Should you KEEP this opening hand? Keep hands with 2-4 lands that cast your colors on curve; mulligan 0-1 land hands or 5+ land hands without early action.",
+      labels: {"Keep (#{keep_cards} cards)", "Mulligan"}
+    }
+
+    {keep?, trace, ctx} =
+      ask_noul(qspec, ctx, fn c ->
+        {ans, c2} = fallback.(c)
+        {ans == :keep, c2}
+      end)
+
+    {if(keep?, do: :keep, else: :mulligan), trace, ctx}
+  end
+
+  defp answer_choose_modes(proj, input, opts, ctx, fallback) do
+    legal = Map.get(opts, :legal_modes, [])
+    modes = Map.get(opts, :modes, [])
+    min_m = Map.get(opts, :min, 1)
+    max_m = Map.get(opts, :max, 1)
+
+    if min_m == 1 and max_m == 1 and legal != [] do
+      mode_map =
+        Map.new(modes, &{&1.id, Map.get(&1, :text) || Map.get(&1, :label) || inspect(&1)})
+
+      items =
+        Enum.map(legal, fn mid ->
+          {mid, Map.get(mode_map, mid, "Mode #{mid}"), Map.get(mode_map, mid, "Mode #{mid}")}
+        end)
+
+      qspec = %{
+        proj: proj,
+        input: input,
+        qkey: "mode",
+        kind: :modes,
+        question: "Choose mode",
+        instructions: "Which mode is best?"
+      }
+
+      {picked, trace, ctx} =
+        ask_choice(qspec, items, ctx, fn c ->
+          {[h | _], c2} = fallback.(c)
+          {h, c2}
+        end)
+
+      {[picked], trace, ctx}
+    else
+      fallback_with_trace(proj, :modes, "Choose modes", ctx, fallback)
+    end
+  end
+
+  defp answer_search_library(proj, prompt, opts, input, ctx, fallback) do
+    raw_cands = Map.get(opts, :candidates, [])
+
+    lib_by_id =
+      opts |> Map.get(:library, []) |> Enum.filter(&is_map/1) |> Map.new(&{&1.object_id, &1})
+
+    candidates =
+      Enum.map(raw_cands, fn
+        %{object_id: _} = c -> c
+        oid when is_integer(oid) -> Map.get(lib_by_id, oid, oid)
+        other -> other
+      end)
+
+    max_c = Map.get(opts, :max, 1)
+    desc = Map.get(opts, :description) || Map.get(prompt, :message) || "Search library"
+    deduped = ActionDedup.dedup_cards(candidates, proj)
+
+    cond do
+      candidates == [] or max_c == 0 ->
+        {[], nil, ctx}
+
+      length(deduped) == 1 ->
+        {candidates |> Enum.take(max_c) |> Enum.map(&card_id/1), nil, ctx}
+
+      true ->
+        items =
+          deduped
+          |> Enum.take(@max_choice_options)
+          |> Enum.map(fn {c, n} ->
+            {card_id(c), describe_card_with_count(c, n, proj), pretty_card(c, proj)}
+          end)
+
+        qspec = %{
+          proj: proj,
+          input: input,
+          qkey: "search",
+          kind: :search_library,
+          question: desc,
+          instructions: "Which card should you search your library for (#{desc})?"
+        }
+
+        {picked, trace, ctx} =
+          ask_choice(qspec, items, ctx, &unwrap_first_fallback(&1, fallback, items))
+
+        {[picked], trace, ctx}
+    end
+  end
+
+  defp answer_choose_keep_per_type(proj, prompt, opts, input, ctx, fallback) do
+    types = Map.get(opts, :types, [])
+    cbt = Map.get(opts, :candidates_by_type, %{})
+
+    info = %{
+      proj: proj,
+      input: input,
+      msg: Map.get(prompt, :message) || "Choose permanents to keep"
+    }
+
+    {chosen_map, last_trace, next_ctx} =
+      Enum.reduce(types, {%{}, nil, ctx}, fn type, {acc, prev_trace, c} ->
+        cands = Map.get(cbt, type, [])
+        pick_keep_for_type(type, cands, info, {acc, prev_trace, c}, fallback)
+      end)
+
+    {chosen_map, last_trace, next_ctx}
+  end
+
+  defp pick_keep_for_type(_type, [], _info, state, _fallback), do: state
+
+  defp pick_keep_for_type(type, [only], _info, {acc, trace, ctx}, _fallback) do
+    {Map.put(acc, type, card_id(only)), trace, ctx}
+  end
+
+  defp pick_keep_for_type(type, cands, info, {acc, _prev_trace, ctx}, fallback) do
+    proj = info.proj
+
+    items =
+      cands
+      |> ActionDedup.dedup_cards(proj)
+      |> Enum.map(fn {c, n} ->
+        {card_id(c), "Keep #{describe_card_with_count(c, n, proj)}",
+         "Keep #{pretty_card(c, proj)}"}
+      end)
+
+    qspec = %{
+      proj: proj,
+      input: info.input,
+      qkey: "keep_#{type}",
+      kind: :choose_keep_per_type,
+      question: "#{info.msg} (#{type})",
+      instructions: "Which #{type} should you KEEP (all others of this type will be sacrificed)?"
+    }
+
+    {picked, trace, next_ctx} =
+      ask_choice(qspec, items, ctx, fn c ->
+        {map_ans, c2} = fallback.(c)
+        {Map.get(map_ans, type, card_id(hd(cands))), c2}
+      end)
+
+    {Map.put(acc, type, picked), trace, next_ctx}
+  end
+
+  defp answer_discard(kind, proj, prompt, opts, input, ctx, fallback) do
+    cards = Map.get(opts, :hand) || Map.get(opts, :cards, [])
+    count = Map.get(opts, :count, 1)
+    optional? = Map.get(opts, :optional?, false)
+    question = "Discard #{count} card#{plural(count)}"
+
+    if optional? do
+      qspec = %{
+        proj: proj,
+        input: input,
+        qkey: "opt_discard",
+        kind: kind,
+        question: "#{question} (optional)?",
+        instructions:
+          "Should you discard #{count} card#{plural(count)} for: #{Map.get(prompt, :message, question)}?",
+        labels: {"Discard", "Decline"}
+      }
+
+      {do_it?, noul_trace, ctx} =
+        ask_noul(qspec, ctx, fn c ->
+          {ans, c2} = fallback.(c)
+          {ans != [], c2}
+        end)
+
+      if do_it?,
+        do: pick_discards(kind, proj, input, cards, count, question, ctx, fallback),
+        else: {[], noul_trace, ctx}
+    else
+      pick_discards(kind, proj, input, cards, count, question, ctx, fallback)
+    end
+  end
+
+  defp pick_discards(kind, proj, input, cards, count, question, ctx, fallback) do
+    answer_card_selection(
+      %{
+        proj: proj,
+        input: input,
+        kind: kind,
+        qkey: "discard",
+        question: question,
+        single_instructions:
+          "Which card should you DISCARD? Pick the least useful, redundant, or hardest-to-cast card in your hand.",
+        score_instructions:
+          "How strongly should you DISCARD this card? (Higher = least valuable / best to discard)",
+        verb: "Discard"
+      },
+      cards,
+      {count, count},
+      ctx,
+      fallback
+    )
+  end
+
+  defp answer_choose_objects(proj, prompt, opts, input, ctx, fallback) do
+    cards = Map.get(opts, :candidates) || Map.get(opts, :cards, [])
+    min_c = Map.get(opts, :min, 1)
+    max_c = Map.get(opts, :max, min_c)
+    desc = Map.get(opts, :description) || Map.get(prompt, :message) || "Choose card"
+    enriched_input = append_revealed_hand(input, Map.get(opts, :revealed_hand), proj)
+    {single_inst, score_inst, verb} = choose_objects_prompts(desc)
+
+    answer_card_selection(
+      %{
+        proj: proj,
+        input: enriched_input,
+        kind: :choose_objects,
+        qkey: "choose_obj",
+        question: desc,
+        single_instructions: single_inst,
+        score_instructions: score_inst,
+        verb: verb
+      },
+      cards,
+      {min_c, max_c},
+      ctx,
+      fallback
+    )
+  end
+
+  defp choose_objects_prompts(desc) do
+    down = String.downcase(to_string(desc))
+
+    if String.contains?(down, "put on top of your library") or
+         String.contains?(down, "put on the bottom of your library") do
+      {
+        "Which card should LEAVE your hand to go back onto your library (#{desc})? Pick your LEAST useful or redundant card (excess land or dead spell) so you keep your best playable cards in hand.",
+        "These chosen cards LEAVE your hand and go back onto your library (#{desc}). Score your LEAST useful or redundant cards in hand HIGHEST (excess lands, uncastable or dead situational cards) so you keep your strongest playable spells in hand! (Higher = put back onto library)",
+        "Put back"
+      }
+    else
+      {
+        "Which card should you choose for: #{desc}? Pick the highest-impact card for the current board and matchup (if choosing an opponent's card to discard, take their biggest threat or answer).",
+        "How strongly should you choose this card for: #{desc}?",
+        "Choose"
+      }
+    end
+  end
+
+  defp answer_sacrifice_or_cost_objects(kind, proj, prompt, opts, input, ctx, fallback) do
+    cands = Map.get(opts, :candidates, [])
+    mode = Map.get(opts, :mode)
+
+    if mode == :min_total_power do
+      desc = Map.get(prompt, :message) || format_kind(kind)
+      fallback_with_trace(proj, kind, desc, ctx, fallback)
+    else
+      min_k = Map.get(opts, :count) || Map.get(opts, :min, 1)
+      max_k = Map.get(opts, :count) || Map.get(opts, :max, min_k)
+      optional? = Map.get(opts, :optional?, false)
+      cost_kind = Map.get(opts, :cost_kind, :sacrifice)
+      desc = Map.get(prompt, :message) || "Sacrifice #{min_k} permanent#{plural(min_k)}"
+
+      if optional? do
+        ask_optional_cost_objects(
+          %{
+            kind: kind,
+            proj: proj,
+            input: input,
+            cands: cands,
+            bounds: {min_k, max_k},
+            cost_kind: cost_kind,
+            desc: desc
+          },
+          ctx,
+          fallback
+        )
+      else
+        run_cost_object_pick(kind, proj, input, cands, {min_k, max_k}, desc, ctx, fallback)
+      end
+    end
+  end
+
+  defp ask_optional_cost_objects(spec, ctx, fallback) do
+    qspec = %{
+      proj: spec.proj,
+      input: spec.input,
+      qkey: "opt_sac",
+      kind: spec.kind,
+      question: spec.desc,
+      instructions: "Should you #{spec.cost_kind} for this optional effect: #{spec.desc}?",
+      labels: {"Yes", "No"}
+    }
+
+    {do_it?, noul_trace, ctx} =
+      ask_noul(qspec, ctx, fn c ->
+        {ans, c2} = fallback.(c)
+        {ans != [], c2}
+      end)
+
+    if do_it?,
+      do:
+        run_cost_object_pick(
+          spec.kind,
+          spec.proj,
+          spec.input,
+          spec.cands,
+          spec.bounds,
+          spec.desc,
+          ctx,
+          fallback
+        ),
+      else: {[], noul_trace, ctx}
+  end
+
+  defp run_cost_object_pick(kind, proj, input, cands, bounds, desc, ctx, fallback) do
+    answer_card_selection(
+      %{
+        proj: proj,
+        input: input,
+        kind: kind,
+        qkey: "sac_obj",
+        question: desc,
+        single_instructions:
+          "Which permanent/card should you sacrifice or use to pay this cost (#{desc})? Prefer sacrificing the most expendable object (tokens, 0-mana artifacts, tapped/surplus lands) while keeping key threats.",
+        score_instructions:
+          "How expendable is this permanent to sacrifice/pay for (#{desc})? (Higher = sacrifice it)",
+        verb: "Sacrifice"
+      },
+      cands,
+      bounds,
+      ctx,
+      fallback
+    )
+  end
+
+  defp answer_choose_hybrid(proj, prompt, opts, input, ctx, fallback) do
+    alts = Map.get(opts, :alternatives, [])
+
+    case alts do
+      [] ->
+        fallback_with_trace(proj, :choose_hybrid, "Choose hybrid mana", ctx, fallback)
+
+      [only] ->
+        {only, nil, ctx}
+
+      many ->
+        items =
+          Enum.map(many, fn alt ->
+            lbl = format_hybrid_alt(alt)
+            {alt, "Pay #{lbl}", "Pay #{lbl}"}
+          end)
+
+        qspec = %{
+          proj: proj,
+          input: input,
+          qkey: "hybrid",
+          kind: :choose_hybrid,
+          question: Map.get(prompt, :message) || "Choose hybrid mana",
+          instructions:
+            "Which mana combination should you pay? Prefer a combination that preserves mana colors needed for other spells in your hand."
+        }
+
+        ask_choice(qspec, items, ctx, fallback)
+    end
+  end
+
+  defp answer_order_library_cards(proj, prompt, opts, input, ctx, fallback) do
+    cards = Map.get(opts, :cards, [])
+    dest = Map.get(opts, :destination)
+
+    if length(cards) <= 1 or dest == :bottom_any_order do
+      {Enum.map(cards, &card_id/1), nil, ctx}
+    else
+      order_top_library_cards(proj, prompt, cards, input, ctx, fallback)
+    end
+  end
+
+  defp order_top_library_cards(proj, prompt, cards, input, ctx, fallback) do
+    case CoordinatedDecision.plan_top_order(cards, proj) do
+      {:joint, items} ->
+        qspec = %{
+          proj: proj,
+          input: input,
+          qkey: "order_lib",
+          kind: :order_library_cards,
+          question: Map.get(prompt, :message) || "Order top of library",
+          instructions:
+            "Choose the exact top-to-bottom draw order for these cards on top of your library (first listed is drawn next)."
+        }
+
+        ask_choice(qspec, items, ctx, fallback)
+
+      :score ->
+        rank_by_score(
+          %{
+            proj: proj,
+            input: input,
+            kind: :order_library_cards,
+            question: Map.get(prompt, :message) || "Order top of library",
+            instructions: "How soon do you want to draw this card (higher = closer to TOP)?"
+          },
+          cards,
+          ctx,
+          fallback
+        )
+    end
+  end
+
+  defp answer_card_selection(_spec, [], _bounds, ctx, _fallback), do: {[], nil, ctx}
+
+  defp answer_card_selection(spec, cards, {min_k, max_k}, ctx, fallback) do
+    cond do
+      length(cards) <= min_k ->
+        {Enum.map(cards, &card_id/1), nil, ctx}
+
+      max_k == 1 and min_k in [0, 1] ->
+        answer_single_card_choice(spec, cards, min_k == 0, ctx, fallback)
+
+      true ->
+        score_spec = %{
+          proj: spec.proj,
+          input: spec.input,
+          kind: spec.kind,
+          question: spec.question,
+          instructions: spec.score_instructions,
+          verb: Map.get(spec, :verb, "Choose")
+        }
+
+        pick_k_by_score(score_spec, cards, {min_k, max_k}, ctx, fallback)
+    end
+  end
+
+  defp answer_single_card_choice(spec, cards, allow_none?, ctx, fallback) do
+    proj = spec.proj
+    verb = Map.get(spec, :verb, "Choose")
+
+    card_items =
+      cards
+      |> ActionDedup.dedup_cards(proj)
+      |> Enum.take(@max_choice_options)
+      |> Enum.map(fn {c, n} ->
+        {card_id(c), describe_card_with_count(c, n, proj), "#{verb} #{pretty_card(c, proj)}"}
+      end)
+
+    items =
+      if allow_none?,
+        do: [{:none, "Choose nothing", "Choose nothing"} | card_items],
+        else: card_items
+
+    qspec = %{
+      proj: proj,
+      input: spec.input,
+      qkey: spec.qkey,
+      kind: spec.kind,
+      question: spec.question,
+      instructions: spec.single_instructions
+    }
+
+    {picked, trace, ctx} =
+      ask_choice(qspec, items, ctx, fn c ->
+        case fallback.(c) do
+          {[], c2} -> {:none, c2}
+          {[h | _], c2} -> {h, c2}
+          {other, c2} -> {other, c2}
+        end
+      end)
+
+    ans = if picked == :none, do: [], else: [picked]
+    {ans, trace, ctx}
+  end
+
+  defp answer_scry_or_surveil(_proj, _input, [], %{keys: {yk, nk}}, ctx, _fallback) do
+    {%{yk => [], nk => []}, nil, ctx}
+  end
+
+  defp answer_scry_or_surveil(
+         proj,
+         input,
+         cards,
+         %{kind: kind, question: question, keys: {yk, nk} = keys, labels: {yl, nl} = labels},
+         ctx,
+         fallback
+       ) do
+    case CoordinatedDecision.plan_scry_or_surveil(cards, proj, keys, labels) do
+      {:single, only} ->
+        name = pretty_card(only, proj)
+        oid = card_id(only)
+
+        qspec = %{
+          proj: proj,
+          input: input,
+          qkey: to_string(kind),
+          kind: kind,
+          question: "#{question}: #{name}",
+          instructions:
+            "Keep #{describe_card(only, proj)} on TOP of your library? (YES = #{yl}, NO = #{nl})",
+          labels: {yl, nl}
+        }
+
+        {keep?, trace, ctx} =
+          ask_noul(qspec, ctx, fn c ->
+            {ans, c2} = fallback.(c)
+            {oid in Map.get(ans, yk, []), c2}
+          end)
+
+        dest = if keep?, do: yl, else: nl
+        result = if keep?, do: %{yk => [oid], nk => []}, else: %{yk => [], nk => [oid]}
+        outcomes = [%{object_id: oid, name: name, dest: dest, order: if(keep?, do: 1, else: nil)}]
+        {result, Map.put(trace, :card_outcomes, outcomes), ctx}
+
+      {:joint, plans} ->
+        outcome_by_result = Map.new(plans, fn {res, _api, _pretty, outs} -> {res, outs} end)
+        items = Enum.map(plans, fn {res, api, pretty, _outs} -> {res, api, pretty} end)
+
+        qspec = %{
+          proj: proj,
+          input: input,
+          qkey: to_string(kind),
+          kind: kind,
+          question: question,
+          instructions:
+            "Choose the best coordinated #{kind} plan (which cards stay on #{yl} and in what draw order vs #{nl})."
+        }
+
+        {chosen, trace, ctx} = ask_choice(qspec, items, ctx, fallback)
+        outcomes = Map.get(outcome_by_result, chosen, [])
+        tagged = if is_map(trace), do: Map.put(trace, :card_outcomes, outcomes), else: trace
+        {chosen, tagged, ctx}
+
+      {:partition, many} ->
+        qspec = %{
+          proj: proj,
+          input: input,
+          kind: kind,
+          question: question,
+          keys: keys,
+          labels: labels,
+          instructions: "Keep this card on TOP of your library? (YES = #{yl}, NO = #{nl})"
+        }
+
+        answer_partition(qspec, many, ctx, fallback)
+    end
+  end
+
+  defp append_revealed_hand(input, hand, _proj) when not is_list(hand) or hand == [], do: input
+
+  defp append_revealed_hand(input, hand, proj) do
+    cards_str = Enum.map_join(hand, "\n  ", &describe_card(&1, proj))
+    input <> "\n\nREVEALED OPPONENT HAND:\n  " <> cards_str
+  end
+
+  defp format_hybrid_alt(alt) when is_map(alt), do: ManaCost.format(alt)
+  defp format_hybrid_alt(other), do: inspect(other)
+
+  defp describe_card_with_count(card, 1, proj), do: describe_card(card, proj)
+
+  defp describe_card_with_count(card, count, proj),
+    do: "#{describe_card(card, proj)} (#{count} identical copies)"
+
+  defp unwrap_first_fallback(c, fallback, items) do
+    case fallback.(c) do
+      {[h | _], c2} -> {h, c2}
+      {_, c2} -> {elem(hd(items), 0), c2}
+    end
+  end
+
+  defp answer_choose_targets(proj, input, opts, ctx, fallback) do
+    legal = Map.get(opts, :legal_targets, [])
+    min_t = Map.get(opts, :min_targets, 1)
+    max_t = Map.get(opts, :max_targets, 1)
+    desc = Map.get(opts, :description, "Choose target")
+
+    cond do
+      legal == [] ->
+        {[], nil, ctx}
+
+      length(legal) == 1 and min_t == 1 ->
+        {[hd(legal)], nil, ctx}
+
+      min_t == 1 and max_t == 1 ->
+        items =
+          legal
+          |> Enum.take(@max_choice_options)
+          |> Enum.map(&{&1, describe_target(&1, proj), pretty_target(&1, proj)})
+
+        qspec = %{
+          proj: proj,
+          input: input,
+          qkey: "target",
+          kind: :targets,
+          question: "Choose target",
+          instructions:
+            "Choose the best target (#{desc}). Kill or disrupt opponent threats; buff or protect your own."
+        }
+
+        {picked, trace, ctx} =
+          ask_choice(qspec, items, ctx, fn c ->
+            {[first | _], c2} = fallback.(c)
+            {first, c2}
+          end)
+
+        {[picked], trace, ctx}
+
+      true ->
+        items =
+          legal
+          |> Enum.take(40)
+          |> Enum.map(&{&1, describe_target(&1, proj), pretty_target(&1, proj)})
+
+        pick_targets_by_score(
+          proj,
+          input,
+          items,
+          {min_t, min(max_t, length(items))},
+          desc,
+          ctx,
+          fallback
+        )
+    end
+  end
+
+  # --- Coordinated Combat Decisions ---
+
+  defp answer_declare_attackers(proj, input, opts, ctx, fallback) do
+    candidates = Map.get(opts, :candidates, [])
+    valid_targets = Map.get(opts, :valid_targets, [])
+
+    if candidates == [] or valid_targets == [] do
+      {%{}, nil, ctx}
+    else
+      case CoordinatedDecision.plan_attackers(proj, candidates, valid_targets, &describe_target/2) do
+        {:joint, items} ->
+          qspec = %{
+            proj: proj,
+            input: input,
+            qkey: "attackers",
+            kind: :attackers,
+            question: "Declare attackers",
+            instructions:
+              "Choose your complete attack squad for this combat. Attack when profitable, racing, or pushing lethal; hold back creatures that get eaten for free or are needed to survive the crackback."
+          }
+
+          ask_choice(qspec, items, ctx, fallback)
+
+        {:sequential, ordered_ids} ->
+          run_sequential_attackers(proj, input, ordered_ids, valid_targets, ctx, fallback)
+      end
+    end
+  end
+
+  defp run_sequential_attackers(proj, base_input, ordered_ids, valid_targets, ctx, fallback) do
+    by_id = StateFormatter.index_objects(proj)
+
+    result =
+      Enum.reduce_while(
+        ordered_ids,
+        {:ok, %{}, [], [], %{latency_ms: 0, input_tokens: 0}, ctx},
+        &step_sequential_attacker(&1, &2, proj, base_input, valid_targets, by_id)
+      )
+
+    case result do
+      {:ok, assignments, _committed, subs_rev, call_meta, c2} ->
+        headline = combat_headline(:attackers, map_size(assignments))
+
+        trace =
+          base_trace(proj, c2, :attackers, headline, "Declare attackers", :probability, call_meta)
+          |> Map.put(:sub_decisions, Enum.reverse(subs_rev))
+
+        {assignments, trace, c2}
+
+      {:error, reason, c2} ->
+        {ans, c3} = fallback.(c2)
+
+        {ans, build_fallback_trace(proj, c3, :attackers, "Declare attackers", inspect(reason)),
+         c3}
+    end
+  end
+
+  defp step_sequential_attacker(
+         aid,
+         {:ok, acc_map, committed_labels, subs_rev, meta_acc, c},
+         proj,
+         base_input,
+         valid_targets,
+         by_id
+       ) do
+    step_input = append_committed(base_input, "ATTACKERS", committed_labels)
+
+    case ask_single_attacker(proj, step_input, aid, valid_targets, by_id, c) do
+      {:ok, chosen_tgt, sub, call_meta, c2} ->
+        {next_map, next_committed} =
+          record_attacker_choice(acc_map, committed_labels, aid, chosen_tgt, sub.subject, proj)
+
+        {:cont,
+         {:ok, next_map, next_committed, [sub | subs_rev], merge_call_meta(meta_acc, call_meta),
+          c2}}
+
+      {:error, reason, c2} ->
+        {:halt, {:error, reason, c2}}
+    end
+  end
+
+  defp record_attacker_choice(acc_map, committed, _aid, nil, _subject, _proj),
+    do: {acc_map, committed}
+
+  defp record_attacker_choice(acc_map, committed, aid, chosen_tgt, subject, proj) do
+    lbl = "#{subject} -> #{pretty_target(chosen_tgt, proj)}"
+    {Map.put(acc_map, aid, chosen_tgt), committed ++ [lbl]}
+  end
+
+  defp ask_single_attacker(proj, step_input, aid, valid_targets, by_id, ctx) do
+    obj = Map.get(by_id, aid)
+    api_label = StateFormatter.short_obj_label(obj, aid)
+    pretty_name = pretty_obj_name(obj, aid)
+
+    raw_opts =
+      [{nil, "Do not attack (keep #{api_label} back to block)", "Hold back"}] ++
+        Enum.map(valid_targets, fn tgt ->
+          {tgt, "Attack #{describe_target(tgt, proj)} with #{api_label}",
+           "Attack #{pretty_target(tgt, proj)}"}
+        end)
+
+    run_single_combat_step(
+      step_input,
+      "atk_#{aid}",
+      "Should #{api_label} join the attack given the attackers already committed? Attack when profitable or pushing lethal; hold back if opponent can profitably block.",
+      pretty_name,
+      "Hold back",
+      raw_opts,
+      ctx
+    )
+  end
+
+  defp answer_declare_blockers(proj, input, opts, ctx, fallback) do
+    candidates = Map.get(opts, :candidates, [])
+    attackers = Map.get(opts, :attackers, [])
+
+    if candidates == [] or attackers == [] do
+      {%{}, nil, ctx}
+    else
+      case CoordinatedDecision.plan_blockers(proj, candidates, attackers) do
+        {:auto, empty} ->
+          {empty, nil, ctx}
+
+        {:joint, items} ->
+          qspec = %{
+            proj: proj,
+            input: input,
+            qkey: "blockers",
+            kind: :blockers,
+            question: "Declare blockers",
+            instructions:
+              "Choose your complete coordinated blocking plan for this combat. Prefer profitable blocks, clean trades against bigger threats, double-blocks that kill an attacker, or chump-blocking to prevent lethal damage."
+          }
+
+          ask_choice(qspec, items, ctx, fallback)
+
+        {:sequential, legal_pairs} ->
+          run_sequential_blockers(proj, input, legal_pairs, ctx, fallback)
+      end
+    end
+  end
+
+  defp run_sequential_blockers(proj, base_input, legal_pairs, ctx, fallback) do
+    by_id = StateFormatter.index_objects(proj)
+
+    result =
+      Enum.reduce_while(
+        legal_pairs,
+        {:ok, %{}, [], [], %{latency_ms: 0, input_tokens: 0}, ctx},
+        &step_sequential_blocker(&1, &2, base_input, by_id)
+      )
+
+    case result do
+      {:ok, assignments, _committed, subs_rev, call_meta, c2} ->
+        headline = combat_headline(:blockers, map_size(assignments))
+
+        trace =
+          base_trace(proj, c2, :blockers, headline, "Declare blockers", :probability, call_meta)
+          |> Map.put(:sub_decisions, Enum.reverse(subs_rev))
+
+        {assignments, trace, c2}
+
+      {:error, reason, c2} ->
+        {ans, c3} = fallback.(c2)
+        {ans, build_fallback_trace(proj, c3, :blockers, "Declare blockers", inspect(reason)), c3}
+    end
+  end
+
+  defp step_sequential_blocker(
+         {bid, legal_atks},
+         {:ok, acc_map, committed_labels, subs_rev, meta_acc, c},
+         base_input,
+         by_id
+       ) do
+    step_input = append_committed(base_input, "BLOCKS", committed_labels)
+
+    case ask_single_blocker(step_input, bid, legal_atks, by_id, c) do
+      {:ok, chosen_atks, sub, call_meta, c2} ->
+        {next_map, next_committed} =
+          record_blocker_choice(acc_map, committed_labels, bid, chosen_atks, sub.subject, by_id)
+
+        {:cont,
+         {:ok, next_map, next_committed, [sub | subs_rev], merge_call_meta(meta_acc, call_meta),
+          c2}}
+
+      {:error, reason, c2} ->
+        {:halt, {:error, reason, c2}}
+    end
+  end
+
+  defp record_blocker_choice(acc_map, committed, bid, [aid], subject, by_id) do
+    lbl = "#{subject} blocks #{pretty_obj_name(Map.get(by_id, aid), aid)}"
+    {Map.put(acc_map, bid, [aid]), committed ++ [lbl]}
+  end
+
+  defp record_blocker_choice(acc_map, committed, _bid, _chosen, _subject, _by_id),
+    do: {acc_map, committed}
+
+  defp ask_single_blocker(step_input, bid, legal_atks, by_id, ctx) do
+    b_obj = Map.get(by_id, bid)
+    b_api = StateFormatter.short_obj_label(b_obj, bid)
+    b_pretty = pretty_obj_name(b_obj, bid)
+
+    raw_opts =
+      [{nil, "Do not block with #{b_api}", "No block"}] ++
+        Enum.map(legal_atks, fn aid ->
+          a_obj = Map.get(by_id, aid)
+
+          {[aid], "Block #{StateFormatter.short_obj_label(a_obj, aid)} with #{b_api}",
+           "Block #{pretty_obj_name(a_obj, aid)}"}
+        end)
+
+    run_single_combat_step(
+      step_input,
+      "blk_#{bid}",
+      "Should #{b_api} block one of these legal attackers, taking already-committed blocks into account? Prefer profitable blocks, clean trades, coordinated double-blocks, or preventing lethal.",
+      b_pretty,
+      "No block",
+      raw_opts,
+      ctx
+    )
+  end
+
+  defp run_single_combat_step(
+         step_input,
+         qkey,
+         instructions,
+         subject,
+         default_label,
+         raw_opts,
+         ctx
+       ) do
+    {shuffled, rng} = shuffle(raw_opts, ctx.rng)
+    ctx = %{ctx | rng: rng}
+
+    indexed =
+      shuffled
+      |> Enum.with_index()
+      |> Enum.map(fn {{val, api_desc, pretty_desc}, idx} ->
+        {"o" <> String.pad_leading(Integer.to_string(idx), 3, "0"), val, api_desc, pretty_desc}
+      end)
+
+    criteria = Map.new(indexed, fn {k, _v, api_desc, _p} -> {k, api_desc} end)
+
+    questions = %{
+      qkey => %{"type" => "choice", "instructions" => instructions, "criteria" => criteria}
+    }
+
+    case call_api(step_input, questions, ctx) do
+      {:ok, answers, call_meta, c2} ->
+        ans = Map.get(answers, qkey, %{})
+        {chosen_key, _non_top?, c3} = sample_choice_answer(ans, c2)
+
+        opt_entries =
+          build_choice_options(indexed, Map.get(ans, "probabilities", %{}), chosen_key)
+
+        chosen_entry = Enum.find(opt_entries, & &1.chosen?)
+        chosen_val = lookup_option_value(indexed, chosen_key)
+
+        sub = %{
+          subject: subject,
+          chosen_label: (chosen_entry && chosen_entry.label) || default_label,
+          top_prob: chosen_entry && chosen_entry.prob,
+          options: opt_entries
+        }
+
+        tagged_meta =
+          Map.update(call_meta, :prompt_requests, [], fn reqs ->
+            Enum.map(reqs, &Map.put(&1, :label, subject))
+          end)
+
+        {:ok, chosen_val, sub, tagged_meta, c3}
+
+      {:error, reason, c2} ->
+        {:error, reason, c2}
+    end
+  end
+
+  defp append_committed(input, _kind_label, []), do: input
+
+  defp append_committed(input, kind_label, labels) do
+    input <> "\nALREADY COMMITTED #{kind_label} THIS COMBAT: " <> Enum.join(labels, "; ")
+  end
+
+  defp merge_call_meta(a, b) do
+    %{
+      latency_ms: Map.get(a, :latency_ms, 0) + Map.get(b, :latency_ms, 0),
+      input_tokens: Map.get(a, :input_tokens, 0) + Map.get(b, :input_tokens, 0),
+      prompt_requests: Map.get(a, :prompt_requests, []) ++ Map.get(b, :prompt_requests, [])
+    }
+  end
+
+  defp lookup_option_value(opts_list, key) do
+    Enum.find_value(opts_list, fn {k, val, _api, _pretty} -> if k == key, do: val end)
+  end
+
+  defp combat_headline(:attackers, 0), do: "No attackers declared"
+  defp combat_headline(:attackers, n), do: "Attack with #{n} creature#{plural(n)}"
+  defp combat_headline(:blockers, 0), do: "No blocks declared"
+  defp combat_headline(:blockers, n), do: "Block with #{n} creature#{plural(n)}"
+
+  # --- Core API Question Primitives ---
+
+  defp ask_noul(
+         %{
+           proj: proj,
+           input: input,
+           qkey: qkey,
+           kind: kind,
+           question: question,
+           labels: {yes_l, no_l}
+         } = qspec,
+         ctx,
+         fallback
+       ) do
+    questions = %{qkey => %{"type" => "noul", "instructions" => qspec.instructions}}
+
+    case call_api(input, questions, ctx) do
+      {:ok, answers, call_meta, ctx} ->
+        p_yes = clamp_prob(get_in(answers, [qkey, "noul"]) || 0.5)
+        p_no = Float.round(1.0 - p_yes, 4)
+        yes? = p_yes >= 0.5
+
+        options =
+          [
+            %{label: yes_l, prob: p_yes, score: nil, chosen?: yes?},
+            %{label: no_l, prob: p_no, score: nil, chosen?: not yes?}
+          ]
+          |> Enum.sort_by(&(-(&1.prob || 0.0)))
+
+        headline = if yes?, do: yes_l, else: no_l
+
+        trace =
+          base_trace(proj, ctx, kind, headline, question, :yes_no, call_meta)
+          |> Map.put(:options, options)
+
+        {yes?, trace, ctx}
+
+      {:error, reason, ctx} ->
+        {ans, ctx2} = fallback.(ctx)
+        {ans, build_fallback_trace(proj, ctx2, kind, question, inspect(reason)), ctx2}
+    end
+  end
+
+  defp ask_choice(_qspec, [{only, _, _}], ctx, _fallback), do: {only, nil, ctx}
+
+  defp ask_choice(%{proj: proj, kind: kind, question: question}, [], ctx, fallback) do
+    fallback_with_trace(proj, kind, question, ctx, fallback)
+  end
+
+  defp ask_choice(
+         %{proj: proj, input: input, qkey: qkey, kind: kind, question: question} = qspec,
+         items,
+         ctx,
+         fallback
+       ) do
+    {shuffled_items, rng} = shuffle(items, ctx.rng)
+    ctx = %{ctx | rng: rng}
+
+    indexed =
+      shuffled_items
+      |> Enum.with_index()
+      |> Enum.map(fn {{val, api_desc, pretty_desc}, idx} ->
+        {"o" <> String.pad_leading(Integer.to_string(idx), 3, "0"), val, api_desc, pretty_desc}
+      end)
+
+    criteria = Map.new(indexed, fn {k, _v, api_desc, _pretty} -> {k, api_desc} end)
+    by_key = Map.new(indexed, fn {k, v, _api, pretty} -> {k, {v, pretty}} end)
+
+    questions = %{
+      qkey => %{"type" => "choice", "instructions" => qspec.instructions, "criteria" => criteria}
+    }
+
+    case call_api(input, questions, ctx) do
+      {:ok, answers, call_meta, ctx} ->
+        decode_choice_response(
+          qspec,
+          indexed,
+          by_key,
+          Map.get(answers, qkey, %{}),
+          call_meta,
+          ctx,
+          fallback
+        )
+
+      {:error, reason, ctx} ->
+        {val, ctx2} = fallback.(ctx)
+        {val, build_fallback_trace(proj, ctx2, kind, question, inspect(reason)), ctx2}
+    end
+  end
+
+  defp decode_choice_response(qspec, indexed, by_key, ans, call_meta, ctx, fallback) do
+    {chosen_key, sampled_non_top?, ctx} = sample_choice_answer(ans, ctx)
+    probs = Map.get(ans, "probabilities", %{})
+
+    case Map.fetch(by_key, chosen_key) do
+      {:ok, {val, pretty_chosen}} ->
+        opt_entries = build_choice_options(indexed, probs, chosen_key)
+
+        trace =
+          base_trace(
+            qspec.proj,
+            ctx,
+            qspec.kind,
+            pretty_chosen,
+            qspec.question,
+            :probability,
+            call_meta
+          )
+          |> Map.put(:options, Enum.take(opt_entries, 8))
+          |> Map.put(:sampled_non_top?, sampled_non_top?)
+
+        {val, trace, ctx}
+
+      :error ->
+        {val, ctx2} = fallback.(ctx)
+
+        {val,
+         build_fallback_trace(
+           qspec.proj,
+           ctx2,
+           qspec.kind,
+           qspec.question,
+           "unmatched choice key"
+         ), ctx2}
+    end
+  end
+
+  defp answer_partition(%{keys: {yes_key, no_key}}, [], ctx, _fallback) do
+    {%{yes_key => [], no_key => []}, nil, ctx}
+  end
+
+  defp answer_partition(
+         %{proj: proj, input: input, kind: kind, question: question} = qspec,
+         cards,
+         ctx,
+         fallback
+       ) do
+    questions =
+      Map.new(cards, fn c ->
+        {"c_#{card_id(c)}",
+         %{
+           "type" => "noul",
+           "instructions" => "#{qspec.instructions} Card: #{describe_card(c, proj)}"
+         }}
+      end)
+
+    case call_api(input, questions, ctx) do
+      {:ok, answers, call_meta, ctx} ->
+        {result_map, headline, subs} = decode_partition_answers(qspec, cards, answers)
+
+        trace =
+          base_trace(proj, ctx, kind, headline, question, :yes_no, call_meta)
+          |> Map.put(:sub_decisions, subs)
+
+        {result_map, trace, ctx}
+
+      {:error, reason, ctx} ->
+        {ans, ctx2} = fallback.(ctx)
+        {ans, build_fallback_trace(proj, ctx2, kind, question, inspect(reason)), ctx2}
+    end
+  end
+
+  defp decode_partition_answers(
+         %{proj: proj, question: question, keys: {yk, nk}, labels: {yl, nl}},
+         cards,
+         answers
+       ) do
+    {yes_rev, no_rev, subs_rev} =
+      Enum.reduce(cards, {[], [], []}, fn c, {y_acc, n_acc, s_acc} ->
+        oid = card_id(c)
+        p = clamp_prob(get_in(answers, ["c_#{oid}", "noul"]) || 0.5)
+        keep? = p >= 0.5
+        sub = build_partition_sub(pretty_card(c, proj), p, keep?, {yl, nl})
+
+        if keep?,
+          do: {[oid | y_acc], n_acc, [sub | s_acc]},
+          else: {y_acc, [oid | n_acc], [sub | s_acc]}
+      end)
+
+    yes_list = Enum.reverse(yes_rev)
+    no_list = Enum.reverse(no_rev)
+    headline = "#{question}: #{length(yes_list)} #{yl}, #{length(no_list)} #{nl}"
+    {%{yk => yes_list, nk => no_list}, headline, Enum.reverse(subs_rev)}
+  end
+
+  defp build_partition_sub(name, p, keep?, {yes_lbl, no_lbl}) do
+    p_no = Float.round(1.0 - p, 4)
+
+    %{
+      subject: name,
+      chosen_label: if(keep?, do: yes_lbl, else: no_lbl),
+      top_prob: if(keep?, do: p, else: p_no),
+      options: [
+        %{label: yes_lbl, prob: p, score: nil, chosen?: keep?},
+        %{label: no_lbl, prob: p_no, score: nil, chosen?: not keep?}
+      ]
+    }
+  end
+
+  defp pick_k_by_score(%{proj: proj} = qspec, cards, {min_k, max_k}, ctx, fallback) do
+    ids = Enum.map(cards, &card_id/1)
+
+    if length(ids) <= min_k do
+      {ids, nil, ctx}
+    else
+      run_pick_k_by_score(qspec, proj, cards, {min_k, max_k}, ctx, fallback)
+    end
+  end
+
+  defp run_pick_k_by_score(
+         %{input: input, kind: kind, question: question} = qspec,
+         proj,
+         cards,
+         {min_k, max_k},
+         ctx,
+         fallback
+       ) do
+    questions =
+      Map.new(cards, fn c ->
+        {"c_#{card_id(c)}",
+         %{
+           "type" => "score",
+           "instructions" => "#{qspec.instructions} Card: #{describe_card(c, proj)}",
+           "criteria" => ["Strongly no", "Lean no", "Neutral", "Lean yes", "Strongly yes"]
+         }}
+      end)
+
+    case call_api(input, questions, ctx) do
+      {:ok, answers, call_meta, ctx} ->
+        scored = score_cards(cards, answers, proj)
+
+        {chosen_ids, options, headline} =
+          finalize_scored_picks(scored, min_k, max_k, 2.2, Map.get(qspec, :verb, "Choose"))
+
+        trace =
+          base_trace(proj, ctx, kind, headline, question, :score, call_meta)
+          |> Map.put(:options, Enum.take(options, 8))
+
+        {chosen_ids, trace, ctx}
+
+      {:error, reason, ctx} ->
+        {ans, ctx2} = fallback.(ctx)
+        {ans, build_fallback_trace(proj, ctx2, kind, question, inspect(reason)), ctx2}
+    end
+  end
+
+  defp rank_by_score(
+         %{proj: proj, input: input, kind: kind, question: question} = qspec,
+         cards,
+         ctx,
+         fallback
+       ) do
+    questions =
+      Map.new(cards, fn c ->
+        {"c_#{card_id(c)}",
+         %{
+           "type" => "score",
+           "instructions" => "#{qspec.instructions} Card: #{describe_card(c, proj)}",
+           "criteria" => ["Lowest priority", "Low", "Medium", "High", "Top priority"]
+         }}
+      end)
+
+    case call_api(input, questions, ctx) do
+      {:ok, answers, call_meta, ctx} ->
+        scored = score_cards(cards, answers, proj)
+        ordered_ids = Enum.map(scored, &elem(&1, 0))
+
+        options =
+          Enum.map(scored, fn {_id, label, sc} ->
+            %{label: label, prob: nil, score: sc, chosen?: true}
+          end)
+
+        headline = "Top → " <> Enum.map_join(Enum.take(scored, 3), ", ", &elem(&1, 1))
+
+        trace =
+          base_trace(proj, ctx, kind, headline, question, :score, call_meta)
+          |> Map.put(:options, Enum.take(options, 8))
+
+        {ordered_ids, trace, ctx}
+
+      {:error, reason, ctx} ->
+        {ans, ctx2} = fallback.(ctx)
+        {ans, build_fallback_trace(proj, ctx2, kind, question, inspect(reason)), ctx2}
+    end
+  end
+
+  defp score_cards(cards, answers, proj) do
+    cards
+    |> Enum.map(fn c ->
+      oid = card_id(c)
+      sc = Float.round((get_in(answers, ["c_#{oid}", "score"]) || 2.0) * 1.0, 2)
+      {oid, pretty_card(c, proj), sc}
+    end)
+    |> Enum.sort_by(&(-elem(&1, 2)))
+  end
+
+  defp pick_targets_by_score(proj, input, items, {min_k, max_k}, desc, ctx, fallback) do
+    questions =
+      items
+      |> Enum.with_index()
+      |> Map.new(fn {{_tgt, api_label, _pretty}, idx} ->
+        {"t_#{idx}",
+         %{
+           "type" => "score",
+           "instructions" => "How strongly should you target #{api_label} for (#{desc})?",
+           "criteria" => ["Bad target", "Poor", "Neutral", "Good", "Best target"]
+         }}
+      end)
+
+    case call_api(input, questions, ctx) do
+      {:ok, answers, call_meta, ctx} ->
+        scored =
+          items
+          |> Enum.with_index()
+          |> Enum.map(fn {{tgt, _api, pretty}, idx} ->
+            sc = Float.round((get_in(answers, ["t_#{idx}", "score"]) || 2.0) * 1.0, 2)
+            {tgt, pretty, sc}
+          end)
+          |> Enum.sort_by(&(-elem(&1, 2)))
+
+        {chosen_tgts, options, headline} =
+          finalize_scored_picks(scored, min_k, max_k, 2.3, "Target")
+
+        trace =
+          base_trace(proj, ctx, :targets, headline, "Choose targets (#{desc})", :score, call_meta)
+          |> Map.put(:options, Enum.take(options, 8))
+
+        {chosen_tgts, trace, ctx}
+
+      {:error, reason, ctx} ->
+        {ans, ctx2} = fallback.(ctx)
+        {ans, build_fallback_trace(proj, ctx2, :targets, "Choose targets", inspect(reason)), ctx2}
+    end
+  end
+
+  defp finalize_scored_picks(scored, min_k, max_k, threshold, verb) do
+    want =
+      if min_k == max_k do
+        min_k
+      else
+        above = Enum.count(scored, fn {_id, _label, sc} -> sc >= threshold end)
+        max(min_k, min(max_k, above))
+      end
+
+    picked = Enum.take(scored, want)
+    chosen_ids = Enum.map(picked, &elem(&1, 0))
+    chosen_set = MapSet.new(chosen_ids)
+
+    options =
+      Enum.map(scored, fn {id, label, sc} ->
+        %{label: label, prob: nil, score: sc, chosen?: MapSet.member?(chosen_set, id)}
+      end)
+
+    chosen_names = Enum.map_join(picked, ", ", &elem(&1, 1))
+    headline = if chosen_names == "", do: "None", else: "#{verb} #{chosen_names}"
+    {chosen_ids, options, headline}
+  end
+
+  # --- Heuristic / Demo Backend ---
+
+  defp answer_prompt_heuristic(proj, %{kind: kind} = prompt, recent_events, ctx) do
+    t0 = System.monotonic_time(:millisecond)
+    {ans, next_ctx} = Heuristic.answer_prompt(proj, prompt, recent_events, ctx)
+    dt = max(System.monotonic_time(:millisecond) - t0, 1)
+
+    headline = format_prompt_answer_headline(kind, ans, proj)
+    question = Map.get(prompt, :message) || format_kind(kind)
+
+    trace =
+      base_trace(proj, next_ctx, kind, headline, question, :heuristic, %{
+        latency_ms: dt,
+        input_tokens: 0
+      })
+      |> Map.put(:options, [%{label: headline, prob: nil, score: nil, chosen?: true}])
+
+    {ans, trace, next_ctx}
+  end
+
+  defp build_heuristic_choice_trace(proj, kind, question, items, chosen, ctx) do
+    chosen_pretty =
+      Enum.find_value(items, pretty_legal_action(chosen, proj), fn {act, _api, pretty} ->
+        if act == chosen, do: pretty
+      end)
+
+    options =
+      items
+      |> Enum.take(8)
+      |> Enum.map(fn {act, _api, pretty} ->
+        %{label: pretty, prob: nil, score: nil, chosen?: act == chosen}
+      end)
+
+    base_trace(proj, ctx, kind, chosen_pretty, question, :heuristic, %{
+      latency_ms: 1,
+      input_tokens: 0
+    })
+    |> Map.put(:options, options)
+  end
+
+  defp fallback_with_trace(proj, kind, question, ctx, fallback) do
+    {ans, ctx2} = fallback.(ctx)
+    headline = format_prompt_answer_headline(kind, ans, proj)
+
+    trace =
+      base_trace(proj, ctx2, kind, headline, question, :heuristic, %{
+        latency_ms: 0,
+        input_tokens: 0
+      })
+      |> Map.put(:options, [%{label: headline, prob: nil, score: nil, chosen?: true}])
+      |> Map.put(:fallback?, true)
+      |> Map.put(:fallback_reason, "heuristic prompt handler")
+
+    {ans, trace, ctx2}
+  end
+
+  defp build_fallback_trace(proj, ctx, kind, question, reason) do
+    base_trace(proj, ctx, kind, "Fallback to heuristic", question, :heuristic, %{
+      latency_ms: 0,
+      input_tokens: 0
+    })
+    |> Map.put(:fallback?, true)
+    |> Map.put(:fallback_reason, reason)
+  end
+
+  defp base_trace(proj, ctx, kind, headline, question, metric, call_meta) do
+    %{
+      player_id: proj.viewer_id,
+      player_name: ctx.player_name,
+      backend: ctx.backend,
+      model: ctx.model,
+      deck_name: ctx.deck_name,
+      turn: Map.get(proj, :turn_number, 0),
+      phase: Map.get(proj, :phase),
+      step: Map.get(proj, :step) || Map.get(proj, :phase),
+      kind: kind,
+      headline: headline,
+      question: question,
+      metric: metric,
+      options: [],
+      sub_decisions: [],
+      prompt_requests: Map.get(call_meta, :prompt_requests, []),
+      latency_ms: Map.get(call_meta, :latency_ms, 0),
+      input_tokens: Map.get(call_meta, :input_tokens, 0),
+      sampled_non_top?: false,
+      fallback?: false,
+      fallback_reason: nil
+    }
+  end
+
+  defp build_choice_options(indexed, probs, chosen_key) do
+    options =
+      Enum.map(indexed, fn {key, _val, _api, pretty} ->
+        prob =
+          case Map.get(probs, key) do
+            p when is_number(p) -> clamp_prob(p)
+            _ -> nil
+          end
+
+        %{label: pretty, prob: prob, score: nil, chosen?: key == chosen_key}
+      end)
+
+    if Enum.any?(options, &(not is_nil(&1.prob))) do
+      Enum.sort_by(options, &(-(&1.prob || 0.0)))
+    else
+      Enum.sort_by(options, &if(&1.chosen?, do: 0, else: 1))
+    end
+  end
+
+  # --- Probability Sampling ---
+
+  defp sample_choice_answer(
+         %{"probabilities" => probs} = ans,
+         %{temperature: temp, rng: rng} = ctx
+       )
+       when is_map(probs) and map_size(probs) > 0 do
+    top_key = probs |> Enum.max_by(&elem(&1, 1)) |> elem(0)
+
+    if temp <= 0.05 do
+      {top_key, false, ctx}
+    else
+      {chosen, next_rng} = weighted_sample(probs, temp, rng, Map.get(ans, "choice") || top_key)
+      {chosen, chosen != top_key, %{ctx | rng: next_rng}}
+    end
+  end
+
+  defp sample_choice_answer(ans, ctx), do: {Map.get(ans, "choice"), false, ctx}
+
+  defp weighted_sample(probs, temp, rng, fallback_key) do
+    inv_t = 1.0 / temp
+    weighted = Enum.map(probs, fn {k, p} -> {k, :math.pow(max(p, 1.0e-6), inv_t)} end)
+    total = Enum.reduce(weighted, 0.0, fn {_k, w}, acc -> acc + w end)
+    {u, next_rng} = :rand.uniform_s(rng)
+    target = u * total
+
+    chosen =
+      Enum.reduce_while(weighted, 0.0, fn {k, w}, acc ->
+        next = acc + w
+        if next >= target, do: {:halt, k}, else: {:cont, next}
+      end)
+
+    {if(is_binary(chosen), do: chosen, else: fallback_key), next_rng}
+  end
+
+  # --- HTTP Transport (Jev & Gemini Decision) ---
+
+  defp call_api(input, questions, ctx, attempt \\ 1) do
+    {endpoint, payload, auth_header} = build_api_request(ctx, input, questions)
+    body = JSON.encode!(payload)
+    est_tokens = max(div(byte_size(body), 4), 100)
+    pace_wait(ctx.pacer_pid, est_tokens)
+
+    headers = [
+      auth_header,
+      {~c"content-type", ~c"application/json"},
+      {~c"connection", ~c"close"}
+    ]
+
+    t0 = System.monotonic_time(:millisecond)
+    response = perform_http_post(ctx.http_fun, endpoint, headers, body)
+    dt = System.monotonic_time(:millisecond) - t0
+    handle_api_response(response, dt, est_tokens, input, questions, ctx, attempt)
+  end
+
+  defp build_api_request(%{backend: :jev} = ctx, input, questions) do
+    {@jev_endpoint, %{"model" => ctx.model, "state" => input, "questions" => questions},
+     {~c"authorization", String.to_charlist("Bearer " <> to_string(ctx.api_key))}}
+  end
+
+  defp build_api_request(%{backend: :gemini} = ctx, input, questions) do
+    {@gemini_endpoint, %{"model" => ctx.model, "input" => input, "questions" => questions},
+     {~c"x-goog-api-key", String.to_charlist(to_string(ctx.api_key))}}
+  end
+
+  defp handle_api_response(
+         {:ok, {200, _h, resp_body}},
+         dt,
+         est_tokens,
+         input,
+         questions,
+         ctx,
+         _att
+       ) do
+    case JSON.decode(resp_body) do
+      {:ok, decoded} when is_map(decoded) ->
+        usage = Map.get(decoded, "usage", %{})
+
+        tokens =
+          Map.get(usage, "total_input_tokens") || Map.get(usage, "input_tokens") || est_tokens
+
+        pace_record(ctx.pacer_pid, tokens)
+        ctx = record_call(ctx, tokens, dt)
+
+        prompt_req = %{
+          field: if(ctx.backend == :jev, do: "state", else: "input"),
+          model: ctx.model,
+          observation: input,
+          questions: questions,
+          label: nil
+        }
+
+        call_meta = %{
+          latency_ms: dt,
+          input_tokens: tokens,
+          prompt_requests: [prompt_req]
+        }
+
+        {:ok, Map.get(decoded, "answers", %{}), call_meta, ctx}
+
+      _ ->
+        {:error, :invalid_json, bump_api_error(ctx, :invalid_json)}
+    end
+  end
+
+  defp handle_api_response(
+         {:ok, {429, resp_headers, resp_body}},
+         _dt,
+         _est,
+         input,
+         questions,
+         ctx,
+         attempt
+       )
+       when attempt < 5 do
+    Process.sleep(retry_after_ms(resp_headers, attempt))
+    err = {:http, 429, String.slice(to_string(resp_body), 0, 120)}
+    call_api(input, questions, bump_retry(ctx, err), attempt + 1)
+  end
+
+  defp handle_api_response(
+         {:ok, {status, _h, resp_body}},
+         _dt,
+         _est,
+         input,
+         questions,
+         ctx,
+         attempt
+       )
+       when status in [500, 502, 503, 504] and attempt < 4 do
+    Process.sleep(attempt * 800)
+    err = {:http, status, String.slice(to_string(resp_body), 0, 120)}
+    call_api(input, questions, bump_retry(ctx, err), attempt + 1)
+  end
+
+  defp handle_api_response({:ok, {status, _h, resp_body}}, _dt, _est, _in, _q, ctx, _attempt) do
+    err = {:http, status, String.slice(to_string(resp_body), 0, 120)}
+    {:error, err, bump_api_error(ctx, err)}
+  end
+
+  defp handle_api_response({:error, reason}, _dt, _est, input, questions, ctx, attempt)
+       when attempt < 3 do
+    Process.sleep(attempt * 500)
+    call_api(input, questions, bump_retry(ctx, {:transport, reason}), attempt + 1)
+  end
+
+  defp handle_api_response({:error, reason}, _dt, _est, _in, _q, ctx, _attempt) do
+    {:error, {:transport, reason}, bump_api_error(ctx, {:transport, reason})}
+  end
+
+  defp perform_http_post(http_fun, endpoint, headers, body) when is_function(http_fun, 3) do
+    http_fun.(endpoint, headers, body)
+  end
+
+  defp perform_http_post(nil, endpoint, headers, body) do
+    http_opts = [
+      timeout: 15_000,
+      connect_timeout: 6_000,
+      ssl: [
+        verify: :verify_peer,
+        cacerts: :public_key.cacerts_get(),
+        customize_hostname_check: [
+          match_fun: :public_key.pkix_verify_hostname_match_fun(:https)
+        ]
+      ]
+    ]
+
+    case :httpc.request(:post, {endpoint, headers, ~c"application/json", body}, http_opts,
+           body_format: :binary
+         ) do
+      {:ok, {{_ver, status, _reason}, resp_headers, resp_body}} ->
+        {:ok, {status, resp_headers, resp_body}}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp pace_wait(nil, _est_tokens), do: :ok
+
+  defp pace_wait(pacer_pid, est_tokens) do
+    wait_ms =
+      Agent.get_and_update(pacer_pid, fn %{limit: limit, window: win} = st ->
+        now = System.monotonic_time(:millisecond)
+        cutoff = now - 60_500
+        pruned = Enum.filter(win, fn {ts, _t} -> ts > cutoff end)
+        used = Enum.reduce(pruned, 0, fn {_ts, t}, acc -> acc + t end)
+
+        if used + est_tokens <= limit or pruned == [] do
+          {0, %{st | window: pruned}}
+        else
+          {oldest_ts, _} = List.last(pruned)
+          {max(oldest_ts + 60_500 - now, 250), %{st | window: pruned}}
+        end
+      end)
+
+    if wait_ms > 0 do
+      Process.sleep(min(wait_ms, 5_000))
+      pace_wait(pacer_pid, est_tokens)
+    else
+      :ok
+    end
+  end
+
+  defp pace_record(nil, _tokens), do: :ok
+
+  defp pace_record(pacer_pid, tokens) do
+    now = System.monotonic_time(:millisecond)
+
+    Agent.update(pacer_pid, fn %{window: win} = st ->
+      cutoff = now - 60_500
+      pruned = Enum.filter(win, fn {ts, _t} -> ts > cutoff end)
+      %{st | window: [{now, tokens} | pruned]}
+    end)
+  end
+
+  defp retry_after_ms(resp_headers, attempt) do
+    case Enum.find_value(resp_headers, &parse_retry_after_header/1) do
+      sec when is_integer(sec) -> sec * 1_000
+      nil -> min(attempt * 5_000, 20_000)
+    end
+  end
+
+  defp parse_retry_after_header({k, v}) do
+    if String.downcase(to_string(k)) == "retry-after" do
+      case Integer.parse(String.trim(to_string(v))) do
+        {s, _} when s > 0 -> s
+        _ -> nil
+      end
+    end
+  end
+
+  defp record_call(%{stats: s} = ctx, tokens, dt) do
+    %{
+      ctx
+      | stats: %{
+          s
+          | api_calls: s.api_calls + 1,
+            input_tokens: s.input_tokens + tokens,
+            total_latency_ms: s.total_latency_ms + dt
+        }
+    }
+  end
+
+  defp bump_retry(%{stats: s} = ctx, err),
+    do: %{ctx | stats: %{s | retries: s.retries + 1, last_error: err}}
+
+  defp bump_api_error(%{stats: s} = ctx, err),
+    do: %{ctx | stats: %{s | api_errors: s.api_errors + 1, last_error: err}}
+
+  defp bump_fallback(%{stats: s} = ctx), do: %{ctx | stats: %{s | fallbacks: s.fallbacks + 1}}
+
+  # --- Human-Readable Display Labels ---
+
+  defp pretty_legal_action(:pass_priority, _proj), do: "Pass priority"
+
+  defp pretty_legal_action({:play_land, oid}, proj),
+    do: "Play #{pretty_obj_name(StateFormatter.find_object(proj, oid), oid)}"
+
+  defp pretty_legal_action({:play_land, oid, _opts}, proj),
+    do: "Play #{pretty_obj_name(StateFormatter.find_object(proj, oid), oid)}"
+
+  defp pretty_legal_action({:cast_spell, oid, opts}, proj) do
+    name = pretty_obj_name(StateFormatter.find_object(proj, oid), oid)
+    format_cast_label(name, cast_method(opts))
+  end
+
+  defp pretty_legal_action({:activate_ability, oid, ab_id}, proj) do
+    obj = StateFormatter.find_object(proj, oid)
+    name = pretty_obj_name(obj, oid)
+    format_activate_label(name, find_ability_text(obj, ab_id))
+  end
+
+  defp pretty_legal_action(action, proj), do: StateFormatter.describe_legal_action(action, proj)
+
+  defp cast_method(opts) when is_map(opts), do: Map.get(opts, :using) || Map.get(opts, :method)
+
+  defp cast_method(opts) when is_list(opts),
+    do: Keyword.get(opts, :using) || Keyword.get(opts, :method)
+
+  defp cast_method(_), do: nil
+
+  defp format_cast_label(name, :flashback), do: "Flashback #{name}"
+  defp format_cast_label(name, :morph), do: "Cast #{name} (Morph {3})"
+  defp format_cast_label(name, :alternative), do: "Cast #{name} (alt cost)"
+  defp format_cast_label(name, :without_paying), do: "Cast #{name} (free)"
+  defp format_cast_label(name, _), do: "Cast #{name}"
+
+  defp find_ability_text(%{abilities: abs}, ab_id) when is_list(abs) do
+    Enum.find_value(abs, fn ab -> if Map.get(ab, :id) == ab_id, do: Map.get(ab, :text) end)
+  end
+
+  defp find_ability_text(_, _), do: nil
+
+  defp format_activate_label(name, ab_text) when is_binary(ab_text) and ab_text != "" do
+    short = String.slice(ab_text, 0, 56)
+    suffix = if String.length(ab_text) > 56, do: "…", else: ""
+    "Activate #{name}: #{short}#{suffix}"
+  end
+
+  defp format_activate_label(name, _), do: "Activate #{name}"
+
+  defp pretty_obj_name(%{name: name, power: p, toughness: t}, _oid)
+       when is_binary(name) and is_integer(p) and is_integer(t),
+       do: "#{name} (#{p}/#{t})"
+
+  defp pretty_obj_name(%{name: name}, _oid) when is_binary(name) and name != "", do: name
+  defp pretty_obj_name(_, oid), do: "Card ##{oid}"
+
+  defp pretty_card(%{name: name}, _proj) when is_binary(name) and name != "", do: name
+
+  defp pretty_card(oid, proj) when is_integer(oid),
+    do: pretty_obj_name(StateFormatter.find_object(proj, oid), oid)
+
+  defp pretty_card(other, _proj), do: inspect(other)
+
+  defp pretty_target({:player, pid}, proj) do
+    case Map.get(proj.players, pid) do
+      %{name: name, life: life} -> "#{name} (#{life} life)"
+      _ -> to_string(pid)
+    end
+  end
+
+  defp pretty_target({:object, oid}, proj),
+    do: pretty_obj_name(StateFormatter.find_object(proj, oid), oid)
+
+  defp pretty_target(other, _proj), do: inspect(other)
+
+  defp describe_card(%{object_id: _} = card, _proj),
+    do: StateFormatter.format_object(card, Map.get(card, :zone) == :battlefield)
+
+  defp describe_card(oid, proj) when is_integer(oid) do
+    case StateFormatter.find_object(proj, oid) do
+      nil -> "Card ##{oid}"
+      obj -> StateFormatter.format_object(obj, Map.get(obj, :zone) == :battlefield)
+    end
+  end
+
+  defp describe_card_without_cost(%{object_id: _} = card, _proj) do
+    card |> Map.put(:mana_cost, nil) |> StateFormatter.format_object(false)
+  end
+
+  defp describe_card_without_cost(oid, proj) when is_integer(oid) do
+    case StateFormatter.find_object(proj, oid) do
+      nil -> "Card ##{oid}"
+      obj -> obj |> Map.put(:mana_cost, nil) |> StateFormatter.format_object(false)
+    end
+  end
+
+  defp pretty_legend_candidate(card, proj) do
+    obj = if is_map(card), do: card, else: StateFormatter.find_object(proj, card)
+    base = pretty_card(card, proj)
+
+    flags =
+      []
+      |> then(&if(obj && Map.get(obj, :summoning_sick?, false), do: ["sick" | &1], else: &1))
+      |> then(&if(obj && Map.get(obj, :tapped?, false), do: ["tapped" | &1], else: &1))
+
+    if flags == [], do: base, else: "#{base} [#{Enum.join(flags, ", ")}]"
+  end
+
+  defp format_pay_label(cost) when is_binary(cost) do
+    trimmed = String.trim(cost)
+
+    if String.starts_with?(String.downcase(trimmed), "pay "),
+      do: trimmed,
+      else: "Pay #{trimmed}"
+  end
+
+  defp format_pay_label(other), do: "Pay #{other}"
+
+  defp affordable_x_bounds(proj, opts, min_x, avail) do
+    obj = find_choose_x_source(proj, opts)
+
+    case obj && Map.get(obj, :mana_cost) do
+      cost when is_map(cost) ->
+        x_count = Map.get(cost, :X, 0)
+
+        if is_integer(x_count) and x_count >= 1 do
+          fixed = fixed_mana_cost(cost)
+          aff = max(min_x, div(max(avail - fixed, 0), x_count))
+          {aff, " and this spell costs #{ManaCost.format(cost)}"}
+        else
+          {max(min_x, avail), ""}
+        end
+
+      _ ->
+        {max(min_x, avail), ""}
+    end
+  end
+
+  defp find_choose_x_source(proj, opts) do
+    oid =
+      Map.get(opts, :source_object_id) || Map.get(opts, :spell_id) || Map.get(opts, :object_id)
+
+    cond do
+      is_integer(oid) ->
+        StateFormatter.find_object(proj, oid)
+
+      is_binary(Map.get(opts, :source_name)) ->
+        name = opts.source_name
+        hand = get_in(proj, [:players, proj.viewer_id, :hand]) || []
+        stack = Map.get(proj, :stack, [])
+        Enum.find(stack ++ List.wrap(hand), &(is_map(&1) and Map.get(&1, :name) == name))
+
+      true ->
+        nil
+    end
+  end
+
+  defp fixed_mana_cost(cost) do
+    Enum.reduce(cost, 0, fn
+      {:X, _}, acc -> acc
+      {{:hybrid_2, _}, n}, acc when is_integer(n) -> acc + n
+      {_k, n}, acc when is_integer(n) -> acc + n
+      _, acc -> acc
+    end)
+  end
+
+  defp describe_target({:player, pid}, proj) do
+    tag = if pid == proj.viewer_id, do: "YOU", else: "OPPONENT"
+    life = get_in(proj.players, [pid, :life])
+    "Player #{pid} (#{tag}, life=#{life})"
+  end
+
+  defp describe_target({:object, oid}, proj) do
+    case StateFormatter.find_object(proj, oid) do
+      nil ->
+        "Object ##{oid}"
+
+      obj ->
+        owner_tag = if obj.controller_id == proj.viewer_id, do: "YOUR", else: "OPP's"
+        "#{owner_tag} #{StateFormatter.format_object(obj, obj.zone == :battlefield)}"
+    end
+  end
+
+  defp describe_target(other, _proj), do: inspect(other)
+
+  defp format_prompt_answer_headline(:choose_starting_player, pid, proj),
+    do: if(pid == proj.viewer_id, do: "Play first", else: "Draw first")
+
+  defp format_prompt_answer_headline(:mulligan_decision, :keep, _proj), do: "Keep hand"
+  defp format_prompt_answer_headline(:mulligan_decision, :mulligan, _proj), do: "Mulligan"
+
+  defp format_prompt_answer_headline(:declare_attackers, map, _proj) when is_map(map),
+    do: if(map_size(map) == 0, do: "No attackers", else: "Attack with #{map_size(map)}")
+
+  defp format_prompt_answer_headline(:declare_blockers, map, _proj) when is_map(map),
+    do: if(map_size(map) == 0, do: "No blocks", else: "Block with #{map_size(map)}")
+
+  defp format_prompt_answer_headline(:choose_targets, targets, proj) when is_list(targets) do
+    if targets == [],
+      do: "No targets",
+      else: "Target " <> Enum.map_join(targets, ", ", &pretty_target(&1, proj))
+  end
+
+  defp format_prompt_answer_headline(_kind, true, _proj), do: "Yes"
+  defp format_prompt_answer_headline(_kind, false, _proj), do: "No"
+  defp format_prompt_answer_headline(kind, _ans, _proj), do: format_kind(kind)
+
+  defp color_label(c) when c in [:W, :white], do: "White"
+  defp color_label(c) when c in [:U, :blue], do: "Blue"
+  defp color_label(c) when c in [:B, :black], do: "Black"
+  defp color_label(c) when c in [:R, :red], do: "Red"
+  defp color_label(c) when c in [:G, :green], do: "Green"
+  defp color_label(other), do: to_string(other)
+
+  defp format_kind(kind) when is_atom(kind),
+    do: kind |> Atom.to_string() |> String.replace("_", " ") |> String.capitalize()
+
+  defp default_player_name(:jev), do: "Jev"
+  defp default_player_name(:gemini), do: "Gemini Decision"
+  defp default_player_name(:heuristic), do: "Heuristic"
+
+  defp card_id(%{object_id: oid}), do: oid
+  defp card_id(oid) when is_integer(oid), do: oid
+
+  defp clamp_prob(p) when is_number(p),
+    do: p |> max(0.0) |> min(1.0) |> Kernel.*(1.0) |> Float.round(4)
+
+  defp plural(1), do: ""
+  defp plural(_), do: "s"
+
+  defp shuffle(list, rng) do
+    {keyed, rng} =
+      Enum.map_reduce(list, rng, fn item, r ->
+        {k, r2} = :rand.uniform_s(r)
+        {{k, item}, r2}
+      end)
+
+    {keyed |> Enum.sort_by(&elem(&1, 0)) |> Enum.map(&elem(&1, 1)), rng}
+  end
+end
