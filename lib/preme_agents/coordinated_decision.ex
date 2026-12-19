@@ -18,6 +18,7 @@ defmodule PremeAgents.CoordinatedDecision do
 
   alias Preme.Playtest.StateFormatter
   alias PremeAgents.ActionDedup
+  alias PremeAgents.ModelContext
 
   @max_joint_options 20
 
@@ -50,13 +51,14 @@ defmodule PremeAgents.CoordinatedDecision do
     if total_combos <= @max_joint_options do
       target_desc = target_desc_fun.(only_target, proj)
       all_count = length(candidates)
+      ambig = ambiguous_stat_names(candidates, by_id)
 
       items =
         groups
         |> cartesian_counts()
         |> Enum.map(fn chosen_ids ->
           assignments = Map.new(chosen_ids, &{&1, only_target})
-          {api, pretty} = format_attack_plan(chosen_ids, all_count, target_desc, by_id)
+          {api, pretty} = format_attack_plan(chosen_ids, all_count, target_desc, by_id, ambig)
           {assignments, api, pretty}
         end)
 
@@ -79,6 +81,8 @@ defmodule PremeAgents.CoordinatedDecision do
       end)
 
     if total_combos <= @max_joint_options do
+      ambig = ambiguous_stat_names(candidates, by_id)
+
       items =
         groups
         |> enumerate_multi_target_attacks(valid_targets)
@@ -89,7 +93,8 @@ defmodule PremeAgents.CoordinatedDecision do
               valid_targets,
               target_desc_fun,
               proj,
-              by_id
+              by_id,
+              ambig
             )
 
           {assignments, api, pretty}
@@ -128,13 +133,21 @@ defmodule PremeAgents.CoordinatedDecision do
          _valid_targets,
          _target_desc_fun,
          _proj,
-         _by_id
+         _by_id,
+         _ambig
        )
        when map_size(assignments) == 0 do
     {"Do not attack (hold all creatures back to block)", "Hold back all"}
   end
 
-  defp format_multi_target_attack_plan(assignments, valid_targets, target_desc_fun, proj, by_id) do
+  defp format_multi_target_attack_plan(
+         assignments,
+         valid_targets,
+         target_desc_fun,
+         proj,
+         by_id,
+         ambig
+       ) do
     by_tgt =
       Enum.group_by(assignments, fn {_aid, tgt} -> tgt end, fn {aid, _tgt} -> aid end)
 
@@ -149,7 +162,7 @@ defmodule PremeAgents.CoordinatedDecision do
         api_names =
           Enum.map_join(objs, ", ", fn {id, o} -> StateFormatter.short_obj_label(o, id) end)
 
-        pretty_names = format_compact_names(objs)
+        pretty_names = format_compact_names(objs, ambig)
         tgt_api = target_desc_fun.(tgt, proj)
         tgt_pretty = short_attack_target_name(tgt, by_id)
         {"#{api_names} -> #{tgt_api} (#{pwr} power)", "#{pretty_names} → #{tgt_pretty}"}
@@ -167,18 +180,18 @@ defmodule PremeAgents.CoordinatedDecision do
 
   defp short_attack_target_name(other, _by_id), do: inspect(other)
 
-  defp format_attack_plan([], _all_count, _target_desc, _by_id) do
+  defp format_attack_plan([], _all_count, _target_desc, _by_id, _ambig) do
     {"Do not attack (hold all creatures back to block)", "Hold back all"}
   end
 
-  defp format_attack_plan(chosen_ids, all_count, target_desc, by_id) do
+  defp format_attack_plan(chosen_ids, all_count, target_desc, by_id, ambig) do
     objs = Enum.map(chosen_ids, &{&1, Map.get(by_id, &1)})
     total_power = Enum.reduce(objs, 0, fn {_id, o}, acc -> acc + creature_power(o) end)
 
     api_names =
       Enum.map_join(objs, ", ", fn {id, o} -> StateFormatter.short_obj_label(o, id) end)
 
-    pretty_names = format_compact_names(objs)
+    pretty_names = format_compact_names(objs, ambig)
 
     api =
       "Attack #{target_desc} with #{api_names} (#{total_power} total power)"
@@ -775,9 +788,27 @@ defmodule PremeAgents.CoordinatedDecision do
 
   defp creature_stat_rank(_), do: 0
 
-  defp format_compact_names(objs) do
+  defp ambiguous_stat_names(ids, by_id) do
+    ids
+    |> Enum.map(&Map.get(by_id, &1))
+    |> Enum.filter(&is_map/1)
+    |> Enum.group_by(&Map.get(&1, :name), &{Map.get(&1, :power), Map.get(&1, :toughness)})
+    |> Enum.filter(fn {name, stats} -> is_binary(name) and length(Enum.uniq(stats)) > 1 end)
+    |> MapSet.new(&elem(&1, 0))
+  end
+
+  defp format_compact_names(objs, ambig) do
     objs
-    |> Enum.map(fn {id, o} -> short_creature_name(o, id) end)
+    |> Enum.map(fn {id, o} ->
+      name = short_creature_name(o, id)
+
+      if is_map(o) and MapSet.member?(ambig, Map.get(o, :name)) and
+           is_integer(Map.get(o, :power)) and is_integer(Map.get(o, :toughness)) do
+        "#{name} (#{o.power}/#{o.toughness})"
+      else
+        name
+      end
+    end)
     |> Enum.frequencies()
     |> Enum.sort()
     |> Enum.map_join(", ", fn {name, n} -> if(n > 1, do: "#{n}x #{name}", else: name) end)
@@ -800,12 +831,12 @@ defmodule PremeAgents.CoordinatedDecision do
 
   defp card_name(other, _proj), do: inspect(other)
 
-  defp card_desc(%{object_id: _} = c, _proj), do: StateFormatter.format_object(c, false)
+  defp card_desc(%{object_id: _} = c, _proj), do: ModelContext.format_object(c, false)
 
   defp card_desc(oid, proj) when is_integer(oid) do
     case StateFormatter.find_object(proj, oid) do
       nil -> "Card ##{oid}"
-      obj -> StateFormatter.format_object(obj, false)
+      obj -> ModelContext.format_object(obj, false)
     end
   end
 

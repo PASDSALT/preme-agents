@@ -44,6 +44,7 @@ defmodule PremeAgents.ActionDedup do
         pointless_nonbasic_land_destruction?(act, bf_by_id, bf) or
         pointless_self_counterspell?(act, all_by_id, proj) or
         pointless_buff_aura_without_creatures?(act, all_by_id, bf) or
+        pointless_targeted_removal_without_opp_targets?(act, all_by_id, bf) or
         pointless_opp_main_combat_ability?(act, bf_by_id, bf, proj)
     end)
   end
@@ -661,6 +662,85 @@ defmodule PremeAgents.ActionDedup do
       )
   end
 
+  defp pointless_targeted_removal_without_opp_targets?({:cast_spell, oid, _opts}, all_by_id, bf),
+    do: check_targeted_removal_without_opp_targets(Map.get(all_by_id, oid), bf)
+
+  defp pointless_targeted_removal_without_opp_targets?({:cast_spell, oid}, all_by_id, bf),
+    do: check_targeted_removal_without_opp_targets(Map.get(all_by_id, oid), bf)
+
+  defp pointless_targeted_removal_without_opp_targets?(_act, _all_by_id, _bf), do: false
+
+  defp check_targeted_removal_without_opp_targets(%{abilities: abs} = obj, bf)
+       when is_list(abs) and abs != [] do
+    ctrl = Map.get(obj, :controller_id) || Map.get(obj, :owner_id)
+    text = abs |> Enum.map_join(" ", &to_string(Map.get(&1, :text, ""))) |> String.downcase()
+
+    pure_removal? =
+      Enum.any?(["destroy target ", "exile target ", "gets -"], &String.contains?(text, &1)) and
+        not Enum.any?(
+          [
+            "choose one",
+            "choose two",
+            "draw",
+            "gain",
+            "scry",
+            "any target",
+            "player",
+            "return ",
+            "you control",
+            "graveyard",
+            "library",
+            "spell"
+          ],
+          &String.contains?(text, &1)
+        )
+
+    if pure_removal? do
+      opp_perms = Enum.filter(bf, &(&1.controller_id != ctrl))
+      not opp_has_matching_removal_target?(text, opp_perms)
+    else
+      false
+    end
+  end
+
+  defp check_targeted_removal_without_opp_targets(_, _bf), do: false
+
+  defp opp_has_matching_removal_target?(text, opp_perms) do
+    cond do
+      String.contains?(text, "target creature or planeswalker") ->
+        Enum.any?(opp_perms, &has_any_type?(&1, [:creature, :planeswalker]))
+
+      String.contains?(text, "target creature or enchantment") ->
+        Enum.any?(opp_perms, &has_any_type?(&1, [:creature, :enchantment]))
+
+      String.contains?(text, "target artifact or enchantment") ->
+        Enum.any?(opp_perms, &has_any_type?(&1, [:artifact, :enchantment]))
+
+      String.contains?(text, "target nonland permanent") ->
+        Enum.any?(opp_perms, &(:land not in Map.get(&1, :types, [])))
+
+      String.contains?(text, "target permanent") ->
+        opp_perms != []
+
+      String.contains?(text, "target artifact") ->
+        Enum.any?(opp_perms, &has_any_type?(&1, [:artifact]))
+
+      String.contains?(text, "target enchantment") ->
+        Enum.any?(opp_perms, &has_any_type?(&1, [:enchantment]))
+
+      String.contains?(text, "target creature") ->
+        Enum.any?(opp_perms, &has_any_type?(&1, [:creature]))
+
+      true ->
+        true
+    end
+  end
+
+  defp has_any_type?(perm, wanted) do
+    types = Map.get(perm, :types, [])
+    Enum.any?(wanted, &(&1 in types))
+  end
+
   defp pointless_opp_main_combat_ability?({:activate_ability, oid, ab_id}, by_id, bf, proj) do
     case Map.get(by_id, oid) do
       %{zone: :battlefield, controller_id: ctrl} = obj ->
@@ -732,6 +812,23 @@ defmodule PremeAgents.ActionDedup do
       )
 
     (:creature in types and kind not in [:activated, :triggered]) or
+      (kind == :triggered and text != "" and
+         not Enum.any?(
+           [
+             "destroy",
+             "exile",
+             "damage",
+             "fight",
+             "sacrifice",
+             "gets -",
+             "-1/-1",
+             "return ",
+             "bounce",
+             "tap ",
+             "lose"
+           ],
+           &String.contains?(text, &1)
+         )) or
       (String.contains?(text, "create ") and
          not Enum.any?(["destroy", "damage", "fight", "sacrifice"], &String.contains?(text, &1)))
   end

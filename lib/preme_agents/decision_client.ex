@@ -34,6 +34,22 @@ defmodule PremeAgents.DecisionClient do
     :choose_card_name,
     :choose_starting_player
   ]
+  @opp_unseen_relevant_prompts [
+    :mulligan,
+    :mulligan_bottom,
+    :scry,
+    :surveil,
+    :search_library,
+    :choose_objects,
+    :order_library_cards,
+    :choose_cast_from_exile,
+    :choose_card_name,
+    :choose_starting_player,
+    :declare_attackers,
+    :declare_blockers,
+    :choose_modes,
+    :discard
+  ]
 
   @type backend :: :jev | :gemini | :heuristic
 
@@ -225,10 +241,12 @@ defmodule PremeAgents.DecisionClient do
              Enum.any?(items, fn {act, _, _} ->
                match?({:play_land, _}, act) or match?({:play_land, _, _}, act)
              end) do
-          " You still have your FREE land drop available this turn — playing a land is almost always right."
+          " FREE land drop available — playing a land is almost always right."
         else
           ""
         end
+
+      extra_cautions = priority_contextual_cautions(items)
 
       qspec = %{
         proj: proj,
@@ -238,12 +256,9 @@ defmodule PremeAgents.DecisionClient do
         kind: :priority,
         question: "Priority decision",
         instructions:
-          "You are player #{proj.viewer_id} playing Magic: The Gathering to win. " <>
-            "Which legal action should you take right now? Prefer playing lands and casting threats on your main phase; " <>
-            "cast removal, burn, counterspells, or use pinging abilities when they kill a threat (including damaged creatures), counter an important spell, deal lethal, or pressure the opponent's life total in an aggressive/burn deck; " <>
-            "do not cast board wipes when you control the only creatures or are already ahead on board, do not sacrifice your own lands or creatures to activated abilities unless pushing lethal, responding to removal/sweepers, or enabling a decisive play, and do not tap painlands for colored mana if the life loss kills you; " <>
-            "otherwise pass priority rather than wasting reactive instants with no good target." <>
-            land_hint
+          "You are #{proj.viewer_id} playing Magic to win. Choose the best legal action: " <>
+            "play lands and cast threats on your main phase; use removal/burn/counters/pings to kill threats, stop key spells, or push lethal; " <>
+            "otherwise pass rather than wasting reactive cards." <> extra_cautions <> land_hint
       }
 
       ask_choice(qspec, items, ctx, fn c ->
@@ -258,7 +273,10 @@ defmodule PremeAgents.DecisionClient do
     if ctx.backend == :heuristic do
       answer_prompt_heuristic(proj, prompt, recent_events, ctx)
     else
-      view_ctx = Map.put(ctx, :include_my_library?, kind in @library_relevant_prompts)
+      view_ctx =
+        ctx
+        |> Map.put(:include_my_library?, kind in @library_relevant_prompts)
+        |> Map.put(:include_opp_unseen?, kind in @opp_unseen_relevant_prompts)
 
       input =
         ModelContext.format_view(proj, view_ctx, recent_events) <>
@@ -866,6 +884,10 @@ defmodule PremeAgents.DecisionClient do
     answer_order_triggers(proj, input, opts, ctx, fallback)
   end
 
+  defp dispatch_prompt(:divide_among_targets, proj, prompt, opts, input, ctx, fallback) do
+    answer_divide_among_targets(proj, prompt, input, opts, ctx, fallback)
+  end
+
   defp dispatch_prompt(:assign_combat_damage, proj, _prompt, opts, input, ctx, fallback) do
     answer_assign_combat_damage(proj, input, opts, ctx, fallback)
   end
@@ -941,6 +963,113 @@ defmodule PremeAgents.DecisionClient do
 
     {if(keep?, do: :keep, else: :mulligan), trace, ctx}
   end
+
+  defp priority_contextual_cautions(items) do
+    descs = Enum.map(items, fn {_act, api, _pretty} -> String.downcase(api) end)
+
+    wipe? =
+      Enum.any?(descs, fn d ->
+        Enum.any?(
+          [
+            "wrath of god",
+            "day of judgment",
+            "languish",
+            "akroma's vengeance",
+            "nevinyrral's disk",
+            "cataclysm",
+            "armageddon",
+            "destroy all"
+          ],
+          &String.contains?(d, &1)
+        )
+      end)
+
+    sac? = Enum.any?(descs, &String.contains?(&1, "sacrifice"))
+    pain? = Enum.any?(descs, &String.contains?(&1, "painland"))
+
+    ""
+    |> then(
+      &if(wipe?,
+        do: &1 <> " Don't wipe the board when you are already ahead.",
+        else: &1
+      )
+    )
+    |> then(
+      &if(sac?,
+        do: &1 <> " Don't sacrifice permanents without a decisive reason.",
+        else: &1
+      )
+    )
+    |> then(
+      &if(pain?,
+        do: &1 <> " Don't die to painland damage.",
+        else: &1
+      )
+    )
+  end
+
+  # --- Divide Among Targets ---
+
+  defp answer_divide_among_targets(proj, prompt, input, opts, ctx, fallback) do
+    targets = Map.get(opts, :targets, [])
+    total = Map.get(opts, :total, 0)
+
+    cond do
+      targets == [] or total <= 0 ->
+        {%{}, nil, ctx}
+
+      length(targets) == 1 ->
+        {%{hd(targets) => total}, nil, ctx}
+
+      length(targets) >= total ->
+        {Map.new(Enum.take(targets, total), &{&1, 1}), nil, ctx}
+
+      true ->
+        splits = positive_splits(length(targets), total) |> Enum.take(16)
+
+        items =
+          Enum.map(splits, fn counts ->
+            pairs = Enum.zip(targets, counts)
+            div_map = Map.new(pairs)
+
+            api =
+              Enum.map_join(pairs, ", ", fn {t, n} ->
+                "#{n} to #{describe_target(t, proj)}"
+              end)
+
+            pretty =
+              Enum.map_join(pairs, ", ", fn {t, n} ->
+                "#{n}→#{pretty_target(t, proj)}"
+              end)
+
+            {div_map, api, pretty}
+          end)
+
+        qspec = %{
+          proj: proj,
+          input: input,
+          qkey: "divide",
+          kind: :divide_among_targets,
+          question: Map.get(prompt, :message) || "Divide #{total} among targets",
+          instructions:
+            "Choose how to divide #{total} among these targets (every target must receive at least 1)."
+        }
+
+        ask_choice(qspec, items, ctx, fallback)
+    end
+  end
+
+  defp positive_splits(1, total), do: [[total]]
+
+  defp positive_splits(k, total) when k > 1 and total >= k do
+    max_first = total - (k - 1)
+
+    for first <- max_first..1//-1, rest <- positive_splits(k - 1, total - first) do
+      [first | rest]
+    end
+  end
+
+  defp positive_splits(_, _), do: []
 
   # --- Order Simultaneous Triggers ---
 
@@ -2361,7 +2490,8 @@ defmodule PremeAgents.DecisionClient do
   defp append_committed(input, _kind_label, []), do: input
 
   defp append_committed(input, kind_label, labels) do
-    input <> "\nALREADY COMMITTED #{kind_label} THIS COMBAT: " <> Enum.join(labels, "; ")
+    scope = if kind_label in ["ATTACKERS", "BLOCKERS"], do: " THIS COMBAT", else: ""
+    input <> "\nALREADY COMMITTED #{kind_label}#{scope}: " <> Enum.join(labels, "; ")
   end
 
   defp merge_call_meta(a, b) do
@@ -3179,8 +3309,12 @@ defmodule PremeAgents.DecisionClient do
     end
   end
 
-  defp pretty_target({:object, oid}, proj),
-    do: pretty_obj_name(StateFormatter.find_object(proj, oid), oid)
+  defp pretty_target({:object, oid}, proj) do
+    case StateFormatter.find_object(proj, oid) do
+      %{zone: :battlefield, tapped?: true} = obj -> "#{pretty_obj_name(obj, oid)} [tapped]"
+      obj -> pretty_obj_name(obj, oid)
+    end
+  end
 
   defp pretty_target(other, _proj), do: inspect(other)
 

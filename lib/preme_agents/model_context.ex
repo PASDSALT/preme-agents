@@ -26,33 +26,33 @@ defmodule PremeAgents.ModelContext do
 
   @deck_plans %{
     "1998-draw-go" =>
-      "Pure mono-blue control: hold up counters (Counterspell/Force Spike/Power Sink/Dismiss/Forbid), reset with Nevinyrral's Disk, take over with Capsize/Whispers buyback, and close with phasing Rainbow Efreet.",
+      "Mono-U control: hold counters (Counterspell/Force Spike/Power Sink/Dismiss/Forbid), Disk reset, Capsize/Whispers buyback, Rainbow Efreet.",
     "1998-white-weenie" =>
-      "Fast white aggro: deploy unblockable Soltari shadow creatures and Tithe for lands, pump with Crusade/Empyrial Armor, disrupt with Disenchant, and lock out games with Armageddon or Cataclysm.",
+      "White aggro: unblockable Soltari shadow creatures, Tithe, Crusade/Empyrial Armor, Disenchant, Armageddon/Cataclysm lock.",
     "2004-affinity" =>
-      "Explosive Ravager Affinity: flood artifact lands, Ornithopter, Frogmite, Myr Enforcer, equip Cranial Plating, and drain or finish with Arcbound Ravager sacrifices, Disciple of the Vault, and Shrapnel Blast.",
+      "Ravager Affinity: artifact lands, Ornithopter/Frogmite/Myr Enforcer, Cranial Plating, Arcbound Ravager + Disciple of the Vault, Shrapnel Blast.",
     "2004-uw-control" =>
-      "Tap-out/counter UW control: disrupt artifacts with Annul/Disenchant/Mana Leak, sweep boards with Wrath of God/Akroma's Vengeance, stabilize with Renewed Faith/morph Exalted Angel, and close with Eternal Dragon or cycled Decree of Justice.",
+      "UW control: Annul/Disenchant/Mana Leak, Wrath/Vengeance sweepers, Renewed Faith/Exalted Angel life, Eternal Dragon & Decree of Justice.",
     "2006-zoo" =>
-      "Aggressive Naya beatdown + burn: curve Kird Ape, Isamaru, Watchwolf, Burning-Tree Shaman, Tin Street Hooligan, Giant Solifuge, and Umezawa's Jitte; finish with Shock, Lightning Helix, and Char.",
+      "Naya aggro-burn: Kird Ape, Isamaru, Watchwolf, Burning-Tree Shaman, Giant Solifuge, Jitte; finish with Shock, Lightning Helix, Char.",
     "2006-orzhov" =>
-      "Orzhov midrange grind: draw cards with Dark Confidant, disrupt with Castigate/Mortify/Last Gasp/Wrath of God, and dominate combat with Umezawa's Jitte, Paladin en-Vec, Hand of Cruelty, and Ghost Council.",
+      "Orzhov midrange: Dark Confidant, Castigate/Mortify/Last Gasp/Wrath, Umezawa's Jitte, Paladin en-Vec, Hand of Cruelty, Ghost Council.",
     "2009-jund" =>
-      "Three-color midrange value: pressure with Putrid Leech, Sprouting Thrinax, and uncounterable Great Sable Stag, strip hands with Blightning, remove with Bolt/Terminate/Pulse, and grind with Bloodbraid Elf, Bituminous Blast, Garruk, and Broodmate Dragon.",
+      "Jund midrange: Putrid Leech, Sprouting Thrinax, uncounterable Great Sable Stag, Blightning, Bolt/Terminate/Pulse, Bloodbraid/Bituminous cascade, Garruk, Broodmate Dragon.",
     "2009-uw-control" =>
-      "Reactive UW control: dig with Preordain, stall with Wall of Omens/Oblivion Ring/Mana Leak/Negate/Cancel/Day of Judgment, take over with Jace, the Mind Sculptor and Jace's Ingenuity, and close with Baneslayer Angel, Sun Titan, or Celestial Colonnade.",
+      "UW control: Preordain, Wall of Omens, Oblivion Ring, Mana Leak/Negate/Cancel, Day of Judgment, Jace TMS, Jace's Ingenuity, Baneslayer, Sun Titan, Colonnade.",
     "2015-jeskai-tempo" =>
-      "Aggressive three-color tempo-burn: curve Swiftspear, Seeker of the Way, Mantis Rider, and Monastery Mentor; clear blockers or go upstairs with Magma Jet, Lightning Strike, Jeskai Charm, and Stoke the Flames; protect key threats or kill Siege Rhino with Valorous Stance/Disdainful Stroke; refill with Dig Through Time.",
+      "Jeskai tempo-burn: Swiftspear, Seeker, Mantis Rider, Mentor; Magma Jet/Lightning Strike/Jeskai Charm/Stoke, Valorous Stance/Disdainful Stroke, Dig Through Time.",
     "2015-abzan-midrange" =>
-      "Three-color midrange attrition: disrupt with Thoughtseize, ramp with Sylvan Caryatid, trade efficiently with Bile Blight, Hero's Downfall, Abzan Charm, Utter End, and Languish, stabilize and drain with Siege Rhino and Wingmate Roc, and take over late with Elspeth, Sun's Champion.",
+      "Abzan midrange: Thoughtseize, Sylvan Caryatid, Bile Blight/Downfall/Abzan Charm/Utter End/Languish, Siege Rhino, Wingmate Roc, Elspeth.",
     "pauper-mono-u-terror" =>
-      "Lean mono-blue tempo: fill your graveyard fast with Thought Scour, Mental Note, Consider, Preordain, and Brainstorm; slam 1-2 mana Tolarian Terrors and Cryptic Serpents; protect your life total from lethal burn with Counterspell, Spell Pierce, Vapor Snag, and Boomerang.",
+      "Mono-U tempo: fill GY with Thought Scour/Mental Note/Consider/Preordain/Brainstorm; 1-2 mana Tolarian Terror/Cryptic Serpent; Counterspell/Spell Pierce/Vapor Snag/Boomerang.",
     "pauper-fireblast-burn" =>
-      "Relentless mono-red burn: stick Monastery Swiftspear, Kessig Flamebreather, or Thermo-Alchemist early, point Lightning Bolt, Lava Spike, Rift Bolt, Flame Rift, Burst Lightning, and Magma Jet at the opponent's face, and finish through tapped-out shields with zero-mana Fireblast.",
+      "Mono-R burn: Swiftspear, Flamebreather, Thermo-Alchemist; Bolt, Lava Spike, Rift Bolt, Flame Rift, Burst Lightning, Magma Jet; zero-mana Fireblast finish.",
     "classic-goblins" =>
-      "Explosive tribal aggro-midrange: accelerate with Skirk Prospector and Goblin Warchief, swarm with Goblin Chieftain, Krenko, and Siege-Gang Commander, refill with Goblin Ringleader, pick off small blockers with Mogg Fanatic/Goblin Sharpshooter/Bolt, and steal games with kicked Goblin Bushwhacker.",
+      "Goblins aggro: Skirk Prospector, Warchief, Chieftain, Krenko, Siege-Gang, Ringleader refill, Mogg Fanatic/Sharpshooter/Bolt, kicked Bushwhacker.",
     "classic-elves" =>
-      "Snowballing green tribal ramp: flood mana dorks (Llanowar/Mystic/Fyndhorn), explode mana with Heritage Druid, Nettle Sentinel, Quirion Ranger, and Elvish Archdruid, refill with Elvish Visionary and Beast Whisperer, and close with Ezuri, Renegade Leader Overrun pumps."
+      "Elves ramp: Llanowar/Mystic/Fyndhorn dorks, Heritage Druid/Nettle Sentinel/Quirion Ranger/Archdruid mana explosion, Visionary/Whisperer draw, Ezuri Overrun."
   }
 
   @meaningful_events MapSet.new([
@@ -173,8 +173,11 @@ defmodule PremeAgents.ModelContext do
       opp_plan = Map.get(ctx, :opponent_deck_strategy, "")
 
       include_my_lib? = Map.get(ctx, :include_my_library?, true)
+      include_opp_unseen? = Map.get(ctx, :include_opp_unseen?, true)
       my_line = format_my_deck_section(proj, me, my_name, my_plan, my_cards, include_my_lib?)
-      opp_line = format_opp_deck_section(proj, opp_id, opp_name, opp_plan, opp_cards)
+
+      opp_line =
+        format_opp_deck_section(proj, opp_id, opp_name, opp_plan, opp_cards, include_opp_unseen?)
 
       lines = Enum.reject([my_line, opp_line], &(&1 == ""))
 
@@ -200,13 +203,13 @@ defmodule PremeAgents.ModelContext do
     end
   end
 
-  defp format_opp_deck_section(_proj, nil, _name, _plan, _cards), do: ""
-  defp format_opp_deck_section(_proj, _opp, "", "", []), do: ""
+  defp format_opp_deck_section(_proj, nil, _name, _plan, _cards, _inc), do: ""
+  defp format_opp_deck_section(_proj, _opp, "", "", [], _inc), do: ""
 
-  defp format_opp_deck_section(proj, opp_id, name, plan, deck_cards) do
+  defp format_opp_deck_section(proj, opp_id, name, plan, deck_cards, include_unseen?) do
     header = "  Opponent deck (#{name}): #{plan}" |> String.trim()
 
-    if deck_cards == [] do
+    if deck_cards == [] or not include_unseen? do
       header
     else
       seen = opp_public_card_counts(proj, opp_id)

@@ -118,6 +118,20 @@ defmodule PremeAgents.SmartPass do
       when is_list(cards) and length(cards) <= 1,
       do: {:ok, Enum.map(cards, &card_id/1)}
 
+  def trivial_prompt_answer(%{
+        kind: :divide_among_targets,
+        options: %{targets: [only], total: total}
+      })
+      when is_integer(total) and total >= 1,
+      do: {:ok, %{only => total}}
+
+  def trivial_prompt_answer(%{
+        kind: :divide_among_targets,
+        options: %{targets: targets, total: total}
+      })
+      when is_list(targets) and is_integer(total) and length(targets) == total and total >= 1,
+      do: {:ok, Map.new(targets, &{&1, 1})}
+
   def trivial_prompt_answer(_prompt), do: :none
 
   defp purely_commuting_trigger?(t) do

@@ -1652,4 +1652,159 @@ defmodule PremeAgents.ModelEnhancementsTest do
     assert Enum.any?(labels, &(&1 =~ "2x charge" and &1 =~ "equipped"))
     assert length(Enum.uniq(labels)) == 2
   end
+
+  test "Iteration 4: empty-board removal pruning, divide_among_targets handler, Prowess stack filter, and distinct target/attacker labels" do
+    # 1. Pure targeted removal (Terminate) pruned when opponent controls 0 creatures
+    own_beast =
+      card(990, "Beast Token",
+        zone: :battlefield,
+        controller_id: "seat1",
+        types: [:creature],
+        power: 3,
+        toughness: 3
+      )
+
+    terminate =
+      card(991, "Terminate",
+        zone: :hand,
+        controller_id: "seat1",
+        types: [:instant],
+        abilities: [%{id: 1, text: "Destroy target creature. It can't be regenerated."}]
+      )
+
+    no_opp_creatures =
+      base_proj(%{battlefield: [own_beast]})
+      |> put_in([:players, "seat1", :hand], [terminate])
+
+    assert ActionDedup.prune_redundant_actions(
+             [:pass_priority, {:cast_spell, 991, %{}}],
+             no_opp_creatures
+           ) == [:pass_priority]
+
+    # Preserved when opponent DOES control a creature
+    opp_angel =
+      card(992, "Baneslayer Angel",
+        zone: :battlefield,
+        controller_id: "seat2",
+        types: [:creature],
+        power: 5,
+        toughness: 5
+      )
+
+    with_opp_creature =
+      base_proj(%{battlefield: [own_beast, opp_angel]})
+      |> put_in([:players, "seat1", :hand], [terminate])
+
+    assert ActionDedup.prune_redundant_actions(
+             [:pass_priority, {:cast_spell, 991, %{}}],
+             with_opp_creature
+           ) == [:pass_priority, {:cast_spell, 991, %{}}]
+
+    # 2. Prowess trigger on stack does not wake up Rakshasa Deathdealer pump/regen
+    rakshasa =
+      card(993, "Rakshasa Deathdealer",
+        zone: :battlefield,
+        controller_id: "seat1",
+        types: [:creature],
+        power: 2,
+        toughness: 2,
+        abilities: [
+          %{id: :pump, text: "{B}{G}: Rakshasa Deathdealer gets +2/+2 until end of turn."},
+          %{id: :reg, text: "{B}{G}: Regenerate Rakshasa Deathdealer."}
+        ]
+      )
+
+    prowess_stk = %{
+      object_id: 994,
+      name: "Prowess",
+      controller_id: "seat2",
+      kind: :ability,
+      stack_info: %{kind: :triggered, text: "Prowess"}
+    }
+
+    opp_prowess_proj =
+      base_proj(%{
+        active_player_id: "seat2",
+        phase: :precombat_main,
+        step: :precombat_main,
+        battlefield: [rakshasa],
+        stack: [prowess_stk]
+      })
+
+    assert ActionDedup.prune_redundant_actions(
+             [:pass_priority, {:activate_ability, 993, :pump}, {:activate_ability, 993, :reg}],
+             opp_prowess_proj
+           ) == [:pass_priority]
+
+    # 3. SmartPass auto-answers trivial divide_among_targets (2 counters across 2 targets)
+    assert {:ok, %{{:object, 1} => 1, {:object, 2} => 1}} ==
+             SmartPass.trivial_prompt_answer(%{
+               kind: :divide_among_targets,
+               options: %{targets: [{:object, 1}, {:object, 2}], total: 2}
+             })
+
+    # Non-trivial divide_among_targets (3 across 2 targets) asks model via DecisionClient
+    test_pid = self()
+
+    http_fun = fn _url, _headers, body ->
+      payload = JSON.decode!(body)
+      send(test_pid, {:div_payload, payload})
+      {qkey, qdef} = Enum.at(payload["questions"], 0)
+      first_opt = qdef["criteria"] |> Map.keys() |> Enum.sort() |> hd()
+
+      {:ok,
+       {200, [],
+        JSON.encode!(%{
+          "usage" => %{"input_tokens" => 60},
+          "answers" => %{qkey => %{"choice" => first_opt, "probabilities" => %{first_opt => 1.0}}}
+        })}}
+    end
+
+    ctx = DecisionClient.new_ctx(backend: :jev, api_key: "test", http_fun: http_fun)
+    proj_div = base_proj(%{battlefield: [own_beast, opp_angel]})
+
+    {div_map, div_trace, _ctx} =
+      DecisionClient.answer_prompt(
+        proj_div,
+        %{
+          kind: :divide_among_targets,
+          message: "Divide 3 among targets",
+          options: %{targets: [{:object, 990}, {:object, 992}], total: 3}
+        },
+        [],
+        ctx
+      )
+
+    assert_received {:div_payload, _}
+    assert Enum.sum(Map.values(div_map)) == 3
+    refute div_trace.fallback?
+
+    # 4. CoordinatedDecision distinguishes same-name attackers with different P/T
+    sw1 =
+      card(995, "Monastery Swiftspear",
+        zone: :battlefield,
+        types: [:creature],
+        power: 1,
+        toughness: 2
+      )
+
+    sw2 =
+      card(996, "Monastery Swiftspear",
+        zone: :battlefield,
+        types: [:creature],
+        power: 2,
+        toughness: 3
+      )
+
+    {:joint, atk_items} =
+      CoordinatedDecision.plan_attackers(
+        base_proj(%{battlefield: [sw1, sw2]}),
+        [995, 996],
+        [{:player, "seat2"}],
+        fn _, _ -> "seat2" end
+      )
+
+    atk_labels = Enum.map(atk_items, &elem(&1, 2))
+    assert length(Enum.uniq(atk_labels)) == length(atk_labels)
+  end
 end
