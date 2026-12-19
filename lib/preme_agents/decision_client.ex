@@ -202,6 +202,8 @@ defmodule PremeAgents.DecisionClient do
   @spec choose_action(map(), [term()], [map()], map()) ::
           {term(), decision_trace() | nil, map()}
   def choose_action(proj, legal_actions, recent_events, ctx) do
+    {proj, ctx} = track_public_summoning_sickness(proj, ctx)
+
     actionable =
       legal_actions
       |> Enum.reject(fn
@@ -285,6 +287,8 @@ defmodule PremeAgents.DecisionClient do
     if ctx.backend == :heuristic do
       answer_prompt_heuristic(proj, prompt, recent_events, ctx)
     else
+      {proj, ctx} = track_public_summoning_sickness(proj, ctx)
+
       view_ctx =
         ctx
         |> Map.put(:include_my_library?, kind in @library_relevant_prompts)
@@ -396,18 +400,22 @@ defmodule PremeAgents.DecisionClient do
     raw_desc = Map.get(opts, :description) || Map.get(prompt, :message) || "optional effect"
     desc = enrich_may_description(raw_desc, proj)
 
-    qspec = %{
-      proj: proj,
-      input: input,
-      qkey: "may",
-      kind: :confirm_may,
-      question: desc,
-      instructions:
-        "As #{proj.viewer_id}, should you choose YES for: #{desc}? Choose YES whenever the optional effect damages the opponent, gives you free value, a blocker, a card, or board advantage.",
-      labels: {"Yes", "No"}
-    }
+    if Map.get(ctx, :tactical_hints?, true) and strictly_upside_may?(desc) do
+      {true, nil, ctx}
+    else
+      qspec = %{
+        proj: proj,
+        input: input,
+        qkey: "may",
+        kind: :confirm_may,
+        question: desc,
+        instructions:
+          "As #{proj.viewer_id}, should you choose YES for: #{desc}? Choose YES whenever the optional effect damages the opponent, gives you free value, a blocker, a card, or board advantage.",
+        labels: {"Yes", "No"}
+      }
 
-    ask_noul(qspec, ctx, fallback)
+      ask_noul(qspec, ctx, fallback)
+    end
   end
 
   defp dispatch_prompt(:choose_kicker, proj, _prompt, opts, input, ctx, fallback) do
@@ -453,19 +461,40 @@ defmodule PremeAgents.DecisionClient do
   defp dispatch_prompt(:choose_buyback, proj, prompt, opts, input, ctx, fallback) do
     cost = Map.get(opts, :buyback_cost_text, "buyback")
     msg = Map.get(prompt, :message) || "Pay buyback (#{cost})?"
+    tactical? = Map.get(ctx, :tactical_hints?, true)
 
-    qspec = %{
-      proj: proj,
-      input: input,
-      qkey: "buyback",
-      kind: :choose_buyback,
-      question: "Pay buyback (#{cost})?",
-      instructions:
-        "As #{proj.viewer_id}, should you pay the buyback cost (#{cost}) for #{msg} to return the spell to your hand? Pay buyback when you can comfortably afford it and want repeatable value.",
-      labels: {"Pay buyback", "Cast normally"}
-    }
+    case if(tactical?, do: check_buyback_affordability(proj, cost), else: :unknown) do
+      {:unaffordable, _reason} ->
+        {false, nil, ctx}
 
-    ask_noul(qspec, ctx, fallback)
+      {:affordable, note} ->
+        qspec = %{
+          proj: proj,
+          input: input,
+          qkey: "buyback",
+          kind: :choose_buyback,
+          question: "Pay buyback (#{cost})?",
+          instructions:
+            "As #{proj.viewer_id}, should you pay the buyback cost (#{cost}) for #{msg} to return the spell to your hand?#{note} Pay buyback when you can comfortably afford it and want repeatable value.",
+          labels: {"Pay buyback", "Cast normally"}
+        }
+
+        ask_noul(qspec, ctx, fallback)
+
+      :unknown ->
+        qspec = %{
+          proj: proj,
+          input: input,
+          qkey: "buyback",
+          kind: :choose_buyback,
+          question: "Pay buyback (#{cost})?",
+          instructions:
+            "As #{proj.viewer_id}, should you pay the buyback cost (#{cost}) for #{msg} to return the spell to your hand? Pay buyback when you can comfortably afford it and want repeatable value.",
+          labels: {"Pay buyback", "Cast normally"}
+        }
+
+        ask_noul(qspec, ctx, fallback)
+    end
   end
 
   # Cycling Decree of Justice offers an optional X payment after the cycling cost.
@@ -499,20 +528,27 @@ defmodule PremeAgents.DecisionClient do
     cost = Map.get(opts, :cost_text, "optional cost")
     pay_lbl = format_pay_label(cost)
     msg = Map.get(prompt, :message) || "#{pay_lbl}?"
+    tactical? = Map.get(ctx, :tactical_hints?, true)
 
-    qspec = %{
-      proj: proj,
-      input: input,
-      qkey: "pay_opt",
-      kind: :pay_optional_cost,
-      question: "#{pay_lbl}?",
-      instructions:
-        "As #{proj.viewer_id}, should you #{String.downcase(pay_lbl)}? Context: #{msg}. " <>
-          "Pay 2 life for a shockland when untapped mana lets you cast a spell on curve; pay mana tax (like Mana Leak/Force Spike) to keep an important spell from being countered.",
-      labels: {pay_lbl, "Decline"}
-    }
+    case if(tactical?, do: check_optional_cost_context(proj, cost), else: {:ask, ""}) do
+      :unaffordable ->
+        {false, nil, ctx}
 
-    ask_noul(qspec, ctx, fallback)
+      {:ask, extra_ctx} ->
+        qspec = %{
+          proj: proj,
+          input: input,
+          qkey: "pay_opt",
+          kind: :pay_optional_cost,
+          question: "#{pay_lbl}?",
+          instructions:
+            "As #{proj.viewer_id}, should you #{String.downcase(pay_lbl)}? Context: #{msg}.#{extra_ctx} " <>
+              "Pay 2 life for a shockland when untapped mana lets you cast a spell on curve; pay mana tax (like Mana Leak/Force Spike) to keep an important spell from being countered.",
+          labels: {pay_lbl, "Decline"}
+        }
+
+        ask_noul(qspec, ctx, fallback)
+    end
   end
 
   defp dispatch_prompt(:scry, proj, _prompt, opts, input, ctx, fallback) do
@@ -954,6 +990,221 @@ defmodule PremeAgents.DecisionClient do
 
   # --- Specialized Prompt Handlers ---
 
+  # Publicly tracks summoning sickness from observed battlefield transitions so
+  # freshly-entered non-Haste creatures get summoning_sick?: true even when the
+  # public player projection omits internal fields.
+  defp track_public_summoning_sickness(proj, ctx) do
+    turn = Map.get(proj, :turn_number)
+    bf = Map.get(proj, :battlefield)
+
+    if Map.get(ctx, :tactical_hints?, true) and is_integer(turn) and turn > 0 and is_list(bf) do
+      active = Map.get(proj, :active_player_id)
+      viewer = Map.get(proj, :viewer_id)
+      phase = Map.get(proj, :phase)
+
+      last_turns = Map.get(ctx, :ss_last_turn_by_active, %{})
+      seen = Map.get(ctx, :ss_seen, %{})
+      sick = Map.get(ctx, :ss_sick, MapSet.new())
+
+      first_ever? = map_size(last_turns) == 0
+      new_turn_for_active? = Map.get(last_turns, active) != turn
+
+      cur_ids = MapSet.new(bf, & &1.object_id)
+      seen = Map.take(seen, MapSet.to_list(cur_ids))
+      sick = MapSet.intersection(sick, cur_ids)
+
+      {next_seen, next_sick} =
+        if first_ever? do
+          {Map.new(bf, &{&1.object_id, Map.get(&1, :controller_id)}), sick}
+        else
+          Enum.reduce(bf, {seen, sick}, fn obj, {s_acc, k_acc} ->
+            oid = obj.object_id
+            ctrl = Map.get(obj, :controller_id)
+            prev_ctrl = Map.get(s_acc, oid)
+
+            cond do
+              prev_ctrl == ctrl ->
+                k2 =
+                  if new_turn_for_active? and ctrl == active,
+                    do: MapSet.delete(k_acc, oid),
+                    else: k_acc
+
+                {s_acc, k2}
+
+              # Brand-new viewer object already on battlefield at the very first
+              # call of viewer's own turn (e.g. tokens created during opp's turn)
+              # is NOT summoning sick.
+              new_turn_for_active? and ctrl == viewer and active == viewer and
+                  phase in [:beginning, :precombat_main] ->
+                {Map.put(s_acc, oid, ctrl), MapSet.delete(k_acc, oid)}
+
+              true ->
+                {Map.put(s_acc, oid, ctrl), MapSet.put(k_acc, oid)}
+            end
+          end)
+        end
+
+      next_last_turns = if is_nil(active), do: last_turns, else: Map.put(last_turns, active, turn)
+
+      next_ctx =
+        ctx
+        |> Map.put(:ss_last_turn_by_active, next_last_turns)
+        |> Map.put(:ss_seen, next_seen)
+        |> Map.put(:ss_sick, next_sick)
+
+      enriched_bf =
+        Enum.map(bf, fn obj ->
+          if :creature in List.wrap(Map.get(obj, :types, [])) and
+               :haste not in Map.get(obj, :keywords, []) and
+               MapSet.member?(next_sick, obj.object_id) do
+            Map.put(obj, :summoning_sick?, true)
+          else
+            obj
+          end
+        end)
+
+      {Map.put(proj, :battlefield, enriched_bf), next_ctx}
+    else
+      {proj, ctx}
+    end
+  end
+
+  defp strictly_upside_may?(desc) when is_binary(desc) do
+    down = String.downcase(desc)
+
+    has_cost? =
+      Regex.match?(~r/\b(pay|discard|sacrifice|exile|tap|remove|return|mill)\b/, down)
+
+    not has_cost? and
+      (Regex.match?(~r/you may untap (?!target|an opponent|each)/, down) or
+         Regex.match?(~r/you may gain \d+ life/, down) or
+         Regex.match?(~r/you may have (?:target |each )?opponent lose \d+ life/, down))
+  end
+
+  defp strictly_upside_may?(_), do: false
+
+  defp check_buyback_affordability(proj, cost_text) when is_binary(cost_text) do
+    trimmed = String.trim(cost_text)
+    down = String.downcase(trimmed)
+
+    cond do
+      Regex.match?(~r/^(\{[^}]+\})+$/, trimmed) ->
+        case check_kicker_affordability(proj, trimmed) do
+          {:unaffordable, avail, needed} ->
+            {:unaffordable, {:mana, avail, needed}}
+
+          {:affordable, avail, needed} ->
+            {:affordable,
+             " (You have #{avail} mana available; casting with buyback costs #{needed} total mana.)"}
+
+          :unknown ->
+            :unknown
+        end
+
+      String.contains?(down, "discard") ->
+        req =
+          cond do
+            String.contains?(down, "three") or String.contains?(down, "3") -> 3
+            String.contains?(down, "two") or String.contains?(down, "2") -> 2
+            String.contains?(down, "a card") or String.contains?(down, "1") -> 1
+            true -> nil
+          end
+
+        case {req, Map.get(proj, :stack, [])} do
+          {n, [_ | _]} when is_integer(n) ->
+            hand_n = length(get_in(proj, [:players, proj.viewer_id, :hand]) || [])
+
+            if hand_n < n,
+              do: {:unaffordable, {:discard, hand_n, n}},
+              else:
+                {:affordable,
+                 " (You have #{hand_n} card#{plural(hand_n)} left in hand; paying buyback discards #{n} of them.)"}
+
+          _ ->
+            :unknown
+        end
+
+      true ->
+        :unknown
+    end
+  end
+
+  defp check_buyback_affordability(_proj, _cost_text), do: :unknown
+
+  defp check_optional_cost_context(proj, cost_text) when is_binary(cost_text) do
+    trimmed = String.trim(cost_text)
+
+    if Regex.match?(~r/^(\{[^}]+\})+$/, trimmed) do
+      cost_mv = parse_mana_text_mv(trimmed)
+      avail = ActionDedup.total_available_mana(proj, proj.viewer_id)
+
+      has_sac_mana? =
+        proj
+        |> Map.get(:battlefield, [])
+        |> Enum.any?(fn o ->
+          o.controller_id == proj.viewer_id and
+            Enum.any?(Map.get(o, :abilities, []), fn ab ->
+              d = String.downcase(to_string(Map.get(ab, :text, "")))
+              String.contains?(d, "sacrifice") and String.contains?(d, "add {")
+            end)
+        end)
+
+      if is_integer(cost_mv) and cost_mv > 0 and avail < cost_mv and not has_sac_mana? do
+        :unaffordable
+      else
+        {:ask, optional_cost_stack_hint(proj, trimmed, avail)}
+      end
+    else
+      {:ask, ""}
+    end
+  end
+
+  defp check_optional_cost_context(_proj, _cost_text), do: {:ask, ""}
+
+  defp optional_cost_stack_hint(proj, cost_str, avail) do
+    case Map.get(proj, :stack, []) do
+      [top | _] ->
+        info = Map.get(top, :stack_info, %{})
+
+        txt =
+          String.downcase(
+            to_string(
+              Map.get(info, :rules_text) || Map.get(info, :text) ||
+                Enum.map_join(
+                  Map.get(top, :abilities, []),
+                  " ",
+                  &to_string(Map.get(&1, :text, ""))
+                )
+            )
+          )
+
+        if String.contains?(txt, "counter target") and String.contains?(txt, "unless") do
+          tgt_name =
+            case Map.get(info, :targets, []) do
+              [{:object, tid} | _] ->
+                case StateFormatter.find_object(proj, tid) do
+                  %{name: n} when is_binary(n) -> n
+                  _ -> "your spell"
+                end
+
+              _ ->
+                "your spell"
+            end
+
+          if String.contains?(txt, "tap all lands") do
+            " #{top.name} is countering your #{tgt_name} unless you pay #{cost_str} — you have #{avail} mana available! PAY to save #{tgt_name} (if you decline, #{tgt_name} is countered AND all your lands tap anyway!)."
+          else
+            " #{top.name} is countering your #{tgt_name} unless you pay #{cost_str} — you have #{avail} mana available. Paying #{cost_str} saves your #{tgt_name}!"
+          end
+        else
+          ""
+        end
+
+      _ ->
+        ""
+    end
+  end
+
   defp check_kicker_affordability(proj, cost_text) when is_binary(cost_text) do
     trimmed = String.trim(cost_text)
 
@@ -1096,8 +1347,11 @@ defmodule PremeAgents.DecisionClient do
         ""
         |> then(&maybe_tag_lethal_burn(&1, act, by_id, opp_life))
         |> then(&maybe_tag_land_sacrifice_alt_cost(&1, act, by_id, proj, opp_life, items))
+        |> then(&maybe_tag_sac_pump_ability(&1, act, by_id, proj, opp_life))
         |> then(&maybe_tag_sweeper_value(&1, act, by_id, proj))
         |> then(&maybe_tag_draw_timing(&1, act, by_id, proj))
+        |> then(&maybe_tag_flash_blocker(&1, act, by_id, proj))
+        |> then(&maybe_tag_prowess_sequencing(&1, act, by_id, proj, items))
         |> then(&maybe_tag_precombat_attack_bonus(&1, act, by_id, proj))
         |> then(&maybe_tag_precombat_sac_ping(&1, act, by_id, proj, opp_life))
         |> then(&maybe_tag_unequipped_equip(&1, act, by_id))
@@ -1168,6 +1422,204 @@ defmodule PremeAgents.DecisionClient do
   end
 
   defp maybe_tag_land_sacrifice_alt_cost(acc, _act, _by_id, _proj, _opp_life, _items), do: acc
+
+  # Guard sacrifice-a-permanent pump abilities (Arcbound Ravager, Nantuko Husk,
+  # Carrion Feeder, etc.) against casually eating lands/board on empty stack or
+  # fatally self-sacrificing when they are the only eligible permanent.
+  defp maybe_tag_sac_pump_ability(acc, {:activate_ability, oid, ab_id}, by_id, proj, opp_life) do
+    case Map.get(by_id, oid) do
+      %{controller_id: ctrl, abilities: abs} when ctrl == proj.viewer_id ->
+        ab = Enum.find(List.wrap(abs), &(Map.get(&1, :id) == ab_id))
+        down = if ab && is_binary(Map.get(ab, :text)), do: String.downcase(ab.text), else: ""
+
+        case Regex.run(
+               ~r/sacrifice (?:an?|another) (artifact|creature|permanent).*?:.*?(?:\+1\/\+1 counter|gets \+)/,
+               down
+             ) do
+          [_, sac_type] ->
+            bf = Map.get(proj, :battlefield, [])
+            my_bf = Enum.filter(bf, &(&1.controller_id == ctrl))
+
+            matching =
+              case sac_type do
+                "artifact" ->
+                  Enum.filter(my_bf, &(:artifact in List.wrap(Map.get(&1, :types, []))))
+
+                "creature" ->
+                  Enum.filter(my_bf, &(:creature in List.wrap(Map.get(&1, :types, []))))
+
+                _ ->
+                  my_bf
+              end
+
+            other_matching = Enum.reject(matching, &(&1.object_id == oid))
+
+            drain_count =
+              Enum.count(my_bf, fn o ->
+                Enum.any?(Map.get(o, :abilities, []), fn a ->
+                  t = String.downcase(to_string(Map.get(a, :text, "")))
+
+                  ((sac_type == "artifact" and String.contains?(t, "whenever an artifact is put")) or
+                     (sac_type == "creature" and String.contains?(t, "whenever a creature dies"))) and
+                    (String.contains?(t, "lose 1 life") or String.contains?(t, "deals 1 damage"))
+                end)
+              end)
+
+            lethal_drain? =
+              is_integer(opp_life) and opp_life > 0 and drain_count > 0 and
+                length(matching) * drain_count >= opp_life
+
+            has_other_artifact_creature? =
+              Enum.any?(my_bf, fn o ->
+                o.object_id != oid and
+                  :artifact in List.wrap(Map.get(o, :types, [])) and
+                  :creature in List.wrap(Map.get(o, :types, []))
+              end)
+
+            stack_empty? = Map.get(proj, :stack, []) == []
+
+            cond do
+              lethal_drain? ->
+                acc <> " [LETHAL DRAIN AVAILABLE with death/artifact trigger!]"
+
+              other_matching == [] and not has_other_artifact_creature? ->
+                acc <>
+                  " [WARNING: ONLY ELIGIBLE PERMANENT — sacrifices ITSELF for nothing! DO NOT activate!]"
+
+              stack_empty? and proj.phase in [:precombat_main, :postcombat_main, :ending] ->
+                other_nonlands =
+                  Enum.reject(other_matching, &(:land in List.wrap(Map.get(&1, :types, []))))
+
+                if other_nonlands == [] do
+                  acc <>
+                    " [WARNING: ONLY LANDS LEFT TO SACRIFICE with empty stack — DO NOT sacrifice your lands for +1/+1!]"
+                else
+                  acc <>
+                    " [CAUTION: sacrifices your own permanent with empty stack — WAIT for combat/removal or lethal!]"
+                end
+
+              true ->
+                acc
+            end
+
+          _ ->
+            acc
+        end
+
+      _ ->
+        acc
+    end
+  end
+
+  defp maybe_tag_sac_pump_ability(acc, _act, _by_id, _proj, _opp_life), do: acc
+
+  defp maybe_tag_flash_blocker(acc, {:cast_spell, oid, _opts}, by_id, proj),
+    do: tag_flash_blocker_obj(acc, Map.get(by_id, oid), proj)
+
+  defp maybe_tag_flash_blocker(acc, {:cast_spell, oid}, by_id, proj),
+    do: tag_flash_blocker_obj(acc, Map.get(by_id, oid), proj)
+
+  defp maybe_tag_flash_blocker(acc, _act, _by_id, _proj), do: acc
+
+  defp tag_flash_blocker_obj(acc, %{types: types, keywords: kws}, proj) do
+    step = Map.get(proj, :step) || Map.get(proj, :phase)
+
+    if proj.active_player_id != proj.viewer_id and
+         proj.phase == :combat and
+         step in [:beginning_of_combat, :declare_attackers] and
+         Map.get(proj, :stack, []) == [] and
+         :creature in List.wrap(types) and
+         :flash in List.wrap(kws) do
+      by_id = StateFormatter.index_objects(proj)
+
+      incoming_pwr =
+        case get_in(proj, [:combat, :attackers]) do
+          atks when is_list(atks) and atks != [] ->
+            Enum.reduce(atks, 0, fn a, sum ->
+              aid = Map.get(a, :attacker_id) || Map.get(a, :object_id)
+
+              case Map.get(by_id, aid) do
+                %{power: p} when is_integer(p) and p > 0 -> sum + p
+                _ -> sum
+              end
+            end)
+
+          _ ->
+            0
+        end
+
+      my_life = get_in(proj, [:players, proj.viewer_id, :life])
+
+      cond do
+        incoming_pwr > 0 and is_integer(my_life) and incoming_pwr >= my_life ->
+          acc <>
+            " [LETHAL INCOMING — FLASH BLOCKER SAVES YOUR LIFE! Cast before Declare Blockers!]"
+
+        incoming_pwr > 0 ->
+          acc <> " [FLASH BLOCKER — cast now before Declare Blockers to block incoming attack!]"
+
+        true ->
+          acc
+      end
+    else
+      acc
+    end
+  end
+
+  defp tag_flash_blocker_obj(acc, _obj, _proj), do: acc
+
+  defp maybe_tag_prowess_sequencing(acc, {:cast_spell, oid, _opts}, by_id, proj, items),
+    do: tag_prowess_sequencing_obj(acc, oid, Map.get(by_id, oid), proj, items, by_id)
+
+  defp maybe_tag_prowess_sequencing(acc, {:cast_spell, oid}, by_id, proj, items),
+    do: tag_prowess_sequencing_obj(acc, oid, Map.get(by_id, oid), proj, items, by_id)
+
+  defp maybe_tag_prowess_sequencing(acc, _act, _by_id, _proj, _items), do: acc
+
+  defp tag_prowess_sequencing_obj(acc, self_oid, %{types: types} = obj, proj, items, by_id) do
+    if proj.active_player_id == proj.viewer_id and
+         proj.phase == :precombat_main and
+         Map.get(proj, :stack, []) == [] and
+         :creature in List.wrap(types) do
+      kws = Map.get(obj, :keywords, [])
+
+      triggers_on_noncreature? =
+        :prowess in kws or
+          Enum.any?(Map.get(obj, :abilities, []), fn ab ->
+            d = String.downcase(to_string(Map.get(ab, :text, "")))
+
+            String.contains?(d, "whenever you cast a noncreature") or
+              String.contains?(d, "whenever you cast an instant or sorcery")
+          end)
+
+      has_noncreature_cast? =
+        Enum.any?(items, fn
+          {{:cast_spell, oid, _}, _, _} when oid != self_oid ->
+            noncreature_spell?(Map.get(by_id, oid))
+
+          {{:cast_spell, oid}, _, _} when oid != self_oid ->
+            noncreature_spell?(Map.get(by_id, oid))
+
+          _ ->
+            false
+        end)
+
+      if triggers_on_noncreature? and has_noncreature_cast?,
+        do: acc <> " [cast BEFORE noncreature spells to trigger Prowess & attack!]",
+        else: acc
+    else
+      acc
+    end
+  end
+
+  defp tag_prowess_sequencing_obj(acc, _oid, _obj, _proj, _items, _by_id), do: acc
+
+  defp noncreature_spell?(%{types: types}) do
+    t = List.wrap(types)
+    :creature not in t and :land not in t
+  end
+
+  defp noncreature_spell?(_), do: false
 
   defp has_other_permanent_cast?(items, self_oid, by_id) do
     Enum.any?(items, fn
@@ -1412,7 +1864,8 @@ defmodule PremeAgents.DecisionClient do
 
       if String.contains?(text, "if you attacked this turn") or
            String.contains?(text, "unless you attacked this turn") do
-        acc <> " [WAIT FOR POSTCOMBAT MAIN — attack first for bonus / no discard!]"
+        acc <>
+          " [CAUTION: DO NOT CAST PRECOMBAT — attack in combat first, then cast in postcombat main!]"
       else
         acc
       end
@@ -2296,12 +2749,16 @@ defmodule PremeAgents.DecisionClient do
     max_m = Map.get(opts, :max, 1)
 
     if min_m == 1 and max_m == 1 and legal != [] do
+      tactical? = Map.get(ctx, :tactical_hints?, true)
+
       mode_map =
         Map.new(modes, &{&1.id, Map.get(&1, :text) || Map.get(&1, :label) || inspect(&1)})
 
       items =
         Enum.map(legal, fn mid ->
-          {mid, Map.get(mode_map, mid, "Mode #{mid}"), Map.get(mode_map, mid, "Mode #{mid}")}
+          raw_lbl = Map.get(mode_map, mid, "Mode #{mid}")
+          api_lbl = if tactical?, do: annotate_mode_text(raw_lbl, proj), else: raw_lbl
+          {mid, api_lbl, raw_lbl}
         end)
 
       qspec = %{
@@ -2310,7 +2767,8 @@ defmodule PremeAgents.DecisionClient do
         qkey: "mode",
         kind: :modes,
         question: "Choose mode",
-        instructions: "Which mode is best?"
+        instructions:
+          "Which mode is best? Prefer killing opponent creatures or dealing lethal damage over low-impact life gain or postcombat pumps."
       }
 
       {picked, trace, ctx} =
@@ -2324,6 +2782,113 @@ defmodule PremeAgents.DecisionClient do
       fallback_with_trace(proj, :modes, "Choose modes", ctx, fallback)
     end
   end
+
+  defp annotate_mode_text(raw_lbl, proj) when is_binary(raw_lbl) do
+    down = String.downcase(raw_lbl)
+    me = proj.viewer_id
+    opp_id = Enum.find(Map.get(proj, :turn_order, []), &(&1 != me))
+    my_life = get_in(proj, [:players, me, :life])
+    opp_life = if opp_id, do: get_in(proj, [:players, opp_id, :life]), else: nil
+
+    opp_creatures =
+      proj
+      |> Map.get(:battlefield, [])
+      |> Enum.filter(
+        &(&1.controller_id != me and :creature in List.wrap(Map.get(&1, :types, [])))
+      )
+
+    extra =
+      cond do
+        match = Regex.run(~r/gets -\d+\/-(\d+)/, down) ->
+          [_, mt_str] = match
+          {mt, _} = Integer.parse(mt_str)
+
+          killable =
+            Enum.filter(opp_creatures, fn c ->
+              is_integer(c.toughness) and
+                max(c.toughness - Map.get(c, :damage_marked, 0), 0) <= mt
+            end)
+
+          cond do
+            killable != [] ->
+              names =
+                killable
+                |> Enum.take(3)
+                |> Enum.map_join(", ", &"#{&1.name} (#{&1.power}/#{&1.toughness})")
+
+              " [KILLS opp creature(s): #{names}!]"
+
+            opp_creatures == [] ->
+              " [CAUTION: opponent has no creatures!]"
+
+            true ->
+              ""
+          end
+
+        Regex.match?(~r/(?:equipped creature gets|creatures you control get) \+\d+\/\+\d+/, down) ->
+          cond do
+            Map.get(proj, :phase) in [:postcombat_main, :ending] ->
+              " [CAUTION: postcombat — won't deal combat damage this turn!]"
+
+            Map.get(proj, :phase) == :combat ->
+              " [combat pump]"
+
+            true ->
+              ""
+          end
+
+        match = Regex.run(~r/you gain (\d+) life/, down) ->
+          [_, n_str] = match
+          {n, _} = Integer.parse(n_str)
+
+          cond do
+            is_integer(my_life) and my_life <= 8 ->
+              " [stabilizes low life (#{my_life} -> #{my_life + n})]"
+
+            is_integer(my_life) and my_life >= 16 and opp_creatures != [] ->
+              " [low urgency at #{my_life} life]"
+
+            true ->
+              ""
+          end
+
+        match =
+            Regex.run(
+              ~r/deals (\d+) damage to (?:any target|target opponent|target player|each opponent)/,
+              down
+            ) ->
+          [_, n_str] = match
+          {n, _} = Integer.parse(n_str)
+
+          if is_integer(opp_life) and opp_life > 0 and n >= opp_life,
+            do: " [LETHAL — kills opponent at #{opp_life} life!]",
+            else: ""
+
+        match = Regex.run(~r/destroy target creature with toughness (\d+) or greater/, down) ->
+          [_, n_str] = match
+          {n, _} = Integer.parse(n_str)
+
+          targets = Enum.filter(opp_creatures, &(is_integer(&1.toughness) and &1.toughness >= n))
+
+          if targets != [] do
+            names =
+              targets
+              |> Enum.take(3)
+              |> Enum.map_join(", ", &"#{&1.name} (#{&1.power}/#{&1.toughness})")
+
+            " [KILLS opp: #{names}!]"
+          else
+            " [no opponent targets]"
+          end
+
+        true ->
+          ""
+      end
+
+    raw_lbl <> extra
+  end
+
+  defp annotate_mode_text(raw_lbl, _proj), do: raw_lbl
 
   defp answer_search_library(proj, prompt, opts, input, ctx, fallback) do
     raw_cands = Map.get(opts, :candidates, [])
@@ -2878,30 +3443,53 @@ defmodule PremeAgents.DecisionClient do
       {:single, only} ->
         name = pretty_card(only, proj)
         oid = card_id(only)
-
-        reanim_note =
-          if kind == :surveil and Map.get(ctx, :tactical_hints?, true) and
-               has_reanimation_synergy?(proj, ctx),
-             do: " (Note: putting expensive creatures into your graveyard sets up reanimation!)",
-             else: ""
-
-        qspec = %{
-          proj: proj,
-          input: input,
-          qkey: to_string(kind),
-          kind: kind,
-          question: "#{question}: #{name}",
-          instructions:
-            "Keep #{describe_card(only, proj)} on TOP of your library? (YES = #{yl}, NO = #{nl})" <>
-              reanim_note,
-          labels: {yl, nl}
-        }
+        tactical? = Map.get(ctx, :tactical_hints?, true)
 
         {keep?, trace, ctx} =
-          ask_noul(qspec, ctx, fn c ->
-            {ans, c2} = fallback.(c)
-            {oid in Map.get(ans, yk, []), c2}
-          end)
+          if tactical? do
+            {top_hint, other_hint} = single_scry_hints(only, kind, proj, ctx)
+            top_api = "Keep on TOP (draw it next): #{describe_card(only, proj)}#{top_hint}"
+
+            other_api =
+              if kind == :surveil do
+                "Put into GRAVEYARD: #{name}#{other_hint}"
+              else
+                "Put on BOTTOM (skip it and draw a different card)#{other_hint}"
+              end
+
+            items = [{true, top_api, yl}, {false, other_api, nl}]
+
+            qspec = %{
+              proj: proj,
+              input: input,
+              qkey: to_string(kind),
+              kind: kind,
+              question: "#{question}: #{name}",
+              instructions:
+                "Do you want to draw #{name} next (keep on #{yl}) or skip it (put on #{nl})? Keep lands when you need land drops and keep impactful castable spells; put excess late lands or dead cards on #{nl}."
+            }
+
+            ask_choice(qspec, items, ctx, fn c ->
+              {ans, c2} = fallback.(c)
+              {oid in Map.get(ans, yk, []), c2}
+            end)
+          else
+            qspec = %{
+              proj: proj,
+              input: input,
+              qkey: to_string(kind),
+              kind: kind,
+              question: "#{question}: #{name}",
+              instructions:
+                "Keep #{describe_card(only, proj)} on TOP of your library? (YES = #{yl}, NO = #{nl})",
+              labels: {yl, nl}
+            }
+
+            ask_noul(qspec, ctx, fn c ->
+              {ans, c2} = fallback.(c)
+              {oid in Map.get(ans, yk, []), c2}
+            end)
+          end
 
         dest = if keep?, do: yl, else: nl
         result = if keep?, do: %{yk => [oid], nk => []}, else: %{yk => [], nk => [oid]}
@@ -2967,8 +3555,148 @@ defmodule PremeAgents.DecisionClient do
     end
   end
 
+  defp describe_selection_card(%{kind: kind}, card, count, remaining, proj, ctx)
+       when kind in [:discard, :cleanup_discard, :choose_discard] do
+    base = describe_card_with_count(card, count, proj)
+
+    if Map.get(ctx, :tactical_hints?, true) do
+      base <> discard_selection_hint(card, remaining, proj, ctx)
+    else
+      base
+    end
+  end
+
+  defp describe_selection_card(%{kind: kind} = spec, card, count, _remaining, proj, ctx)
+       when kind in [:pay_cost_objects, :sacrifice_objects] do
+    base = describe_card_with_count(card, count, proj)
+
+    if Map.get(ctx, :tactical_hints?, true) do
+      base <> sacrifice_selection_hint(card, spec, proj)
+    else
+      base
+    end
+  end
+
   defp describe_selection_card(_spec, card, count, _remaining, proj, _ctx),
     do: describe_card_with_count(card, count, proj)
+
+  defp single_scry_hints(card, kind, proj, ctx) do
+    by_id = StateFormatter.index_objects(proj)
+    obj = resolve_selection_obj(card, by_id)
+    me = proj.viewer_id
+    types = List.wrap(Map.get(obj, :types, []))
+    mv = object_mana_value(obj) || 0
+
+    bf_lands =
+      proj
+      |> Map.get(:battlefield, [])
+      |> Enum.count(&(&1.controller_id == me and :land in List.wrap(Map.get(&1, :types, []))))
+
+    hand_lands =
+      (get_in(proj, [:players, me, :hand]) || [])
+      |> Enum.count(&(:land in List.wrap(Map.get(&1, :types, []))))
+
+    reanim? = has_reanimation_synergy?(proj, ctx)
+
+    cond do
+      :land in types and bf_lands + hand_lands <= 3 ->
+        {" [NEED LANDS (#{bf_lands} in play, #{hand_lands} in hand) — KEEP ON TOP!]", ""}
+
+      :land in types and (bf_lands >= 6 or (bf_lands >= 4 and hand_lands >= 2)) ->
+        {" [EXCESS LAND (#{bf_lands} in play, #{hand_lands} in hand)]",
+         " [good skip — you already have plenty of lands]"}
+
+      :creature in types and mv >= 6 and reanim? and kind == :surveil ->
+        {" [uncastable MV #{mv}]", " [REANIMATION TARGET — PUT IN GRAVEYARD!]"}
+
+      :creature in types and mv >= 6 and reanim? ->
+        {" [uncastable MV #{mv} — consider BOTTOM]", ""}
+
+      :land not in types and mv <= bf_lands + 2 ->
+        {" [playable spell (MV #{mv}) — KEEP ON TOP if useful!]", ""}
+
+      true ->
+        {"", ""}
+    end
+  end
+
+  defp discard_selection_hint(card, remaining, proj, ctx) do
+    by_id = StateFormatter.index_objects(proj)
+    obj = resolve_selection_obj(card, by_id)
+    resolved_rem = Enum.map(remaining, &resolve_selection_obj(&1, by_id))
+    me = proj.viewer_id
+    types = List.wrap(Map.get(obj, :types, []))
+    mv = object_mana_value(obj) || 0
+
+    bf_lands =
+      proj
+      |> Map.get(:battlefield, [])
+      |> Enum.count(&(&1.controller_id == me and :land in List.wrap(Map.get(&1, :types, []))))
+
+    hand_lands = Enum.count(resolved_rem, &(:land in List.wrap(Map.get(&1, :types, []))))
+
+    cond do
+      :land in types and (bf_lands >= 6 or (bf_lands >= 4 and hand_lands >= 3)) ->
+        " [EXCESS LAND (#{bf_lands} in play, #{hand_lands} in hand) — strong discard candidate]"
+
+      :land in types and bf_lands <= 2 and hand_lands <= 1 ->
+        " [CRITICAL LAND (only #{bf_lands} in play) — DO NOT discard!]"
+
+      :creature in types and mv >= 6 and has_reanimation_synergy?(proj, ctx) ->
+        " [REANIMATION TARGET (MV #{mv}) — great to discard to graveyard!]"
+
+      true ->
+        ""
+    end
+  end
+
+  defp sacrifice_selection_hint(card, spec, proj) do
+    by_id = StateFormatter.index_objects(proj)
+    obj = resolve_selection_obj(card, by_id)
+    me = proj.viewer_id
+    types = List.wrap(Map.get(obj, :types, []))
+    bf = Map.get(proj, :battlefield, [])
+
+    my_lands =
+      Enum.count(bf, &(&1.controller_id == me and :land in List.wrap(Map.get(&1, :types, []))))
+
+    q_down = String.downcase(to_string(Map.get(spec, :question, "")))
+    name_down = String.downcase(to_string(Map.get(obj, :name, "")))
+
+    self_sac? =
+      name_down != "" and String.contains?(q_down, name_down) and
+        :creature in types and
+        Enum.any?(Map.get(obj, :abilities, []), fn ab ->
+          String.contains?(String.downcase(to_string(Map.get(ab, :text, ""))), "sacrifice")
+        end)
+
+    has_other_artifact_creature? =
+      Enum.any?(bf, fn o ->
+        o.controller_id == me and o.object_id != Map.get(obj, :object_id) and
+          :artifact in List.wrap(Map.get(o, :types, [])) and
+          :creature in List.wrap(Map.get(o, :types, []))
+      end)
+
+    has_equipment? = Enum.any?(bf, &(Map.get(&1, :attached_to) == Map.get(obj, :object_id)))
+
+    cond do
+      self_sac? and not has_other_artifact_creature? ->
+        " [WARNING: SELF-SACRIFICE — destroys itself for nothing!]"
+
+      :land in types and my_lands <= 4 ->
+        " [CRITICAL: YOUR LAND (only #{my_lands} lands) — DO NOT sacrifice unless lethal!]"
+
+      :land in types ->
+        " [LAND — losing a mana source]"
+
+      Map.get(obj, :token?, false) or
+          (object_mana_value(obj) == 0 and :land not in types and not has_equipment?) ->
+        " [expendable]"
+
+      true ->
+        ""
+    end
+  end
 
   defp mulligan_bottom_hint(card, remaining, proj) do
     by_id = StateFormatter.index_objects(proj)
@@ -3099,6 +3827,7 @@ defmodule PremeAgents.DecisionClient do
           many ->
             tactical? = Map.get(ctx, :tactical_hints?, true)
             reanimate_ctx? = graveyard_return_target_context?(legal, desc, proj)
+            self_mill_ctx? = tactical? and self_mill_target_context?(proj, ctx)
 
             best_gy_tgt =
               if tactical? and reanimate_ctx?,
@@ -3109,7 +3838,7 @@ defmodule PremeAgents.DecisionClient do
               many
               |> Enum.take(@max_choice_options)
               |> Enum.map(fn {tgt, n} ->
-                api_desc = describe_target_with_count(tgt, n, proj, untap_ctx?, tactical?)
+                api_desc = describe_target_with_count(tgt, n, proj, untap_ctx?, tactical?, ctx)
 
                 api_desc =
                   if best_gy_tgt != nil and tgt == best_gy_tgt,
@@ -3125,7 +3854,13 @@ defmodule PremeAgents.DecisionClient do
               qkey: "target",
               kind: :targets,
               question: "Choose target",
-              instructions: target_instructions(desc, untap_ctx?, reanimate_ctx? and tactical?)
+              instructions:
+                target_instructions(
+                  desc,
+                  untap_ctx?,
+                  reanimate_ctx? and tactical?,
+                  self_mill_ctx?
+                )
             }
 
             {picked, trace, ctx} =
@@ -3275,21 +4010,25 @@ defmodule PremeAgents.DecisionClient do
     p + t + mv + kw_bonus
   end
 
-  defp target_instructions(desc, true, _reanimate?) do
+  defp target_instructions(desc, true, _reanimate?, _self_mill?) do
     "Choose the best target (#{desc}). Prefer YOUR TAPPED lands or tapped creatures you want to untap (untapping an already-untapped permanent or opponent's land does nothing useful)."
   end
 
-  defp target_instructions(desc, false, true) do
+  defp target_instructions(desc, false, true, _self_mill?) do
     "GRAVEYARD RETURN / REANIMATION (#{desc}): Choose the BIGGEST, HIGHEST-VALUE threat or permanent in your graveyard to bring back (strongly prefer massive finishers with high power/toughness and strong keywords over small early creatures)."
   end
 
-  defp target_instructions(desc, false, false) do
+  defp target_instructions(desc, false, false, true) do
+    "SELF-MILL GRAVEYARD SYNERGY (#{desc}): Your deck benefits from filling YOUR OWN graveyard (cost reduction, Delve, Flashback, Threshold, or Reanimation) — target YOURSELF (YOU) unless milling the opponent would win by decking them!"
+  end
+
+  defp target_instructions(desc, false, false, false) do
     "Choose the best target (#{desc}). Kill, bounce, counter, or burn OPPONENT threats or the OPPONENT; buff or protect YOUR own creatures. Never target YOURSELF (YOU) or YOUR own creatures with damage, removal, bounce, or counterspells unless there is a specific synergy."
   end
 
-  defp target_instructions(desc, untap?), do: target_instructions(desc, untap?, false)
+  defp target_instructions(desc, untap?), do: target_instructions(desc, untap?, false, false)
 
-  defp describe_target_with_count(tgt, n, proj, untap_ctx?, tactical? \\ false) do
+  defp describe_target_with_count(tgt, n, proj, untap_ctx?, tactical? \\ false, ctx \\ %{}) do
     base = describe_target(tgt, proj)
 
     base =
@@ -3307,7 +4046,7 @@ defmodule PremeAgents.DecisionClient do
           end
 
         tactical? ->
-          base <> target_effect_outcome_tag(tgt, proj)
+          base <> target_effect_outcome_tag(tgt, proj, ctx)
 
         true ->
           base
@@ -3316,7 +4055,67 @@ defmodule PremeAgents.DecisionClient do
     if n > 1, do: "#{base} (#{n} identical copies)", else: base
   end
 
-  defp target_effect_outcome_tag(tgt, proj) do
+  defp self_mill_target_context?(proj, ctx) do
+    case Map.get(proj, :stack, []) do
+      [top | _] ->
+        info = Map.get(top, :stack_info, %{})
+
+        text =
+          String.downcase(
+            to_string(
+              Map.get(info, :rules_text) || Map.get(info, :text) ||
+                Enum.map_join(
+                  Map.get(top, :abilities, []),
+                  " ",
+                  &to_string(Map.get(&1, :text, ""))
+                )
+            )
+          )
+
+        String.contains?(text, "mills") and has_self_mill_synergy?(proj, ctx)
+
+      _ ->
+        false
+    end
+  end
+
+  defp has_self_mill_synergy?(proj, ctx) do
+    gy_patterns = [
+      "for each instant and sorcery card in your graveyard",
+      "for each card in your graveyard",
+      "delve",
+      "flashback",
+      "threshold",
+      "seven or more cards in your graveyard"
+    ]
+
+    hand = get_in(proj, [:players, proj.viewer_id, :hand]) || []
+
+    hand_has? =
+      Enum.any?(hand, fn c ->
+        Enum.any?(Map.get(c, :abilities, []), fn ab ->
+          d = String.downcase(to_string(Map.get(ab, :text, "")))
+          Enum.any?(gy_patterns, &String.contains?(d, &1))
+        end)
+      end)
+
+    deck_has? =
+      is_map(Map.get(ctx, :card_store)) and
+        Enum.any?(Map.get(ctx, :deck_card_names, []), fn name ->
+          case Preme.CardStore.fetch_by_name(ctx.card_store, name) do
+            {:ok, %{oracle_text: txt}} when is_binary(txt) ->
+              d = String.downcase(txt)
+              Enum.any?(gy_patterns, &String.contains?(d, &1))
+
+            _ ->
+              false
+          end
+        end)
+
+    hand_has? or deck_has? or has_reanimation_synergy?(proj, ctx)
+  end
+
+  defp target_effect_outcome_tag(tgt, proj, ctx) do
     case Map.get(proj, :stack, []) do
       [top | _] ->
         info = Map.get(top, :stack_info, %{})
@@ -3338,6 +4137,10 @@ defmodule PremeAgents.DecisionClient do
 
         outcome =
           cond do
+            String.contains?(text, "mills") and tgt == {:player, proj.viewer_id} and
+                has_self_mill_synergy?(proj, ctx) ->
+              " [TARGET YOURSELF — fuels your graveyard synergy!]"
+
             match = Regex.run(~r/gets -\d+\/-(\d+)/, text) ->
               [_, minus_t_str] = match
               {mt, _} = Integer.parse(minus_t_str)
@@ -3421,14 +4224,62 @@ defmodule PremeAgents.DecisionClient do
     end)
   end
 
+  defp pending_stack_damage_to(oid, proj) do
+    case Map.get(proj, :stack, []) do
+      [_top | rest] when rest != [] ->
+        Enum.reduce(rest, 0, fn item, acc ->
+          info = Map.get(item, :stack_info, %{})
+          tgts = List.wrap(Map.get(info, :targets, []))
+
+          if {:object, oid} in tgts do
+            txt =
+              String.downcase(
+                to_string(
+                  Map.get(info, :rules_text) || Map.get(info, :text) ||
+                    Enum.map_join(
+                      Map.get(item, :abilities, []),
+                      " ",
+                      &to_string(Map.get(&1, :text, ""))
+                    )
+                )
+              )
+
+            case Regex.run(~r/deals (\d+) damage/, txt) do
+              [_, d_str] ->
+                case Integer.parse(d_str) do
+                  {d, _} -> acc + d
+                  _ -> acc
+                end
+
+              _ ->
+                acc
+            end
+          else
+            acc
+          end
+        end)
+
+      _ ->
+        0
+    end
+  end
+
   defp format_minus_toughness_target_tag({:object, oid}, proj, mt) when mt > 0 do
     case StateFormatter.find_object(proj, oid) do
       %{toughness: t} = obj when is_integer(t) ->
-        rem_t = max(t - Map.get(obj, :damage_marked, 0), 0)
+        pending = pending_stack_damage_to(oid, proj)
+        rem_t = max(t - Map.get(obj, :damage_marked, 0) - pending, 0)
 
-        if rem_t <= mt,
-          do: " [KILLS IT!]",
-          else: " [does NOT kill — survives at #{rem_t - mt} toughness]"
+        cond do
+          rem_t <= mt and pending > 0 ->
+            " [KILLS IT (combined with pending stack damage)!]"
+
+          rem_t <= mt ->
+            " [KILLS IT!]"
+
+          true ->
+            " [does NOT kill — survives at #{rem_t - mt} toughness]"
+        end
 
       _ ->
         ""
@@ -3452,13 +4303,17 @@ defmodule PremeAgents.DecisionClient do
   defp format_damage_target_tag({:object, oid}, proj, dmg, any_target?) when dmg > 0 do
     case StateFormatter.find_object(proj, oid) do
       %{toughness: t} = obj when is_integer(t) ->
-        rem_t = max(t - Map.get(obj, :damage_marked, 0), 0)
+        pending = pending_stack_damage_to(oid, proj)
+        rem_t = max(t - Map.get(obj, :damage_marked, 0) - pending, 0)
         pwr = Map.get(obj, :power) || 0
         opp_ctrl? = Map.get(obj, :controller_id) != proj.viewer_id
 
         cond do
           :indestructible in Map.get(obj, :keywords, []) ->
             " [indestructible — survives damage]"
+
+          rem_t <= dmg and pending > 0 ->
+            " [KILLS IT (combined with pending stack damage)!]"
 
           rem_t <= dmg and any_target? and opp_ctrl? and pwr <= 1 and not engine_creature?(obj) ->
             " [low-power blocker — consider burning opponent or bigger threat]"
@@ -3467,7 +4322,7 @@ defmodule PremeAgents.DecisionClient do
             " [KILLS IT!]"
 
           true ->
-            " [does NOT kill — survives with #{dmg} dmg]"
+            " [does NOT kill — survives with #{dmg + pending} dmg]"
         end
 
       _ ->
@@ -4438,6 +5293,7 @@ defmodule PremeAgents.DecisionClient do
           min_best =
             cond do
               kind == :attackers and length(active) >= 5 -> 0.14
+              kind == :attackers and p_passive <= 0.30 -> 0.15
               kind == :attackers -> 0.22
               true -> 0.20
             end

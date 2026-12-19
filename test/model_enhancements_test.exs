@@ -3716,7 +3716,7 @@ defmodule PremeAgents.ModelEnhancementsTest do
 
     assert_received {:v14_prio, pp}
     pvals = pp["questions"]["action"]["criteria"] |> Map.values()
-    assert Enum.any?(pvals, &(&1 =~ "Chart a Course" and &1 =~ "WAIT FOR POSTCOMBAT MAIN"))
+    assert Enum.any?(pvals, &(&1 =~ "Chart a Course" and &1 =~ "CAUTION: DO NOT CAST PRECOMBAT"))
 
     assert Enum.any?(
              pvals,
@@ -3725,5 +3725,600 @@ defmodule PremeAgents.ModelEnhancementsTest do
 
     assert Enum.any?(pvals, &(&1 =~ "Fanatical Firebrand" and &1 =~ "sacrifices attacker"))
     refute Enum.any?(pvals, &(&1 =~ "Nevinyrral's Disk" and &1 =~ "SWEEPER:"))
+  end
+
+  test "iteration 15: public summoning sickness, buyback/opt-cost, Ravager guard, Scry/discard/modes, stack dmg, self-mill, Flash/Prowess" do
+    test_pid = self()
+
+    mock_http = fn _u, _h, body ->
+      payload = JSON.decode!(body)
+      send(test_pid, {:v15_req, payload})
+      {qkey, qspec} = Enum.at(payload["questions"], 0)
+
+      ans =
+        case qspec["type"] do
+          "choice" ->
+            first = qspec["criteria"] |> Map.keys() |> Enum.sort() |> hd()
+            %{"choice" => first, "probabilities" => %{first => 1.0}}
+
+          "noul" ->
+            %{"noul" => 0.8}
+        end
+
+      {:ok,
+       {200, [], JSON.encode!(%{"usage" => %{"input_tokens" => 50}, "answers" => %{qkey => ans}})}}
+    end
+
+    ctx0 = DecisionClient.new_ctx(backend: :jev, api_key: "test", http_fun: mock_http)
+
+    # 1. Public summoning sickness tracking: Putrid Leech cast on T3 has its Pay 2 life
+    #    self-pump pruned even though proj omits :summoning_sick?, then unlocks on T5.
+    leech =
+      card(1201, "Putrid Leech",
+        controller_id: "seat1",
+        zone: :battlefield,
+        types: [:creature],
+        power: 2,
+        toughness: 2,
+        abilities: [
+          %{id: {:line, 1}, text: "Pay 2 life: Putrid Leech gets +2/+2 until end of turn."}
+        ]
+      )
+
+    p_t1 =
+      base_proj(%{
+        turn_number: 1,
+        battlefield: [],
+        stack: [],
+        exile: [],
+        players: %{
+          "seat1" => %{
+            id: "seat1",
+            name: "Jev",
+            life: 20,
+            counters: %{},
+            mana_pool: %{},
+            emblems: [],
+            hand: [],
+            library: %{count: 53, top: nil},
+            graveyard: []
+          },
+          "seat2" => %{
+            id: "seat2",
+            name: "Jev",
+            life: 20,
+            counters: %{},
+            mana_pool: %{},
+            emblems: [],
+            hand: %{count: 7},
+            library: %{count: 53, top: nil},
+            graveyard: []
+          }
+        }
+      })
+
+    {_a0, _, ctx1} = DecisionClient.choose_action(p_t1, [:pass_priority], [], ctx0)
+
+    # T3 call 1 (before Leech resolves)
+    p_t3_a = %{p_t1 | turn_number: 3}
+    {_a1, _, ctx2} = DecisionClient.choose_action(p_t3_a, [:pass_priority], [], ctx1)
+
+    # T3 call 2 (Leech just entered on T3 -> marked summoning_sick? -> self-pump pruned!)
+    p_t3_b = %{p_t3_a | battlefield: [leech]}
+
+    {act_t3, _, ctx3} =
+      DecisionClient.choose_action(
+        p_t3_b,
+        [:pass_priority, {:activate_ability, 1201, {:line, 1}}],
+        [],
+        ctx2
+      )
+
+    assert act_t3 == :pass_priority
+    refute_received {:v15_req, _}
+
+    # T5 (seat1's next turn -> Leech is no longer summoning sick -> self-pump allowed!)
+    p_t5 = %{p_t3_b | turn_number: 5}
+
+    {_act_t5, _, ctx4} =
+      DecisionClient.choose_action(
+        p_t5,
+        [:pass_priority, {:activate_ability, 1201, {:line, 1}}],
+        [],
+        ctx3
+      )
+
+    assert_received {:v15_req, _}
+
+    # 2. Strictly-upside confirm_may auto-accepts with 0 API calls (Nettle Sentinel / Renewed Faith / Disciple)
+    {may1, nil, _} =
+      DecisionClient.answer_prompt(
+        p_t5,
+        %{
+          kind: :confirm_may,
+          message:
+            "Nettle Sentinel: Whenever you cast a green spell, you may untap Nettle Sentinel.",
+          options: %{}
+        },
+        [],
+        ctx4
+      )
+
+    assert may1 == true
+    refute_received {:v15_req, _}
+
+    {may2, nil, _} =
+      DecisionClient.answer_prompt(
+        p_t5,
+        %{
+          kind: :confirm_may,
+          message:
+            "Disciple of the Vault: Whenever an artifact is put into a graveyard, you may have target opponent lose 1 life.",
+          options: %{}
+        },
+        [],
+        ctx4
+      )
+
+    assert may2 == true
+    refute_received {:v15_req, _}
+
+    # 3. Unaffordable choose_buyback auto-declines (Capsize {1}{U}{U} + buyback {3} with 4 mana; Forbid with 1 card)
+    islands_4 =
+      for i <- 1..4 do
+        card(1210 + i, "Island",
+          controller_id: "seat1",
+          zone: :battlefield,
+          types: [:land],
+          subtypes: ["Island"],
+          abilities: [%{id: 1, text: "{T}: Add {U}."}]
+        )
+      end
+
+    capsize =
+      card(1220, "Capsize",
+        controller_id: "seat1",
+        zone: :stack,
+        types: [:instant],
+        mana_cost: %{generic: 1, U: 2}
+      )
+
+    p_bb_short = %{p_t5 | battlefield: islands_4, stack: [capsize]}
+
+    {bb_short, nil, _} =
+      DecisionClient.answer_prompt(
+        p_bb_short,
+        %{kind: :choose_buyback, message: "Capsize", options: %{buyback_cost_text: "{3}"}},
+        [],
+        ctx4
+      )
+
+    assert bb_short == false
+    refute_received {:v15_req, _}
+
+    forbid =
+      card(1221, "Forbid",
+        controller_id: "seat1",
+        zone: :stack,
+        types: [:instant],
+        mana_cost: %{generic: 1, U: 2}
+      )
+
+    p_forbid_short = %{
+      p_t5
+      | stack: [forbid],
+        players:
+          put_in(p_t5.players, ["seat1", :hand], [
+            card(1222, "Island", zone: :hand, types: [:land])
+          ])
+    }
+
+    {bb_forbid, nil, _} =
+      DecisionClient.answer_prompt(
+        p_forbid_short,
+        %{
+          kind: :choose_buyback,
+          message: "Forbid",
+          options: %{buyback_cost_text: "Discard two cards"}
+        },
+        [],
+        ctx4
+      )
+
+    assert bb_forbid == false
+    refute_received {:v15_req, _}
+
+    # 4. pay_optional_cost: Power Sink stack context + unaffordable auto-decline
+    tithe = card(1225, "Tithe", controller_id: "seat1", zone: :stack, types: [:instant])
+
+    power_sink =
+      card(1226, "Power Sink",
+        controller_id: "seat2",
+        zone: :stack,
+        types: [:instant]
+      )
+      |> Map.put(:stack_info, %{
+        kind: :spell,
+        targets: [{:object, 1225}],
+        rules_text:
+          "Counter target spell unless its controller pays {X}. If that player doesn't, they tap all lands with mana abilities they control and lose all unspent mana."
+      })
+
+    p_ps = %{p_t5 | battlefield: Enum.take(islands_4, 2), stack: [power_sink, tithe]}
+
+    {pay_ps, _, _} =
+      DecisionClient.answer_prompt(
+        p_ps,
+        %{
+          kind: :pay_optional_cost,
+          message: "Choose optional cost",
+          options: %{cost_text: "{2}"}
+        },
+        [],
+        ctx4
+      )
+
+    assert pay_ps == true
+    assert_received {:v15_req, ps_req}
+    assert ps_req["questions"]["pay_opt"]["instructions"] =~ "Power Sink is countering your Tithe"
+    assert ps_req["questions"]["pay_opt"]["instructions"] =~ "all your lands tap anyway"
+
+    # Unaffordable {3} with 2 mana -> auto-declines
+    {pay_short, nil, _} =
+      DecisionClient.answer_prompt(
+        p_ps,
+        %{
+          kind: :pay_optional_cost,
+          message: "Choose optional cost",
+          options: %{cost_text: "{3}"}
+        },
+        [],
+        ctx4
+      )
+
+    assert pay_short == false
+    refute_received {:v15_req, _}
+
+    # 5. Arcbound Ravager sac-pump guard (only lands left on empty stack) + pay_cost_objects tags
+    ravager =
+      card(1230, "Arcbound Ravager",
+        controller_id: "seat1",
+        zone: :battlefield,
+        types: [:artifact, :creature],
+        power: 1,
+        toughness: 1,
+        abilities: [
+          %{
+            id: {:line, 1},
+            text: "Sacrifice an artifact: Put a +1/+1 counter on Arcbound Ravager."
+          }
+        ]
+      )
+
+    vault =
+      card(1231, "Vault of Whispers",
+        controller_id: "seat1",
+        zone: :battlefield,
+        types: [:artifact, :land],
+        abilities: [%{id: 1, text: "{T}: Add {B}."}]
+      )
+
+    p_rav = %{p_t5 | battlefield: [ravager, vault], stack: []}
+
+    DecisionClient.choose_action(
+      p_rav,
+      [:pass_priority, {:activate_ability, 1230, {:line, 1}}],
+      [],
+      ctx4
+    )
+
+    assert_received {:v15_req, rav_req}
+    rav_vals = rav_req["questions"]["action"]["criteria"] |> Map.values()
+
+    assert Enum.any?(
+             rav_vals,
+             &(&1 =~ "Arcbound Ravager" and &1 =~ "ONLY LANDS LEFT TO SACRIFICE")
+           )
+
+    # pay_cost_objects tags Vault as CRITICAL: YOUR LAND and Ravager as SELF-SACRIFICE
+    DecisionClient.answer_prompt(
+      p_rav,
+      %{
+        kind: :pay_cost_objects,
+        message: "Choose 1 object(s) to sacrifice for Arcbound Ravager's ability.",
+        options: %{candidates: [ravager, vault], count: 1}
+      },
+      [],
+      ctx4
+    )
+
+    assert_received {:v15_req, sac_req}
+    sac_vals = sac_req["questions"]["sac_obj"]["criteria"] |> Map.values()
+    assert Enum.any?(sac_vals, &(&1 =~ "Vault of Whispers" and &1 =~ "CRITICAL: YOUR LAND"))
+    assert Enum.any?(sac_vals, &(&1 =~ "Arcbound Ravager" and &1 =~ "SELF-SACRIFICE"))
+
+    # 6. Scry 1 uses explicit 2-way choice with playable-spell tag, cleanup_discard tags EXCESS LAND
+    downfall =
+      card(1240, "Hero's Downfall",
+        controller_id: "seat1",
+        zone: :library,
+        types: [:instant],
+        mana_cost: %{generic: 1, B: 2},
+        abilities: [%{id: 1, text: "Destroy target creature or planeswalker."}]
+      )
+
+    DecisionClient.answer_prompt(
+      p_bb_short,
+      %{kind: :scry, message: "Scry 1", options: %{cards: [downfall]}},
+      [],
+      ctx4
+    )
+
+    assert_received {:v15_req, scry_req}
+    assert scry_req["questions"]["scry"]["type"] == "choice"
+    scry_vals = scry_req["questions"]["scry"]["criteria"] |> Map.values()
+    assert Enum.any?(scry_vals, &(&1 =~ "Keep on TOP (draw it next)" and &1 =~ "playable spell"))
+
+    plains_h = card(1241, "Plains", controller_id: "seat1", zone: :hand, types: [:land])
+    wrath_h = card(1242, "Wrath of God", controller_id: "seat1", zone: :hand, types: [:sorcery])
+
+    islands_6 =
+      for i <- 1..6 do
+        card(1242 + i, "Island", controller_id: "seat1", zone: :battlefield, types: [:land])
+      end
+
+    p_disc = %{p_t5 | battlefield: islands_6}
+
+    DecisionClient.answer_prompt(
+      p_disc,
+      %{
+        kind: :cleanup_discard,
+        message: "Discard 1",
+        options: %{hand: [plains_h, wrath_h], count: 1}
+      },
+      [],
+      ctx4
+    )
+
+    assert_received {:v15_req, disc_req}
+    disc_vals = disc_req["questions"]["discard"]["criteria"] |> Map.values()
+    assert Enum.any?(disc_vals, &(&1 =~ "Plains" and &1 =~ "EXCESS LAND"))
+
+    # 7. choose_modes (Umezawa's Jitte postcombat): tags -1/-1 KILLS opp & +2/+2 postcombat CAUTION
+    lions =
+      card(1250, "Savannah Lions",
+        controller_id: "seat2",
+        zone: :battlefield,
+        types: [:creature],
+        power: 2,
+        toughness: 1
+      )
+
+    p_modes = %{p_t5 | phase: :postcombat_main, battlefield: [lions]}
+
+    DecisionClient.answer_prompt(
+      p_modes,
+      %{
+        kind: :choose_modes,
+        message: "Choose mode",
+        options: %{
+          legal_modes: [1, 2, 3],
+          modes: [
+            %{id: 1, text: "Equipped creature gets +2/+2 until end of turn."},
+            %{id: 2, text: "Target creature gets -1/-1 until end of turn."},
+            %{id: 3, text: "You gain 2 life."}
+          ]
+        }
+      },
+      [],
+      ctx4
+    )
+
+    assert_received {:v15_req, mode_req}
+    mode_vals = mode_req["questions"]["mode"]["criteria"] |> Map.values()
+
+    assert Enum.any?(
+             mode_vals,
+             &(&1 =~ "-1/-1" and &1 =~ "KILLS opp creature(s): Savannah Lions")
+           )
+
+    assert Enum.any?(mode_vals, &(&1 =~ "+2/+2" and &1 =~ "CAUTION: postcombat"))
+
+    # 8. Target math: pending stack damage (Bituminous Blast + Bolt kills Baneslayer Angel)
+    #    & Thought Scour self-mill synergy tags YOU!
+    bsa =
+      card(1260, "Baneslayer Angel",
+        controller_id: "seat2",
+        zone: :battlefield,
+        types: [:creature],
+        power: 5,
+        toughness: 5
+      )
+
+    bit_blast =
+      card(1261, "Bituminous Blast", controller_id: "seat1", zone: :stack, types: [:instant])
+      |> Map.put(:stack_info, %{
+        kind: :spell,
+        targets: [{:object, 1260}],
+        rules_text: "Bituminous Blast deals 4 damage to target creature."
+      })
+
+    bolt =
+      card(1262, "Lightning Bolt", controller_id: "seat1", zone: :stack, types: [:instant])
+      |> Map.put(:stack_info, %{
+        kind: :spell,
+        targets: [],
+        rules_text: "Lightning Bolt deals 3 damage to any target."
+      })
+
+    p_combo = %{p_t5 | battlefield: [bsa], stack: [bolt, bit_blast]}
+
+    DecisionClient.answer_prompt(
+      p_combo,
+      %{
+        kind: :choose_targets,
+        message: "Choose target",
+        options: %{
+          legal_targets: [{:object, 1260}, {:player, "seat2"}],
+          min_targets: 1,
+          max_targets: 1
+        }
+      },
+      [],
+      ctx4
+    )
+
+    assert_received {:v15_req, combo_req}
+    combo_vals = combo_req["questions"]["target"]["criteria"] |> Map.values()
+
+    assert Enum.any?(
+             combo_vals,
+             &(&1 =~ "Baneslayer Angel" and &1 =~ "combined with pending stack damage")
+           )
+
+    scour =
+      card(1265, "Thought Scour", controller_id: "seat1", zone: :stack, types: [:instant])
+      |> Map.put(:stack_info, %{
+        kind: :spell,
+        targets: [],
+        rules_text: "Target player mills two cards. Draw a card."
+      })
+
+    terror_h =
+      card(1266, "Tolarian Terror",
+        controller_id: "seat1",
+        zone: :hand,
+        types: [:creature],
+        abilities: [
+          %{
+            id: 1,
+            text:
+              "This spell costs {1} less to cast for each instant and sorcery card in your graveyard."
+          }
+        ]
+      )
+
+    p_mill = %{
+      p_t5
+      | stack: [scour],
+        players: put_in(p_t5.players, ["seat1", :hand], [terror_h])
+    }
+
+    DecisionClient.answer_prompt(
+      p_mill,
+      %{
+        kind: :choose_targets,
+        message: "Choose target player",
+        options: %{
+          legal_targets: [{:player, "seat1"}, {:player, "seat2"}],
+          min_targets: 1,
+          max_targets: 1
+        }
+      },
+      [],
+      ctx4
+    )
+
+    assert_received {:v15_req, mill_req}
+    mill_vals = mill_req["questions"]["target"]["criteria"] |> Map.values()
+
+    assert Enum.any?(
+             mill_vals,
+             &(&1 =~ "(YOU" and &1 =~ "TARGET YOURSELF — fuels your graveyard synergy")
+           )
+
+    assert mill_req["questions"]["target"]["instructions"] =~ "SELF-MILL GRAVEYARD SYNERGY"
+
+    # 9. Flash blocker urgency + Prowess creature-before-noncreature sequencing
+    cutthroat_h =
+      card(1270, "Brineborn Cutthroat",
+        controller_id: "seat1",
+        zone: :hand,
+        types: [:creature],
+        keywords: [:flash],
+        power: 2,
+        toughness: 1
+      )
+
+    opp_atk =
+      card(1271, "Siege Rhino",
+        controller_id: "seat2",
+        zone: :battlefield,
+        types: [:creature],
+        power: 4,
+        toughness: 5
+      )
+
+    p_flash = %{
+      p_t5
+      | active_player_id: "seat2",
+        phase: :combat,
+        step: :declare_attackers,
+        battlefield: [opp_atk],
+        combat: %{attackers: [%{attacker_id: 1271}]},
+        players:
+          p_t5.players
+          |> put_in(["seat1", :life], 4)
+          |> put_in(["seat1", :hand], [cutthroat_h])
+    }
+
+    DecisionClient.choose_action(
+      p_flash,
+      [:pass_priority, {:cast_spell, 1270, %{using: :normal}}],
+      [],
+      ctx4
+    )
+
+    assert_received {:v15_req, fl_req}
+    fl_vals = fl_req["questions"]["action"]["criteria"] |> Map.values()
+
+    assert Enum.any?(
+             fl_vals,
+             &(&1 =~ "Brineborn Cutthroat" and
+                 &1 =~ "LETHAL INCOMING — FLASH BLOCKER SAVES YOUR LIFE")
+           )
+
+    swiftspear =
+      card(1275, "Monastery Swiftspear",
+        controller_id: "seat1",
+        zone: :hand,
+        types: [:creature],
+        keywords: [:haste, :prowess],
+        power: 1,
+        toughness: 2
+      )
+
+    boltwave =
+      card(1276, "Boltwave",
+        controller_id: "seat1",
+        zone: :hand,
+        types: [:sorcery]
+      )
+
+    p_prow = %{
+      p_t5
+      | active_player_id: "seat1",
+        phase: :precombat_main,
+        players: put_in(p_t5.players, ["seat1", :hand], [swiftspear, boltwave])
+    }
+
+    DecisionClient.choose_action(
+      p_prow,
+      [
+        :pass_priority,
+        {:cast_spell, 1275, %{using: :normal}},
+        {:cast_spell, 1276, %{using: :normal}}
+      ],
+      [],
+      ctx4
+    )
+
+    assert_received {:v15_req, pr_req}
+    pr_vals = pr_req["questions"]["action"]["criteria"] |> Map.values()
+
+    assert Enum.any?(
+             pr_vals,
+             &(&1 =~ "Monastery Swiftspear" and &1 =~ "cast BEFORE noncreature spells")
+           )
   end
 end
