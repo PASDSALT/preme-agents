@@ -5124,10 +5124,18 @@ defmodule PremeAgents.ModelEnhancementsTest do
       assert is_function(det_fn, 1)
 
       # Verify determinizer keeps viewer's hand & opponent hand count intact
+      # and preserves full {zone, player_id} zone tuples on reshuffled objects
       det_gs = det_fn.(12345)
+      opp_id = Enum.find(det_gs.turn_order, &(&1 != proj.viewer_id))
 
       assert length(det_gs.zones[{:hand, proj.viewer_id}]) ==
                length(proj.players[proj.viewer_id].hand)
+
+      for zone_key <- [{:hand, opp_id}, {:library, opp_id}, {:library, proj.viewer_id}] do
+        for oid <- Map.get(det_gs.zones, zone_key, []) do
+          assert det_gs.objects[oid].zone == zone_key
+        end
+      end
 
       answers =
         Map.new(questions, fn {qk, q} ->
@@ -5167,5 +5175,90 @@ defmodule PremeAgents.ModelEnhancementsTest do
     assert replay.seats["seat1"].display_name == "TestML"
     assert replay.result.seat_stats["seat1"].fallbacks == 0
     assert replay.result.seat_stats["seat1"].api_calls > 0
+  end
+
+  test "prune_unpayable_unsure handles 2-tuple Heritage Druid group-tap bonus mana cleanly" do
+    druid =
+      card(1601, "Heritage Druid",
+        controller_id: "seat1",
+        zone: :battlefield,
+        types: [:creature],
+        subtypes: ["Elf", "Druid"],
+        power: 1,
+        toughness: 1,
+        abilities: [
+          %{id: 1, text: "Tap three untapped Elves you control: Add {G}{G}{G}."}
+        ]
+      )
+
+    elf2 =
+      card(1602, "Nettle Sentinel",
+        controller_id: "seat1",
+        zone: :battlefield,
+        types: [:creature],
+        subtypes: ["Elf", "Warrior"],
+        power: 2,
+        toughness: 2
+      )
+
+    elf3 =
+      card(1603, "Elvish Visionary",
+        controller_id: "seat1",
+        zone: :battlefield,
+        types: [:creature],
+        subtypes: ["Elf", "Shaman"],
+        power: 1,
+        toughness: 1
+      )
+
+    ezuri =
+      card(1604, "Ezuri, Renegade Leader",
+        controller_id: "seat1",
+        zone: :hand,
+        types: [:creature],
+        subtypes: ["Elf", "Warrior"],
+        mana_cost: %{generic: 1, G: 2}
+      )
+
+    crater =
+      card(1605, "Craterhoof Behemoth",
+        controller_id: "seat1",
+        zone: :hand,
+        types: [:creature],
+        mana_cost: %{generic: 5, G: 3}
+      )
+
+    proj =
+      base_proj(%{
+        battlefield: [druid, elf2, elf3],
+        players: %{
+          "seat1" => %{
+            id: "seat1",
+            life: 20,
+            hand: [ezuri, crater],
+            graveyard: [],
+            exile: [],
+            library: %{count: 45},
+            mana_pool: %{}
+          },
+          "seat2" => %{
+            id: "seat2",
+            life: 20,
+            hand: [],
+            graveyard: [],
+            exile: [],
+            library: %{count: 45},
+            mana_pool: %{}
+          }
+        }
+      })
+
+    cast_ezuri = {:cast_spell, 1604}
+    cast_crater = {:cast_spell, 1605}
+    actions = [:pass_priority, cast_ezuri, cast_crater]
+
+    kept = ActionDedup.prune_unpayable_unsure(actions, [cast_ezuri, cast_crater], proj, "seat1")
+    assert cast_ezuri in kept
+    refute cast_crater in kept
   end
 end

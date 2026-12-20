@@ -1282,8 +1282,15 @@ defmodule PremeAgents.ActionDedup do
       end)
 
     with_bonus =
-      Enum.reduce(Map.get(profile, :bonus, []), with_flex, fn {_name, sym, amt}, acc ->
-        Map.update(acc, String.trim_trailing(to_string(sym), "*"), amt, &(&1 + amt))
+      Enum.reduce(Map.get(profile, :bonus, []), with_flex, fn
+        {_name, sym, amt}, acc ->
+          Map.update(acc, String.trim_trailing(to_string(sym), "*"), amt, &(&1 + amt))
+
+        {_label, amt}, acc when is_integer(amt) ->
+          Map.update(acc, "any", amt, &(&1 + amt))
+
+        _, acc ->
+          acc
       end)
 
     sac_cap = estimate_sac_mana_upper_bound(proj, pid, Map.get(profile, :sac, []))

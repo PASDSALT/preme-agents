@@ -760,9 +760,9 @@ defmodule PremeAgents.Recorder do
 
     new_objects =
       gs.objects
-      |> reassign_zone(new_opp_hand, :hand)
-      |> reassign_zone(new_opp_lib, :library)
-      |> reassign_zone(new_my_lib, :library)
+      |> reassign_zone(new_opp_hand, opp_hand_key)
+      |> reassign_zone(new_opp_lib, opp_lib_key)
+      |> reassign_zone(new_my_lib, my_lib_key)
 
     %{gs | zones: new_zones, objects: new_objects, rng: rng}
   end

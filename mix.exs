@@ -9,7 +9,7 @@ defmodule PremeAgents.MixProject do
       deps: [
         {:preme,
          git: "https://github.com/PASDSALT/preme.git",
-         ref: "f0b2a0e97ae522dda32ace4934599b2352f21306"},
+         ref: "6545078f72023d371acb2dc9779df73dedef97ba"},
         {:yaml_elixir, "~> 2.12"}
       ]
     ]
