@@ -24,7 +24,7 @@ On each turn, PREME Agents drives `Preme.Engine` through four layers:
 
 - **Player-scoped observations ([`ModelContext`](lib/preme_agents/model_context.ex)).** Builds a rules-legal text view from `Preme.Projection.for_player/2`—public zones, your hand, untapped mana sources, recent plays, open decklists, and a legal notepad of opponent cards previously revealed—keeping the opponent's hidden hand strictly separate from model input.
 - **Decision shaping ([`ActionDedup`](lib/preme_agents/action_dedup.ex), [`CoordinatedDecision`](lib/preme_agents/coordinated_decision.ex), [`SmartPass`](lib/preme_agents/smart_pass.ex)).** Deduplicates functionally identical legal actions so probability mass isn't split across duplicate copies; groups multi-part choices (attackers, blockers, scry/surveil, and top-of-library ordering) into coordinated plans; and optionally auto-passes quiet empty-stack steps so models are only called when a real decision exists.
-- **Pluggable players ([`DecisionClient`](lib/preme_agents/decision_client.ex)).** Each seat independently chooses a local `:heuristic` bot, TypeSafe **Jev** (`:jev`), or Google **Gemini Decisions** (`:gemini`). Every decision returns a structured trace recording the exact prompt, candidate options, and probabilities or scores, with automatic fallback to the heuristic bot on provider errors.
+- **Pluggable players ([`DecisionClient`](lib/preme_agents/decision_client.ex)).** Each seat independently chooses a local `:heuristic` bot, a custom `:local` scorer callback (with hidden-information-safe determinization for Elixir ML or search bots), TypeSafe **Jev** (`:jev`), or Google **Gemini Decisions** (`:gemini`). Every decision returns a structured trace recording the exact prompt, candidate options, and probabilities or scores, with automatic fallback to the heuristic bot on provider errors.
 - **Lossless replays ([`Recorder`](lib/preme_agents/recorder.ex), [`BroadcastProjection`](lib/preme_agents/broadcast_projection.ex), [`Replay`](lib/preme_agents/replay.ex)).** When recording is enabled, every beat—open-hands spectator state, intermediate frames, event logs, and decision traces—is written to a gzipped JSON file (`.json.gz`) that can be inspected with `zcat ... | jq .` or loaded into PREME TV. Without `--record`, playback frames are discarded as the game progresses.
 
 ## Try it
@@ -101,7 +101,7 @@ Both decks are validated against PREME's supported card pool, which is loaded on
 
 To watch saved `.json.gz` games in PREME TV, point `PREME_TV_REPLAYS_DIR` at an absolute directory containing trusted recordings; the viewer uses its existing catalog and art for recognized cards. Replays can contain private hands, prompts, provider output, and imported card text, so keep generated games and card data local. **Only load trusted replay files**, because decoding restores Elixir terms including atoms.
 
-Run formatting and the test suite (39 tests across 4 files):
+Run formatting and the test suite (40 tests across 4 files):
 
 ```sh
 mix format --check-formatted
