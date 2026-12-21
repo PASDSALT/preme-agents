@@ -196,6 +196,12 @@ defmodule PremeAgents.DecisionClientTest do
 
     chosen_opt = Enum.find(trace.options, & &1.chosen?)
     assert chosen_opt.label == "Play Mountain"
+    choices = payload["questions"]["action"]["criteria"]
+    assert Map.keys(trace.choice_probabilities) |> Enum.sort() == Enum.sort(Map.keys(choices))
+    assert choices[trace.chosen_key] =~ "Mountain"
+    assert trace.choice_probabilities[trace.chosen_key] == chosen_opt.prob
+    encoded = PremeAgents.Replay.Codec.encode_gzip!(trace)
+    assert {:ok, ^trace} = PremeAgents.Replay.Codec.decode_gzip(encoded)
     assert_in_delta chosen_opt.prob, 0.78, 0.001
   end
 

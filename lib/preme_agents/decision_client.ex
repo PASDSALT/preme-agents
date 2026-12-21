@@ -76,6 +76,9 @@ defmodule PremeAgents.DecisionClient do
         }
 
   @type decision_trace :: %{
+          optional(:choice_probabilities) => %{String.t() => float() | nil},
+          optional(:chosen_key) => String.t(),
+          optional(:summoning_sick_ids) => [integer()],
           player_id: String.t(),
           player_name: String.t(),
           backend: backend(),
@@ -5651,6 +5654,10 @@ defmodule PremeAgents.DecisionClient do
             :probability,
             call_meta
           )
+          # Keep the display shortlist separate from the full keyed distribution.
+          # A human-readable option label is not a unique action identifier.
+          |> Map.put(:choice_probabilities, Map.take(probs, Map.keys(by_key)))
+          |> Map.put(:chosen_key, chosen_key)
           |> Map.put(:options, Enum.take(opt_entries, 8))
           |> Map.put(:sampled_non_top?, sampled_non_top?)
 
@@ -6088,6 +6095,8 @@ defmodule PremeAgents.DecisionClient do
 
   defp base_trace(proj, ctx, kind, headline, question, metric, call_meta) do
     %{
+      summoning_sick_ids:
+        for(c <- Map.get(proj, :battlefield, []), c[:summoning_sick?], do: c.object_id),
       player_id: proj.viewer_id,
       player_name: ctx.player_name,
       backend: ctx.backend,

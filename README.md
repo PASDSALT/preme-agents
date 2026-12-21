@@ -127,3 +127,12 @@ PREME Agents is an unofficial, independent project. Wizards of the Coast and Scr
 The [MIT License](LICENSE) covers the original code, tests, and documentation in this repository. It grants no rights to third-party card data, artwork, rules, or hosted model services, which remain subject to their own terms.
 
 Mix fetches [preme](https://github.com/PASDSALT/preme) (MIT, pinned at `6545078`), [yaml_elixir](https://hex.pm/packages/yaml_elixir) (MIT), and its transitive dependency [yamerl](https://hex.pm/packages/yamerl) (BSD 2-Clause) separately. Each dependency carries its own license.
+
+### Training from recorded choices
+
+For single-choice decisions, join `decision.choice_probabilities` to the
+original question's criteria by option key. The display list can be sorted,
+shortened or contain duplicate labels. The separate `chosen_key` records
+the final choice after any decision rules. The `summoning_sick_ids` field
+preserves the public annotations used by the player at decision time.
+Older replays may lack these optional fields.
