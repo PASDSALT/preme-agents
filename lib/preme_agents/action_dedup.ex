@@ -103,7 +103,8 @@ defmodule PremeAgents.ActionDedup do
     sac_extra = estimate_sac_mana_upper_bound(proj, pid, profile.sac)
     rich_total = profile.regular_total + Map.get(profile, :bonus_total, 0) + sac_extra
 
-    max(sources + pool_total, rich_total)
+    supply = get_in(proj, [:players, pid, :mana_supply, :untapped_sources]) || 0
+    max(max(sources, supply) + pool_total, rich_total)
   end
 
   defp estimate_sac_mana_upper_bound(_proj, _pid, []), do: 0
@@ -124,7 +125,7 @@ defmodule PremeAgents.ActionDedup do
           [{term(), String.t(), String.t()}]
   def dedup_legal_actions(actions, proj, pretty_fun) when is_list(actions) do
     by_id = StateFormatter.index_objects(proj)
-    attached_map = attachments_by_host(proj)
+    attached_map = equivalence_context(proj)
 
     {groups, order_rev} =
       Enum.reduce(actions, {%{}, []}, fn act, {acc, order} ->
@@ -168,7 +169,7 @@ defmodule PremeAgents.ActionDedup do
   @spec dedup_targets([term()], map()) :: [{term(), pos_integer()}]
   def dedup_targets(targets, proj) when is_list(targets) do
     by_id = StateFormatter.index_objects(proj)
-    attached_map = attachments_by_host(proj)
+    attached_map = equivalence_context(proj)
 
     {groups, order_rev} =
       Enum.reduce(targets, {%{}, []}, fn tgt, {acc, order} ->
@@ -280,7 +281,7 @@ defmodule PremeAgents.ActionDedup do
   @spec dedup_cards([term()], map()) :: [{term(), pos_integer()}]
   def dedup_cards(cards, proj) when is_list(cards) do
     by_id = StateFormatter.index_objects(proj)
-    attached_map = attachments_by_host(proj)
+    attached_map = equivalence_context(proj)
 
     {groups, order_rev} =
       Enum.reduce(cards, {%{}, []}, fn card, {acc, order} ->
@@ -327,52 +328,34 @@ defmodule PremeAgents.ActionDedup do
   @spec object_equivalence_key(map() | nil, integer() | term(), map()) :: term()
   def object_equivalence_key(nil, oid, _attached_map), do: {:unknown, oid}
 
-  def object_equivalence_key(obj, oid, attached_map) when is_map(obj) do
-    if Map.get(obj, :zone) == :battlefield do
-      {
-        :bf,
-        Map.get(obj, :controller_id),
-        Map.get(obj, :name),
-        Map.get(obj, :power),
-        Map.get(obj, :toughness),
-        Map.get(obj, :tapped?, false),
-        Map.get(obj, :summoning_sick?, false),
-        Map.get(obj, :damage_marked, 0),
-        Map.get(obj, :counters, %{}),
-        Map.get(obj, :attached_to),
-        Map.get(attached_map, oid, []),
-        Map.get(obj, :keywords, [])
-      }
+  def object_equivalence_key(obj, oid, context) when is_map(obj) do
+    # Keep individual combatants addressable, even if a blocker has left play.
+    if Map.has_key?(context, {:combat, oid}) or is_nil(obj[:name]) do
+      {:individual, oid}
     else
-      {:card, Map.get(obj, :zone), Map.get(obj, :name), Map.get(obj, :mana_cost)}
+      {Map.drop(obj, [:object_id]), Map.get(context, oid, [])}
     end
   end
 
-  # --- Internal Key Construction ---
+  defp equivalence_context(proj) do
+    combat = proj[:combat] || %{}
+    attackers = combat[:attackers] || []
+    blockers = combat[:blockers] || []
+
+    ids =
+      Enum.flat_map(attackers, fn a -> [a.attacker_id | a[:blocked_by] || a[:blockers] || []] end)
+
+    combatants = ids ++ Enum.map(blockers, & &1.blocker_id)
+    Enum.reduce(combatants, attachments_by_host(proj), &Map.put(&2, {:combat, &1}, true))
+  end
 
   defp legal_action_key(:pass_priority, _by_id, _att), do: :pass_priority
 
-  defp legal_action_key({:play_land, oid}, by_id, _att) do
-    {:play_land, object_name_or_id(by_id, oid), nil}
-  end
+  defp legal_action_key({kind, oid}, by_id, att) when kind in [:play_land, :cast_spell],
+    do: legal_action_key({kind, oid, %{}}, by_id, att)
 
-  defp legal_action_key({:play_land, oid, opts}, by_id, _att) do
-    {:play_land, object_name_or_id(by_id, oid), opts}
-  end
-
-  defp legal_action_key({:cast_spell, oid}, by_id, _att) do
-    {:cast_spell, object_zone(by_id, oid), object_name_or_id(by_id, oid), :normal, []}
-  end
-
-  defp legal_action_key({:cast_spell, oid, opts}, by_id, _att) when is_map(opts) do
-    method = Map.get(opts, :using) || Map.get(opts, :method) || :normal
-    extra = Map.get(opts, :extra, [])
-    {:cast_spell, object_zone(by_id, oid), object_name_or_id(by_id, oid), method, extra}
-  end
-
-  defp legal_action_key({:cast_spell, oid, opts}, by_id, _att) do
-    {:cast_spell, object_zone(by_id, oid), object_name_or_id(by_id, oid), opts}
-  end
+  defp legal_action_key({kind, oid, opts}, by_id, att) when kind in [:play_land, :cast_spell],
+    do: {kind, object_equivalence_key(by_id[oid], oid, att), opts}
 
   defp legal_action_key({:activate_ability, oid, ab_id}, by_id, att) do
     {:activate_ability, object_equivalence_key(Map.get(by_id, oid), oid, att), ab_id}
@@ -391,20 +374,6 @@ defmodule PremeAgents.ActionDedup do
     do: object_equivalence_key(Map.get(by_id, oid), oid, att)
 
   defp card_equivalence_key(other, _by_id, _att), do: {:raw, other}
-
-  defp object_zone(by_id, oid) do
-    case Map.get(by_id, oid) do
-      %{zone: z} -> z
-      _ -> nil
-    end
-  end
-
-  defp object_name_or_id(by_id, oid) do
-    case Map.get(by_id, oid) do
-      %{name: name} when is_binary(name) and name != "" -> name
-      _ -> {:oid, oid}
-    end
-  end
 
   defp append_copy_note(desc, 1, _act), do: desc
 
@@ -1053,7 +1022,7 @@ defmodule PremeAgents.ActionDedup do
 
   defp combat_has_blocks?(%{attackers: atks}) when is_list(atks) do
     Enum.any?(atks, fn a ->
-      case Map.get(a, :blockers, []) do
+      case a[:blocked_by] || a[:blockers] || [] do
         [_ | _] -> true
         _ -> false
       end
@@ -1295,7 +1264,20 @@ defmodule PremeAgents.ActionDedup do
 
     sac_cap = estimate_sac_mana_upper_bound(proj, pid, Map.get(profile, :sac, []))
 
-    Enum.reduce(Map.get(profile, :sac, []), with_bonus, fn {_name, syms}, acc ->
+    # Supply counts sources, so use it as a floor, never add it to the
+    # per-permanent estimates for multi-mana and sacrifice abilities.
+    player = proj.players[pid]
+    supply = player[:mana_supply] || %{}
+    pool = player[:mana_pool] || %{}
+
+    caps =
+      Enum.reduce([:W, :U, :B, :R, :G], with_bonus, fn c, caps ->
+        # A five-color source is already counted in both supply[c] and "any".
+        floor = max((supply[c] || 0) + (pool[c] || 0) - Map.get(with_bonus, "any", 0), 0)
+        Map.update(caps, Atom.to_string(c), floor, &max(&1, floor))
+      end)
+
+    Enum.reduce(Map.get(profile, :sac, []), caps, fn {_name, syms}, acc ->
       Enum.reduce(List.wrap(syms), acc, fn sym, m ->
         Map.update(m, String.trim_trailing(to_string(sym), "*"), sac_cap, &(&1 + sac_cap))
       end)

@@ -6,10 +6,8 @@ defmodule PremeAgents.CoordinatedDecision do
     * **Declare Attackers** — enumerates unique symmetric attack squads in one
       joint `choice` call when combinations `<= 16`, or falls back to
       sequentially conditioned per-creature choices on huge boards.
-    * **Declare Blockers** — filters illegal evasion/protection blocks (shadow,
-      flying/reach, color protection), enumerates unique joint blocking plans in
-      one `choice` call when combinations `<= 16`, or falls back to sequentially
-      conditioned blockers on huge boards.
+    * **Declare Blockers** — enumerates joint plans from the live engine
+      offer, switching to sequential legal completions on large boards.
     * **Scry / Surveil (2–3 cards)** — enumerates all unique coordinated
       top/bottom (or top/graveyard) ordered plans in a single `choice` call.
     * **Top-of-Library Ordering (2–3 cards)** — enumerates exact top-to-bottom
@@ -273,16 +271,66 @@ defmodule PremeAgents.CoordinatedDecision do
   @doc """
   Plans a blocker declaration for `candidates` facing `attackers`.
 
-  Filters illegal evasion/protection blocks first, then returns:
-    * `{:auto, %{}}` when no candidate can legally block any attacker
-    * `{:joint, items}` where each item is `{assignments_map, api_desc, pretty_desc}`
-    * `{:sequential, blocker_legal_pairs}` when unique joint plans exceed `#{@max_joint_options}`
+  Pass the engine's combat offer in `:offer` for live decisions. The result
+  is `{:auto, plan}` for one completion, `{:joint, items}` for up to
+  #{@max_joint_options} completions or `{:sequential, offer}` for larger boards.
+  Without an offer this only estimates combat from visible cards and cannot
+  account for state-dependent restrictions such as landwalk.
   """
   @spec plan_blockers(map(), [integer()], [integer()], keyword()) ::
           {:auto, map()}
           | {:joint, [{map(), String.t(), String.t()}]}
-          | {:sequential, [{integer(), [integer()]}]}
+          | {:sequential, map() | [{integer(), [integer()]}]}
   def plan_blockers(proj, candidates, attackers, opts \\ []) do
+    case opts[:offer] do
+      nil -> estimate_blockers(proj, candidates, attackers, opts)
+      offer -> plan_offered_blocks(proj, offer, opts)
+    end
+  end
+
+  defp plan_offered_blocks(proj, offer, opts) do
+    plans = block_completions(offer, offer.candidates, %{}) |> Enum.take(@max_joint_options + 1)
+
+    case plans do
+      [only] ->
+        {:auto, only}
+
+      many when length(many) > @max_joint_options ->
+        {:sequential, offer}
+
+      _ ->
+        by_id = StateFormatter.index_objects(proj)
+        life = build_block_life_ctx(proj, offer.attackers, by_id)
+
+        items =
+          Enum.map(plans, fn plan ->
+            {api, label} =
+              format_block_plan(
+                plan,
+                offer.attackers,
+                by_id,
+                life,
+                Keyword.get(opts, :combat_math?, true)
+              )
+
+            {plan, api, label}
+          end)
+
+        {:joint, items}
+    end
+  end
+
+  # A skipped blocker must stay in the prefix or the engine can use it later
+  # to complete a menace block that the player already declined.
+  defp block_completions(_, [], partial), do: [Map.reject(partial, fn {_, v} -> v == :skip end)]
+
+  defp block_completions(offer, [bid | rest], partial) do
+    Preme.Combat.legal_next_assignments(offer, partial, bid)
+    |> Stream.flat_map(&block_completions(offer, rest, Map.put(partial, bid, &1)))
+  end
+
+  # Projection-only estimates for callers without a live prompt.
+  defp estimate_blockers(proj, candidates, attackers, opts) do
     by_id = StateFormatter.index_objects(proj)
     attached = ActionDedup.attachments_by_host(proj)
 
@@ -571,9 +619,9 @@ defmodule PremeAgents.CoordinatedDecision do
 
   defp format_block_plan(assignments, attackers, by_id, life_ctx, combat_math?) do
     by_atk =
-      Enum.reduce(assignments, %{}, fn {bid, [aid]}, acc ->
-        Map.update(acc, aid, [bid], &(&1 ++ [bid]))
-      end)
+      for {bid, aids} <- assignments, aid <- aids, reduce: %{} do
+        acc -> Map.update(acc, aid, [bid], &(&1 ++ [bid]))
+      end
 
     blocked_parts =
       attackers
@@ -865,55 +913,31 @@ defmodule PremeAgents.CoordinatedDecision do
   defp format_lethal_suffix(_player_dmg, _life_ctx), do: ""
 
   @doc """
-  Returns `true` if `blocker` can legally block `attacker` under core evasion
-  and color/subtype protection rules.
+  Estimates pairwise evasion for attack previews. Only a live engine offer
+  can determine which blocks are legal at declaration time.
   """
   @spec legal_block?(map() | nil, map() | nil) :: boolean()
   def legal_block?(nil, _attacker), do: true
   def legal_block?(_blocker, nil), do: true
 
   def legal_block?(blocker, attacker) do
-    b_kws = Map.get(blocker, :keywords, [])
-    a_kws = Map.get(attacker, :keywords, [])
+    keywords = Map.get(attacker, :keywords, [])
 
-    not unblockable?(a_kws) and
-      shadow_ok?(b_kws, a_kws) and
-      flying_ok?(b_kws, a_kws) and
-      fear_ok?(blocker, a_kws) and
-      intimidate_ok?(blocker, attacker, a_kws) and
-      not protected_from_blocker?(blocker, a_kws)
+    not (:unblockable in keywords or :can_not_be_blocked in keywords) and
+      not protected_from_blocker?(blocker, keywords) and
+      Preme.Combat.Evasion.check(evasion_chars(attacker), evasion_chars(blocker), %{
+        ignore?: false,
+        as_shadow?: false
+      }) == :ok
   end
 
-  defp unblockable?(a_kws), do: :unblockable in a_kws or :can_not_be_blocked in a_kws
-
-  defp fear_ok?(blocker, a_kws) do
-    if :fear in a_kws do
-      :black in Map.get(blocker, :colors, []) or :artifact in Map.get(blocker, :types, [])
-    else
-      true
-    end
-  end
-
-  defp intimidate_ok?(blocker, attacker, a_kws) do
-    if :intimidate in a_kws do
-      b_colors = Map.get(blocker, :colors, [])
-      a_colors = Map.get(attacker, :colors, [])
-      :artifact in Map.get(blocker, :types, []) or Enum.any?(b_colors, &(&1 in a_colors))
-    else
-      true
-    end
-  end
-
-  defp shadow_ok?(b_kws, a_kws) do
-    :shadow in b_kws == :shadow in a_kws
-  end
-
-  defp flying_ok?(b_kws, a_kws) do
-    if :flying in a_kws do
-      :flying in b_kws or :reach in b_kws
-    else
-      true
-    end
+  defp evasion_chars(obj) do
+    %{
+      keywords: MapSet.new(obj[:keywords] || []),
+      colors: obj[:colors] || [],
+      types: obj[:types] || [],
+      power: obj[:power] || 0
+    }
   end
 
   defp protected_from_blocker?(blocker, a_kws) do

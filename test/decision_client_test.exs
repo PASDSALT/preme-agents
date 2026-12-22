@@ -1,6 +1,9 @@
 defmodule PremeAgents.DecisionClientTest do
   use ExUnit.Case, async: true
 
+  defp one_hot(criteria, choice),
+    do: Map.new(criteria, fn {k, _} -> {k, if(k == choice, do: 1.0, else: 0.0)} end)
+
   alias PremeAgents.DecisionClient
 
   defp sample_proj(viewer \\ "seat1") do
@@ -348,7 +351,7 @@ defmodule PremeAgents.DecisionClientTest do
       http = fn _, _, body ->
         criteria = JSON.decode!(body)["questions"]["optional_x"]["criteria"]
         {key, _} = Enum.find(criteria, fn {_, label} -> label == choice end)
-        response = %{"choice" => key, "probabilities" => %{key => 1.0}}
+        response = %{"choice" => key, "probabilities" => one_hot(criteria, key)}
         {:ok, {200, [], JSON.encode!(%{"answers" => %{"optional_x" => response}})}}
       end
 
@@ -384,7 +387,7 @@ defmodule PremeAgents.DecisionClientTest do
 
         resp = %{
           "answers" => %{
-            "action" => %{"choice" => first_key, "probabilities" => %{first_key => 1.0}}
+            "action" => %{"choice" => first_key, "probabilities" => one_hot(criteria, first_key)}
           }
         }
 
@@ -407,6 +410,160 @@ defmodule PremeAgents.DecisionClientTest do
       assert req.model == expected_model
       assert req.observation =~ "GAME STATE | You: seat1"
       assert Map.has_key?(req.questions, "action")
+    end
+  end
+
+  defp reply_ctx(fun, mode) do
+    http = fn _, _, body ->
+      answers = fun.(JSON.decode!(body)["questions"])
+      {:ok, {200, [], JSON.encode!(%{"answers" => answers})}}
+    end
+
+    DecisionClient.new_ctx(
+      backend: :jev,
+      api_key: "stub",
+      http_fun: http,
+      shared_choice_mode: mode
+    )
+  end
+
+  defp assert_provider_failure({_, trace, ctx}) do
+    assert trace.fallback?
+    assert trace.fallback_reason =~ "invalid_answer"
+    assert ctx.stats.api_errors == 1
+    assert ctx.stats.fallbacks == 1
+  end
+
+  test "HTTP 200 with a missing, null or malformed yes/no is a recorded provider failure" do
+    prompt = %{id: 1, kind: :confirm_may, message: "Sacrifice all?", options: %{}}
+
+    for reply <- [
+          nil,
+          %{},
+          %{"may" => nil},
+          %{"may" => %{"noul" => nil}},
+          %{"may" => %{"noul" => "yes"}}
+        ] do
+      ctx = reply_ctx(fn _ -> reply end, :single)
+      assert_provider_failure(DecisionClient.answer_prompt(sample_proj(), prompt, [], ctx))
+    end
+  end
+
+  test "incomplete HTTP 200 batches fail as a whole across choice, score and factored modes" do
+    for mode <- [:single, :debias, :factored, :score_only, :score_ensemble] do
+      ctx =
+        reply_ctx(
+          fn qs ->
+            {missing, _} = Enum.max_by(qs, fn {k, _} -> k end)
+
+            Map.new(Map.delete(qs, missing), fn {key, q} ->
+              answer =
+                case q["type"] do
+                  "noul" ->
+                    %{"noul" => 0.3}
+
+                  "score" ->
+                    %{"score" => 3}
+
+                  "choice" ->
+                    %{"probabilities" => one_hot(q["criteria"], hd(Map.keys(q["criteria"])))}
+                end
+
+              {key, answer}
+            end)
+          end,
+          mode
+        )
+
+      assert_provider_failure(
+        DecisionClient.choose_action(
+          sample_proj(),
+          [:pass_priority, {:play_land, 11}, {:cast_spell, 12, %{}}],
+          [],
+          ctx
+        )
+      )
+    end
+  end
+
+  test "null, missing and malformed probabilities cannot outrank a valid option" do
+    for value <- [nil, "0.2", -1, 2, :missing] do
+      ctx =
+        reply_ctx(
+          fn qs ->
+            [a, b] = Map.keys(qs["action"]["criteria"])
+            ps = if value == :missing, do: %{a => 0.9}, else: %{a => 0.9, b => value}
+            %{"action" => %{"probabilities" => ps}}
+          end,
+          :single
+        )
+
+      assert_provider_failure(
+        DecisionClient.choose_action(sample_proj(), [:pass_priority, {:play_land, 11}], [], ctx)
+      )
+    end
+  end
+
+  test "a scorer exception or invalid return is recorded and the match continues" do
+    {a, b, opts} = PremeAgents.Demo.setup()
+
+    for {scorer, reason} <- [
+          {fn _ -> raise "boom" end, "boom"},
+          {fn _ -> {:ok, nil} end, "invalid_scorer_reply"}
+        ] do
+      {:ok, r} =
+        PremeAgents.record(
+          a,
+          b,
+          [seed: 43, seat1_backend: :local, seat1_client_opts: [local_scorer: scorer]] ++ opts
+        )
+
+      assert r.result.ended_reason == "normal"
+
+      assert Enum.any?(r.beats, fn beat ->
+               d = beat.decision
+               d && d.fallback? && d.fallback_reason =~ reason
+             end)
+
+      assert r.result.seat_stats["seat1"].api_errors > 0
+    end
+  end
+
+  test "a partial partition reply does not decide the remaining cards" do
+    proj = sample_proj()
+    [card | _] = proj.players["seat1"].hand
+    cards = for id <- 101..106, do: %{card | object_id: id, name: "Card #{id}"}
+
+    ctx =
+      reply_ctx(
+        fn qs ->
+          assert map_size(qs) == length(cards)
+          assert Enum.all?(qs, fn {_, q} -> q["type"] == "noul" end)
+          %{"c_101" => %{"noul" => 0.9}}
+        end,
+        :single
+      )
+
+    prompt = %{id: 1, kind: :scry, message: "Scry 6", options: %{cards: cards}}
+    assert_provider_failure(DecisionClient.answer_prompt(proj, prompt, [], ctx))
+  end
+
+  test "a malformed score fails the batch before ranking" do
+    for score <- [nil, "3", -1, 5] do
+      ctx =
+        reply_ctx(
+          fn qs ->
+            Map.new(qs, fn {k, q} ->
+              assert q["type"] == "score"
+              {k, %{"score" => score}}
+            end)
+          end,
+          :score_only
+        )
+
+      assert_provider_failure(
+        DecisionClient.choose_action(sample_proj(), [:pass_priority, {:play_land, 11}], [], ctx)
+      )
     end
   end
 end

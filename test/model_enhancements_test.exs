@@ -1,6 +1,9 @@
 defmodule PremeAgents.ModelEnhancementsTest do
   use ExUnit.Case, async: true
 
+  defp one_hot(criteria, choice),
+    do: Map.new(criteria, fn {k, _} -> {k, if(k == choice, do: 1.0, else: 0.0)} end)
+
   alias PremeAgents.ActionDedup
   alias PremeAgents.CoordinatedDecision
   alias PremeAgents.DecisionClient
@@ -1630,7 +1633,12 @@ defmodule PremeAgents.ModelEnhancementsTest do
        {200, [],
         JSON.encode!(%{
           "usage" => %{"input_tokens" => 50},
-          "answers" => %{qkey => %{"choice" => first_opt, "probabilities" => %{first_opt => 1.0}}}
+          "answers" => %{
+            qkey => %{
+              "choice" => first_opt,
+              "probabilities" => one_hot(qdef["criteria"], first_opt)
+            }
+          }
         })}}
     end
 
@@ -1758,7 +1766,12 @@ defmodule PremeAgents.ModelEnhancementsTest do
        {200, [],
         JSON.encode!(%{
           "usage" => %{"input_tokens" => 60},
-          "answers" => %{qkey => %{"choice" => first_opt, "probabilities" => %{first_opt => 1.0}}}
+          "answers" => %{
+            qkey => %{
+              "choice" => first_opt,
+              "probabilities" => one_hot(qdef["criteria"], first_opt)
+            }
+          }
         })}}
     end
 
@@ -2235,7 +2248,7 @@ defmodule PremeAgents.ModelEnhancementsTest do
        {200, [],
         JSON.encode!(%{
           "usage" => %{"input_tokens" => 50},
-          "answers" => %{qkey => %{"choice" => first, "probabilities" => %{first => 1.0}}}
+          "answers" => %{qkey => %{"choice" => first, "probabilities" => one_hot(crit, first)}}
         })}}
     end
 
@@ -2352,7 +2365,7 @@ defmodule PremeAgents.ModelEnhancementsTest do
        {200, [],
         JSON.encode!(%{
           "usage" => %{"input_tokens" => 50},
-          "answers" => %{qkey => %{"choice" => first, "probabilities" => %{first => 1.0}}}
+          "answers" => %{qkey => %{"choice" => first, "probabilities" => one_hot(crit, first)}}
         })}}
     end
 
@@ -2611,7 +2624,9 @@ defmodule PremeAgents.ModelEnhancementsTest do
            {200, [],
             JSON.encode!(%{
               "usage" => %{"input_tokens" => 50},
-              "answers" => %{qkey => %{"choice" => first, "probabilities" => %{first => 1.0}}}
+              "answers" => %{
+                qkey => %{"choice" => first, "probabilities" => one_hot(crit, first)}
+              }
             })}}
         end
       )
@@ -2739,7 +2754,9 @@ defmodule PremeAgents.ModelEnhancementsTest do
            {200, [],
             JSON.encode!(%{
               "usage" => %{"input_tokens" => 50},
-              "answers" => %{qkey => %{"choice" => first, "probabilities" => %{first => 1.0}}}
+              "answers" => %{
+                qkey => %{"choice" => first, "probabilities" => one_hot(crit, first)}
+              }
             })}}
         end
       )
@@ -2907,7 +2924,7 @@ defmodule PremeAgents.ModelEnhancementsTest do
              {200, [],
               JSON.encode!(%{
                 "usage" => %{"input_tokens" => 40},
-                "answers" => %{"kicker" => %{"probability" => 0.8}}
+                "answers" => %{"kicker" => %{"noul" => 0.8}}
               })}}
           end
         )
@@ -2971,7 +2988,9 @@ defmodule PremeAgents.ModelEnhancementsTest do
            {200, [],
             JSON.encode!(%{
               "usage" => %{"input_tokens" => 50},
-              "answers" => %{qkey => %{"choice" => first, "probabilities" => %{first => 1.0}}}
+              "answers" => %{
+                qkey => %{"choice" => first, "probabilities" => one_hot(crit, first)}
+              }
             })}}
         end
       )
@@ -3393,7 +3412,9 @@ defmodule PremeAgents.ModelEnhancementsTest do
            {200, [],
             JSON.encode!(%{
               "usage" => %{"input_tokens" => 50},
-              "answers" => %{qkey => %{"choice" => first, "probabilities" => %{first => 1.0}}}
+              "answers" => %{
+                qkey => %{"choice" => first, "probabilities" => one_hot(crit, first)}
+              }
             })}}
         end
       )
@@ -3492,7 +3513,9 @@ defmodule PremeAgents.ModelEnhancementsTest do
            {200, [],
             JSON.encode!(%{
               "usage" => %{"input_tokens" => 50},
-              "answers" => %{qkey => %{"choice" => first, "probabilities" => %{first => 1.0}}}
+              "answers" => %{
+                qkey => %{"choice" => first, "probabilities" => one_hot(crit, first)}
+              }
             })}}
         end
       )
@@ -3627,7 +3650,9 @@ defmodule PremeAgents.ModelEnhancementsTest do
            {200, [],
             JSON.encode!(%{
               "usage" => %{"input_tokens" => 40},
-              "answers" => %{qkey => %{"choice" => first, "probabilities" => %{first => 1.0}}}
+              "answers" => %{
+                qkey => %{"choice" => first, "probabilities" => one_hot(crit, first)}
+              }
             })}}
         end
       )
@@ -3710,7 +3735,9 @@ defmodule PremeAgents.ModelEnhancementsTest do
            {200, [],
             JSON.encode!(%{
               "usage" => %{"input_tokens" => 50},
-              "answers" => %{qkey => %{"choice" => first, "probabilities" => %{first => 1.0}}}
+              "answers" => %{
+                qkey => %{"choice" => first, "probabilities" => one_hot(crit, first)}
+              }
             })}}
         end
       )
@@ -3741,7 +3768,7 @@ defmodule PremeAgents.ModelEnhancementsTest do
         case qspec["type"] do
           "choice" ->
             first = qspec["criteria"] |> Map.keys() |> Enum.sort() |> hd()
-            %{"choice" => first, "probabilities" => %{first => 1.0}}
+            %{"choice" => first, "probabilities" => one_hot(qspec["criteria"], first)}
 
           "noul" ->
             %{"noul" => 0.8}
@@ -4336,7 +4363,7 @@ defmodule PremeAgents.ModelEnhancementsTest do
         case qspec["type"] do
           "choice" ->
             first = qspec["criteria"] |> Map.keys() |> Enum.sort() |> hd()
-            %{"choice" => first, "probabilities" => %{first => 1.0}}
+            %{"choice" => first, "probabilities" => one_hot(qspec["criteria"], first)}
 
           "noul" ->
             %{"noul" => 0.8}
@@ -4736,7 +4763,9 @@ defmodule PremeAgents.ModelEnhancementsTest do
        {200, [],
         JSON.encode!(%{
           "usage" => %{"input_tokens" => 50},
-          "answers" => %{qkey => %{"choice" => first, "probabilities" => %{first => 1.0}}}
+          "answers" => %{
+            qkey => %{"choice" => first, "probabilities" => one_hot(qspec["criteria"], first)}
+          }
         })}}
     end
 
@@ -4944,7 +4973,9 @@ defmodule PremeAgents.ModelEnhancementsTest do
        {200, [],
         JSON.encode!(%{
           "usage" => %{"input_tokens" => 50},
-          "answers" => %{qkey => %{"choice" => first, "probabilities" => %{first => 1.0}}}
+          "answers" => %{
+            qkey => %{"choice" => first, "probabilities" => one_hot(qspec["criteria"], first)}
+          }
         })}}
     end
 
@@ -5260,5 +5291,107 @@ defmodule PremeAgents.ModelEnhancementsTest do
     kept = ActionDedup.prune_unpayable_unsure(actions, [cast_ezuri, cast_crater], proj, "seat1")
     assert cast_ezuri in kept
     refute cast_crater in kept
+  end
+
+  test "combat roles and graveyard owners distinguish otherwise identical options" do
+    a = card(201, "Bear", zone: :battlefield, types: [:creature])
+    b = %{a | object_id: 202}
+    targets = [{:object, 201}, {:object, 202}]
+
+    combat = %{
+      attackers: [
+        %{attacker_id: 201, blocked?: true, blocked_by: [203]},
+        %{attacker_id: 202, blocked?: false, blocked_by: []}
+      ]
+    }
+
+    proj = base_proj(%{battlefield: [a, b], combat: combat})
+    assert length(ActionDedup.dedup_targets(targets, proj)) == 2
+    assert length(ActionDedup.dedup_cards([a, b], proj)) == 2
+    x = %{a | zone: :graveyard}
+    y = %{b | zone: :graveyard, owner_id: "seat2", controller_id: "seat2"}
+
+    gy =
+      base_proj()
+      |> put_in([:players, "seat1", :graveyard], [x])
+      |> put_in([:players, "seat2", :graveyard], [y])
+
+    assert length(ActionDedup.dedup_targets(targets, gy)) == 2
+    assert length(ActionDedup.dedup_cards([x, y], gy)) == 2
+    casts = [{:cast_spell, 201, %{}}, {:cast_spell, 202, %{}}]
+    assert length(ActionDedup.dedup_legal_actions(casts, gy, fn act, _ -> inspect(act) end)) == 2
+  end
+
+  test "projected supply and flexible sources preserve payable unsure spells" do
+    for {text, n} <- [
+          {"Add one mana of any type that a land you control could produce.", 1},
+          {"Add one mana of the chosen color.", 1},
+          {"Add three mana of any one color.", 3}
+        ] do
+      src =
+        card(900, "Source",
+          zone: :battlefield,
+          types: [:artifact],
+          abilities: [%{text: "{T}: " <> text}]
+        )
+
+      spell = card(901, "Spell", mana_cost: %{R: n})
+      proj = put_in(base_proj(%{battlefield: [src]}), [:players, "seat1", :hand], [spell])
+      cast = {:cast_spell, 901, %{}}
+      assert [cast] == ActionDedup.prune_unpayable_unsure([cast], [cast], proj, "seat1")
+
+      supplied =
+        put_in(%{proj | battlefield: []}, [:players, "seat1", :mana_supply], %{
+          untapped_sources: n,
+          R: n
+        })
+
+      assert [cast] == ActionDedup.prune_unpayable_unsure([cast], [cast], supplied, "seat1")
+    end
+  end
+
+  test "history counts a multi-blocker once and reports only independent life changes" do
+    blocker = %{object_id: 5, name: "Wall"}
+
+    events = [
+      %{
+        type: :declare_blockers,
+        player_id: "seat1",
+        blockers: [%{blocker: blocker, attacker: 1}, %{blocker: blocker, attacker: 2}]
+      },
+      %{
+        type: :deal_damage,
+        amount: 3,
+        source: %{name: "Bolt"},
+        target: %{kind: :player, player_id: "seat1"}
+      },
+      %{type: :life_change, player_id: "seat1", delta: -3, new_life: 17, reason: :damage},
+      %{type: :life_change, player_id: "seat1", delta: -2, new_life: 15, reason: :cost},
+      %{type: :life_change, player_id: "seat1", delta: 1, new_life: 16, reason: :lifelink}
+    ]
+
+    text = ModelContext.format_view(base_proj(), %{}, events)
+    assert text =~ "seat1 blocked (1)"
+    assert text =~ "Bolt dealt 3 to seat1"
+    refute text =~ "lost 3 life"
+    assert text =~ "lost 2 life (now 15)"
+    assert text =~ "gained 1 life (now 16)"
+  end
+
+  test "one flexible source plus colorless mana cannot cover two red pips" do
+    src =
+      card(900, "Prism", zone: :battlefield, types: [:artifact])
+      |> Map.put(:repeatable_mana_colors, [:any, :R, :G, :B, :W, :U])
+
+    spell = card(901, "Spell", mana_cost: %{R: 2})
+
+    proj =
+      base_proj(%{battlefield: [src]})
+      |> put_in([:players, "seat1", :hand], [spell])
+      |> put_in([:players, "seat1", :mana_pool], %{C: 1})
+      |> put_in([:players, "seat1", :mana_supply], %{untapped_sources: 1, R: 1, any: 1})
+
+    cast = {:cast_spell, 901, %{}}
+    assert [] == ActionDedup.prune_unpayable_unsure([cast], [cast], proj, "seat1")
   end
 end

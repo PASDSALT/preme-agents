@@ -60,13 +60,16 @@ defmodule PremeAgents.ModelContext do
                        :cast_spell,
                        :activate_ability,
                        :counter_stack_object,
-                       :attackers_declared,
-                       :blockers_declared,
-                       :damage_dealt,
+                       :declare_attackers,
+                       :declare_blockers,
+                       :deal_damage,
                        :move_zone,
                        :card_cycled,
-                       :life_changed
+                       :life_change
                      ])
+
+  @doc false
+  def recent_event_types, do: @meaningful_events
 
   @doc """
   Formats the full plain-text observation for `proj` using deck metadata and
@@ -710,6 +713,17 @@ defmodule PremeAgents.ModelContext do
         &accumulate_ability_mana(&1, &2, obj, tapped?, sick?, counts_ctx)
       )
 
+    projected = if tapped? or sick?, do: [], else: Map.get(obj, :repeatable_mana_colors, [])
+
+    {ab_regular, ab_free} =
+      if projected == [] do
+        {ab_regular, ab_free}
+      else
+        colors = if :any in projected, do: ["any"], else: Enum.map(projected, &to_string/1)
+        regular = Enum.map(colors, fn c -> if (c <> "*") in ab_regular, do: c <> "*", else: c end)
+        {regular, Enum.reject(regular, &String.ends_with?(&1, "*"))}
+      end
+
     merged_regular = merge_free_and_pain_symbols(from_subtypes ++ ab_free, ab_regular)
     merged_free = Enum.uniq(from_subtypes ++ ab_free)
 
@@ -774,6 +788,16 @@ defmodule PremeAgents.ModelContext do
   end
 
   defp compute_ability_mana_yield(text, %{all: subtype_map}) do
+    case Regex.run(~r/Add (two|three|four|five) mana of/i, text) do
+      [_, count] ->
+        Map.fetch!(%{"two" => 2, "three" => 3, "four" => 4, "five" => 5}, String.downcase(count))
+
+      nil ->
+        compute_symbol_yield(text, subtype_map)
+    end
+  end
+
+  defp compute_symbol_yield(text, subtype_map) do
     case Regex.run(~r/Add \{[WUBRGC]\} for each ([A-Za-z]+) you control/i, text) do
       [_, raw_sub] ->
         Map.get(subtype_map, String.downcase(raw_sub), 1)
@@ -863,7 +887,10 @@ defmodule PremeAgents.ModelContext do
   defp extract_ability_mana_colors(text, pain?) do
     raw =
       cond do
-        String.contains?(text, "Add one mana of any color") ->
+        Regex.match?(
+          ~r/\badd [^.]*mana of (?:any (?:one )?(?:color|type)|the chosen color)/i,
+          text
+        ) ->
           ["any"]
 
         String.contains?(text, "Add {") ->
@@ -1020,7 +1047,16 @@ defmodule PremeAgents.ModelContext do
     a_label = StateFormatter.short_obj_label(Map.get(by_id, aid), aid)
     target = Map.get(atk, :defending) || Map.get(atk, :target)
     t_str = format_combat_target(target, by_id, me)
-    b_str = format_blocker_list(Map.get(atk, :blockers, []), by_id)
+    blockers = atk[:blocked_by] || atk[:blockers] || []
+
+    b_str =
+      cond do
+        blockers != [] -> format_blocker_list(blockers, by_id)
+        atk[:blocked?] -> "blocked"
+        atk[:unblocked?] == false -> "blocks pending"
+        true -> "unblocked"
+      end
+
     "  #{a_label} -> #{t_str} (#{b_str})"
   end
 
@@ -1045,8 +1081,6 @@ defmodule PremeAgents.ModelContext do
   defp format_player_tag(pid, me) do
     if pid == me, do: "#{pid} (YOU)", else: "#{pid} (OPP)"
   end
-
-  defp format_blocker_list([], _by_id), do: "unblocked"
 
   defp format_blocker_list(blockers, by_id) do
     "blocked by " <>
@@ -1366,21 +1400,30 @@ defmodule PremeAgents.ModelContext do
     "#{pid} cycled #{event_card_name(ev) || "card"}"
   end
 
-  defp summarize_play(%{type: :attackers_declared, player_id: pid, attackers: atks})
+  defp summarize_play(%{type: :declare_attackers, player_id: pid, attackers: atks})
        when is_list(atks) and atks != [] do
     "#{pid} attacked (#{length(atks)})"
   end
 
-  defp summarize_play(%{type: :blockers_declared, player_id: pid, blockers: blks})
+  defp summarize_play(%{type: :declare_blockers, player_id: pid, blockers: blks})
        when is_list(blks) and blks != [] do
-    "#{pid} blocked (#{length(blks)})"
+    "#{pid} blocked (#{length(Enum.uniq_by(blks, & &1.blocker))})"
   end
 
-  defp summarize_play(%{type: :damage_dealt, amount: amt} = ev)
+  defp summarize_play(%{type: :deal_damage, amount: amt} = ev)
        when is_integer(amt) and amt > 0 do
     src = event_card_name(ev) || "damage"
-    tgt = format_damage_target(Map.get(ev, :to) || Map.get(ev, :target))
+    tgt = format_damage_target(ev.target)
     "#{src} dealt #{amt}#{tgt}"
+  end
+
+  # Damage has its own event, including the source and target.
+  defp summarize_play(%{type: :life_change, reason: :damage}), do: nil
+
+  defp summarize_play(%{type: :life_change, player_id: pid, delta: delta, new_life: life})
+       when delta != 0 do
+    verb = if delta > 0, do: "gained", else: "lost"
+    "#{pid} #{verb} #{abs(delta)} life (now #{life})"
   end
 
   defp summarize_play(%{type: :move_zone, from: from, to: to} = ev) do
@@ -1403,6 +1446,8 @@ defmodule PremeAgents.ModelContext do
 
   defp summarize_zone_move(_, _, _), do: nil
 
+  defp format_damage_target(%{kind: :player, player_id: pid}), do: " to #{pid}"
+  defp format_damage_target(%{kind: :object, name: name}) when is_binary(name), do: " to #{name}"
   defp format_damage_target({:player, pid}), do: " to #{pid}"
   defp format_damage_target(pid) when is_binary(pid) or is_atom(pid), do: " to #{pid}"
   defp format_damage_target(_), do: ""

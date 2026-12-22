@@ -44,6 +44,9 @@ defmodule PremeAgents.OptionalPaymentRecordingTest do
       beat = Enum.find(replay.beats, &(&1.decision && &1.decision.id == p.decision_ref))
       assert beat.decision.applied_action == p.action
       refute beat.decision.substituted?
+      events = Enum.map(beat.event_log, & &1.event)
+      history = PremeAgents.ModelContext.format_view(beat.projection, %{}, events)
+      assert history =~ "#{p.player_id} lost 2 life"
     end
   end
 end

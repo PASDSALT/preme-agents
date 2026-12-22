@@ -1338,8 +1338,14 @@ defmodule PremeAgents.Recorder do
         seat_proj = Projection.for_player(engine_state, pid)
 
         case seat_proj.pending_prompt do
-          %{id: _} = prompt -> {:prompt, pid, seat_proj, prompt}
-          _ -> :none
+          %{kind: :declare_blockers} ->
+            {:prompt, pid, seat_proj, Projection.describe_prompt(engine_state, pid)}
+
+          %{id: _} = prompt ->
+            {:prompt, pid, seat_proj, prompt}
+
+          _ ->
+            :none
         end
 
       _ ->
@@ -1373,9 +1379,10 @@ defmodule PremeAgents.Recorder do
         :resolve_spell,
         :resolve_ability,
         :counter_stack_object,
-        :damage_dealt,
-        :attackers_declared,
-        :blockers_declared,
+        :deal_damage,
+        :life_change,
+        :declare_attackers,
+        :declare_blockers,
         :draw_card,
         :play_land,
         :move_zone,
@@ -1395,7 +1402,7 @@ defmodule PremeAgents.Recorder do
 
   defp event_based_delay(types, trace) do
     cond do
-      has_any_event?(types, [:damage_dealt, :attackers_declared]) -> @delay_combat_ms
+      has_any_event?(types, [:deal_damage, :declare_attackers]) -> @delay_combat_ms
       MapSet.member?(types, :cast_spell) -> @delay_spell_cast_ms
       has_any_event?(types, [:resolve_spell, :counter_stack_object]) -> @delay_resolve_ms
       MapSet.member?(types, :turn_started) -> @delay_turn_start_ms

@@ -311,7 +311,7 @@ defmodule PremeAgents.DecisionClient do
           "\n\nPENDING PROMPT (#{kind}): #{Map.get(prompt, :message, "")}"
 
       fallback = fn c ->
-        Heuristic.answer_prompt(proj, prompt, recent_events, bump_fallback(c))
+        heuristic_prompt(proj, prompt, recent_events, bump_fallback(c))
       end
 
       dispatch_prompt(kind, proj, prompt, opts || %{}, input, ctx, fallback)
@@ -395,8 +395,24 @@ defmodule PremeAgents.DecisionClient do
     answer_declare_attackers(proj, input, opts, ctx, fallback)
   end
 
-  defp dispatch_prompt(:declare_blockers, proj, _prompt, opts, input, ctx, fallback) do
-    answer_declare_blockers(proj, input, opts, ctx, fallback)
+  defp dispatch_prompt(
+         :declare_blockers,
+         proj,
+         %{choice_spec: {:combat_assign, offer}},
+         _opts,
+         input,
+         ctx,
+         fallback
+       ) do
+    answer_declare_blockers(proj, input, offer, ctx, fallback)
+  end
+
+  # Runner's projection-only callback lacks the engine constraints.
+  defp dispatch_prompt(:declare_blockers, proj, _prompt, _opts, _input, ctx, fallback) do
+    {answer, ctx} = fallback.(ctx)
+
+    {answer,
+     build_fallback_trace(proj, ctx, :blockers, "Declare blockers", "Missing combat offer"), ctx}
   end
 
   defp dispatch_prompt(kind, proj, _prompt, opts, input, ctx, fallback)
@@ -4983,6 +4999,7 @@ defmodule PremeAgents.DecisionClient do
              proj,
              candidates,
              attackers,
+             offer: opts,
              combat_math?: Map.get(ctx, :combat_math?, true)
            ) do
         {:auto, empty} ->
@@ -5001,25 +5018,25 @@ defmodule PremeAgents.DecisionClient do
 
           ask_choice(qspec, items, ctx, fallback)
 
-        {:sequential, legal_pairs} ->
-          run_sequential_blockers(proj, input, legal_pairs, ctx, fallback)
+        {:sequential, offer} ->
+          run_sequential_blockers(proj, input, offer, ctx, fallback)
       end
     end
   end
 
-  defp run_sequential_blockers(proj, base_input, legal_pairs, ctx, fallback) do
+  defp run_sequential_blockers(proj, base_input, offer, ctx, fallback) do
     by_id = StateFormatter.index_objects(proj)
 
     result =
       Enum.reduce_while(
-        legal_pairs,
+        offer.candidates,
         {:ok, %{}, [], [], %{latency_ms: 0, input_tokens: 0}, ctx},
-        &step_sequential_blocker(&1, &2, base_input, by_id)
+        &step_sequential_blocker(&1, &2, base_input, by_id, offer)
       )
 
     case result do
       {:ok, raw_assignments, _committed, subs_rev, call_meta, c2} ->
-        assignments = CoordinatedDecision.sanitize_menace_blocks(raw_assignments, by_id)
+        assignments = Map.reject(raw_assignments, fn {_, v} -> v == :skip end)
         headline = combat_headline(:blockers, map_size(assignments))
 
         trace =
@@ -5035,11 +5052,13 @@ defmodule PremeAgents.DecisionClient do
   end
 
   defp step_sequential_blocker(
-         {bid, legal_atks},
+         bid,
          {:ok, acc_map, committed_labels, subs_rev, meta_acc, c},
          base_input,
-         by_id
+         by_id,
+         offer
        ) do
+    legal_atks = Preme.Combat.legal_next_assignments(offer, acc_map, bid)
     step_input = append_committed(base_input, "BLOCKS", committed_labels)
 
     case ask_single_blocker(step_input, bid, legal_atks, by_id, c) do
@@ -5056,13 +5075,13 @@ defmodule PremeAgents.DecisionClient do
     end
   end
 
-  defp record_blocker_choice(acc_map, committed, bid, [aid], subject, by_id) do
-    lbl = "#{subject} blocks #{pretty_obj_name(Map.get(by_id, aid), aid)}"
-    {Map.put(acc_map, bid, [aid]), committed ++ [lbl]}
-  end
+  defp record_blocker_choice(acc, labels, bid, :skip, subject, _by_id),
+    do: {Map.put(acc, bid, :skip), labels ++ ["#{subject} skips"]}
 
-  defp record_blocker_choice(acc_map, committed, _bid, _chosen, _subject, _by_id),
-    do: {acc_map, committed}
+  defp record_blocker_choice(acc, labels, bid, aids, subject, by_id) do
+    targets = Enum.map_join(aids, " + ", &pretty_obj_name(by_id[&1], &1))
+    {Map.put(acc, bid, aids), labels ++ ["#{subject} blocks #{targets}"]}
+  end
 
   defp ask_single_blocker(step_input, bid, legal_atks, by_id, ctx) do
     b_obj = Map.get(by_id, bid)
@@ -5070,13 +5089,15 @@ defmodule PremeAgents.DecisionClient do
     b_pretty = pretty_obj_name(b_obj, bid)
 
     raw_opts =
-      [{nil, "Do not block with #{b_api}", "No block"}] ++
-        Enum.map(legal_atks, fn aid ->
-          a_obj = Map.get(by_id, aid)
+      Enum.map(legal_atks, fn
+        :skip ->
+          {:skip, "Do not block with #{b_api}", "No block"}
 
-          {[aid], "Block #{StateFormatter.short_obj_label(a_obj, aid)} with #{b_api}",
-           "Block #{pretty_obj_name(a_obj, aid)}"}
-        end)
+        aids ->
+          api = Enum.map_join(aids, " + ", &StateFormatter.short_obj_label(by_id[&1], &1))
+          pretty = Enum.map_join(aids, " + ", &pretty_obj_name(by_id[&1], &1))
+          {aids, "Block #{api} with #{b_api}", "Block #{pretty}"}
+      end)
 
     run_single_combat_step(
       step_input,
@@ -5187,7 +5208,7 @@ defmodule PremeAgents.DecisionClient do
 
     case call_api(input, questions, ctx) do
       {:ok, answers, call_meta, ctx} ->
-        p_yes = clamp_prob(get_in(answers, [qkey, "noul"]) || 0.5)
+        p_yes = clamp_prob(get_in(answers, [qkey, "noul"]))
         p_no = Float.round(1.0 - p_yes, 4)
         yes? = p_yes >= 0.5
 
@@ -5247,25 +5268,32 @@ defmodule PremeAgents.DecisionClient do
       {:ok, answers, call_meta, ctx} ->
         ans = merge_shared_choice_answers(shared_mode, qspec, indexed, answers, shared_meta)
 
-        {final_ans, final_meta, ctx} =
+        result =
           if shared_mode == :single do
             maybe_debias_choice_answer(qspec, indexed, ans, call_meta, ctx)
           else
             {ans, call_meta, ctx}
           end
 
-        effective_ctx =
-          if shared_mode == :score_only, do: Map.put(ctx, :anti_vote_split?, false), else: ctx
+        case result do
+          {:error, reason, failed_ctx} ->
+            {val, ctx2} = fallback.(failed_ctx)
+            {val, build_fallback_trace(proj, ctx2, kind, question, inspect(reason)), ctx2}
 
-        decode_choice_response(
-          qspec,
-          indexed,
-          by_key,
-          final_ans,
-          final_meta,
-          effective_ctx,
-          fallback
-        )
+          {final_ans, final_meta, ctx} ->
+            effective_ctx =
+              if shared_mode == :score_only, do: Map.put(ctx, :anti_vote_split?, false), else: ctx
+
+            decode_choice_response(
+              qspec,
+              indexed,
+              by_key,
+              final_ans,
+              final_meta,
+              effective_ctx,
+              fallback
+            )
+        end
 
       {:error, reason, ctx} ->
         {val, ctx2} = fallback.(ctx)
@@ -5457,7 +5485,7 @@ defmodule PremeAgents.DecisionClient do
         p_pass_debias = Map.get(avg, pass_k) || 0.0
 
         p_act_noul =
-          clamp_prob(get_in(answers, ["#{qspec.qkey}_act", "noul"]) || 1.0 - p_pass_debias)
+          clamp_prob(get_in(answers, ["#{qspec.qkey}_act", "noul"]))
 
         p_act_joint = 0.5 * (1.0 - p_pass_debias) + 0.5 * p_act_noul
         p_pass_joint = 1.0 - p_act_joint
@@ -5545,10 +5573,7 @@ defmodule PremeAgents.DecisionClient do
     scores =
       Enum.map(indexed, fn {k, _v, _a, _p} ->
         sc =
-          case get_in(answers, ["s_#{k}", "score"]) do
-            n when is_number(n) -> n * 1.0
-            _ -> 2.0
-          end
+          get_in(answers, ["s_#{k}", "score"]) * 1.0
 
         {k, sc}
       end)
@@ -5625,8 +5650,8 @@ defmodule PremeAgents.DecisionClient do
           merged_ans = Map.merge(ans, %{"choice" => best_k, "probabilities" => avg_probs})
           {merged_ans, merge_call_meta(call_meta, rev_meta), ctx2}
 
-        {:error, _reason, ctx2} ->
-          {ans, call_meta, ctx2}
+        {:error, _, _} = error ->
+          error
       end
     else
       {ans, call_meta, ctx}
@@ -5840,7 +5865,7 @@ defmodule PremeAgents.DecisionClient do
     {yes_rev, no_rev, subs_rev} =
       Enum.reduce(cards, {[], [], []}, fn c, {y_acc, n_acc, s_acc} ->
         oid = card_id(c)
-        p = clamp_prob(get_in(answers, ["c_#{oid}", "noul"]) || 0.5)
+        p = clamp_prob(get_in(answers, ["c_#{oid}", "noul"]))
         keep? = p >= 0.5
         sub = build_partition_sub(pretty_card(c, proj), p, keep?, {yl, nl})
 
@@ -5960,7 +5985,7 @@ defmodule PremeAgents.DecisionClient do
     cards
     |> Enum.map(fn c ->
       oid = card_id(c)
-      sc = Float.round((get_in(answers, ["c_#{oid}", "score"]) || 2.0) * 1.0, 2)
+      sc = Float.round(get_in(answers, ["c_#{oid}", "score"]) * 1.0, 2)
       {oid, pretty_card(c, proj), sc}
     end)
     |> Enum.sort_by(&(-elem(&1, 2)))
@@ -5985,7 +6010,7 @@ defmodule PremeAgents.DecisionClient do
           items
           |> Enum.with_index()
           |> Enum.map(fn {{tgt, _api, pretty}, idx} ->
-            sc = Float.round((get_in(answers, ["t_#{idx}", "score"]) || 2.0) * 1.0, 2)
+            sc = Float.round(get_in(answers, ["t_#{idx}", "score"]) * 1.0, 2)
             {tgt, pretty, sc}
           end)
           |> Enum.sort_by(&(-elem(&1, 2)))
@@ -6030,9 +6055,21 @@ defmodule PremeAgents.DecisionClient do
 
   # --- Heuristic / Demo Backend ---
 
+  defp heuristic_prompt(proj, prompt, events, ctx) do
+    {answer, ctx} = Heuristic.answer_prompt(proj, prompt, events, ctx)
+
+    case prompt do
+      %{kind: :declare_blockers, choice_spec: {:combat_assign, offer}} ->
+        {Preme.Combat.repair_partial_plan(offer, answer), ctx}
+
+      _ ->
+        {answer, ctx}
+    end
+  end
+
   defp answer_prompt_heuristic(proj, %{kind: kind} = prompt, recent_events, ctx) do
     t0 = System.monotonic_time(:millisecond)
-    {ans, next_ctx} = Heuristic.answer_prompt(proj, prompt, recent_events, ctx)
+    {ans, next_ctx} = heuristic_prompt(proj, prompt, recent_events, ctx)
     dt = max(System.monotonic_time(:millisecond) - t0, 1)
 
     headline = format_prompt_answer_headline(kind, ans, proj)
@@ -6192,7 +6229,7 @@ defmodule PremeAgents.DecisionClient do
       ctx: ctx
     }
 
-    case scorer.(req) do
+    case invoke_scorer(scorer, req) do
       {:ok, answers} when is_map(answers) ->
         elapsed = System.monotonic_time(:millisecond) - t0
 
@@ -6210,7 +6247,7 @@ defmodule PremeAgents.DecisionClient do
           ]
         }
 
-        {:ok, answers, meta, record_call(ctx, 0, elapsed)}
+        validate_answers(questions, answers, meta, record_call(ctx, 0, elapsed))
 
       {:error, reason} ->
         {:error, reason, bump_api_error(ctx, reason)}
@@ -6235,6 +6272,49 @@ defmodule PremeAgents.DecisionClient do
     handle_api_response(response, dt, est_tokens, input, questions, ctx, attempt)
   end
 
+  defp invoke_scorer(scorer, req) do
+    case scorer.(req) do
+      {:ok, answers} when is_map(answers) -> {:ok, answers}
+      {:error, reason} -> {:error, reason}
+      _ -> {:error, :invalid_scorer_reply}
+    end
+  rescue
+    e -> {:error, {:scorer_exception, Exception.message(e)}}
+  end
+
+  # Validate the whole batch before ranking or combining any answers.
+  defp validate_answers(questions, answers, meta, ctx) do
+    case Enum.find(questions, fn {key, q} ->
+           not (is_map(answers) and valid_answer?(q, answers[key]))
+         end) do
+      nil ->
+        {:ok, answers, meta, ctx}
+
+      {key, _} ->
+        reason = {:invalid_answer, key}
+        {:error, reason, bump_api_error(ctx, reason)}
+    end
+  end
+
+  defp valid_answer?(%{"type" => "noul"}, %{"noul" => p}), do: probability?(p)
+
+  defp valid_answer?(%{"type" => "score", "criteria" => levels}, %{"score" => n}),
+    do: is_number(n) and n >= 0 and n <= length(levels) - 1
+
+  defp valid_answer?(
+         %{"type" => "choice", "criteria" => criteria},
+         %{"probabilities" => ps} = answer
+       )
+       when is_map(ps) do
+    map_size(ps) == map_size(criteria) and
+      Enum.all?(criteria, fn {k, _} -> probability?(ps[k]) end) and
+      Enum.any?(ps, fn {_, p} -> p > 0 end) and
+      (not Map.has_key?(answer, "choice") or Map.has_key?(criteria, answer["choice"]))
+  end
+
+  defp valid_answer?(_, _), do: false
+  defp probability?(p), do: is_number(p) and p >= 0 and p <= 1
+
   defp build_api_request(%{backend: :jev} = ctx, input, questions) do
     {@jev_endpoint, %{"model" => ctx.model, "state" => input, "questions" => questions},
      {~c"authorization", String.to_charlist("Bearer " <> to_string(ctx.api_key))}}
@@ -6256,7 +6336,7 @@ defmodule PremeAgents.DecisionClient do
        ) do
     case JSON.decode(resp_body) do
       {:ok, decoded} when is_map(decoded) ->
-        usage = Map.get(decoded, "usage", %{})
+        usage = if is_map(decoded["usage"]), do: decoded["usage"], else: %{}
 
         tokens =
           Map.get(usage, "total_input_tokens") || Map.get(usage, "input_tokens") || est_tokens
@@ -6278,7 +6358,7 @@ defmodule PremeAgents.DecisionClient do
           prompt_requests: [prompt_req]
         }
 
-        {:ok, Map.get(decoded, "answers", %{}), call_meta, ctx}
+        validate_answers(questions, decoded["answers"], call_meta, ctx)
 
       _ ->
         {:error, :invalid_json, bump_api_error(ctx, :invalid_json)}

@@ -108,7 +108,18 @@ mix format --check-formatted
 mix test --warnings-as-errors
 ```
 
-Tests use synthetic decks and simulated provider responses, requiring no API keys or card downloads.
+The default tests use synthetic decks and simulated provider responses, requiring no API keys or card downloads.
+
+To check 20 real-card games with a seeded local random scorer, point the recording test at a prepared PREME checkout and two supported deck files.
+
+```sh
+D1_CARD_ROOT=../preme D1_DECK_A=tmp/first.yaml D1_DECK_B=tmp/second.yaml \
+  mix test --warnings-as-errors test/recording_truth_test.exs
+```
+
+The test saves and reloads each recording, replays successful actions through PREME, and compares combat declarations, damage and life changes in order. It also checks each decision against the engine attempts unless the recording marks a substitution.
+
+For live blocker decisions, pass the answering seat's `Preme.Projection.describe_prompt/2` result to `DecisionClient.answer_prompt/4`. The recorder does this automatically. The pinned engine's standalone `Playtest.Runner` callback supplies only a basic prompt, so the client records a heuristic fallback for blockers when the combat offer is absent.
 
 ## Where to start
 
