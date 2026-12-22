@@ -734,7 +734,12 @@ defmodule PremeAgents.DecisionClientTest do
     assert sub_bad.fallback? == true
     assert sub_ok.fallback? == false
     assert length(sub_ok.options) == 2
-    assert length(trace0.prompt_requests) == 1
+    assert length(trace0.prompt_requests) == 2
+
+    assert Enum.map(trace0.prompt_requests, &(Map.keys(&1.questions) |> hd())) == [
+             "dmg_1",
+             "dmg_2"
+           ]
 
     {_ans1, trace1, ctx1} = DecisionClient.answer_prompt(proj, prompt, [], multi_q_ctx([1]))
     assert trace1.fallback? == true
@@ -744,7 +749,12 @@ defmodule PremeAgents.DecisionClientTest do
     assert sub_ok2.fallback? == false
     assert length(sub_ok2.options) == 2
     assert sub_bad2.fallback? == true
-    assert length(trace1.prompt_requests) == 1
+    assert length(trace1.prompt_requests) == 2
+
+    assert Enum.map(trace1.prompt_requests, &(Map.keys(&1.questions) |> hd())) == [
+             "dmg_1",
+             "dmg_2"
+           ]
   end
 
   test "choose_keep_per_type records every type's probabilities and flags earlier fallbacks" do
@@ -837,7 +847,12 @@ defmodule PremeAgents.DecisionClientTest do
     assert trace_fail2.fallback_reason =~ "discard"
     assert ctx_fail2.stats.fallbacks == 1
     assert [%{fallback?: false, options: [_, _]}, %{fallback?: true}] = trace_fail2.sub_decisions
-    assert length(trace_fail2.prompt_requests) == 1
+    assert length(trace_fail2.prompt_requests) == 2
+
+    assert Enum.map(trace_fail2.prompt_requests, &(Map.keys(&1.questions) |> hd())) == [
+             "opt_discard",
+             "discard"
+           ]
 
     # Optional sacrifice/cost objects with 1 candidate and with 2 candidates (including earlier fallback)
     opt_sac_one = %{
@@ -1034,11 +1049,18 @@ defmodule PremeAgents.DecisionClientTest do
     assert trace_fail3.fallback? == true
     assert trace_fail3.fallback_reason =~ "discard_2"
     assert ctx_fail3.stats.fallbacks == 1
-    assert length(trace_fail3.prompt_requests) == 2
+    assert length(trace_fail3.prompt_requests) == 3
 
     assert Enum.map(trace_fail3.prompt_requests, & &1.label) == [
              "Discard 2 cards (optional)?",
-             "Pick #1 of 2"
+             "Pick #1 of 2",
+             "Pick #2 of 2"
+           ]
+
+    assert Enum.map(trace_fail3.prompt_requests, &(Map.keys(&1.questions) |> hd())) == [
+             "opt_discard",
+             "discard_1",
+             "discard_2"
            ]
 
     assert Enum.map(trace_fail3.sub_decisions, & &1.question_key) == [
@@ -1069,7 +1091,14 @@ defmodule PremeAgents.DecisionClientTest do
     assert t_trace.fallback? == true
     assert t_trace.fallback_reason =~ "tgt_2"
     assert t_ctx.stats.fallbacks == 1
-    assert length(t_trace.prompt_requests) == 1
+    assert length(t_trace.prompt_requests) == 2
+    assert Enum.map(t_trace.prompt_requests, & &1.label) == ["Target #1 of 2", "Target #2 of 2"]
+
+    assert Enum.map(t_trace.prompt_requests, &(Map.keys(&1.questions) |> hd())) == [
+             "tgt_1",
+             "tgt_2"
+           ]
+
     assert Enum.map(t_trace.sub_decisions, & &1.question_key) == ["tgt_1", "tgt_2"]
     assert Enum.map(t_trace.sub_decisions, & &1.fallback?) == [false, true]
     assert map_size(hd(t_trace.sub_decisions).choice_probabilities) == 3
@@ -1101,7 +1130,13 @@ defmodule PremeAgents.DecisionClientTest do
     assert a_trace.fallback? == true
     assert a_trace.fallback_reason =~ "atk_32"
     assert a_ctx.stats.fallbacks == 1
-    assert length(a_trace.prompt_requests) == 1
+    assert length(a_trace.prompt_requests) == 2
+
+    assert Enum.map(a_trace.prompt_requests, &(Map.keys(&1.questions) |> hd())) == [
+             "atk_31",
+             "atk_32"
+           ]
+
     assert Enum.map(a_trace.sub_decisions, & &1.question_key) == ["atk_31", "atk_32"]
     assert Enum.map(a_trace.sub_decisions, & &1.fallback?) == [false, true]
     assert map_size(hd(a_trace.sub_decisions).choice_probabilities) == 2
@@ -1325,5 +1360,291 @@ defmodule PremeAgents.DecisionClientTest do
     assert trace_throw.fallback? == true
     assert trace_throw.fallback_reason =~ "scorer_throw"
     assert byte_size(trace_throw.fallback_reason) < 200
+  end
+
+  test "score-based steps and :score_only mode record question keys matching prompt_requests" do
+    proj = multi_q_proj()
+    [card | _] = proj.players["seat1"].hand
+    cards = for id <- 201..205, do: %{card | object_id: id, name: "Card #{id}"}
+
+    # 1. run_pick_k_by_score (pick 4 of 5 cards -> score batch), success and failure
+    pick4_prompt = %{
+      id: 1,
+      kind: :discard,
+      message: "Discard 4 cards",
+      options: %{candidates: Enum.map(cards, & &1.object_id), cards: cards, hand: cards, count: 4}
+    }
+
+    {_ans_pk, trace_pk, _} =
+      DecisionClient.answer_prompt(proj, pick4_prompt, [], multi_q_ctx([]))
+
+    assert trace_pk.metric == :score
+    assert trace_pk.fallback? == false
+    assert [pk_req] = trace_pk.prompt_requests
+    assert length(trace_pk.sub_decisions) == 5
+
+    assert Enum.sort(Enum.map(trace_pk.sub_decisions, & &1.question_key)) ==
+             Enum.sort(Map.keys(pk_req.questions))
+
+    assert Enum.sort(trace_pk.question_keys) == Enum.sort(Map.keys(pk_req.questions))
+
+    {_ans_pk_f, trace_pk_f, _} =
+      DecisionClient.answer_prompt(proj, pick4_prompt, [], multi_q_ctx([0]))
+
+    assert trace_pk_f.fallback? == true
+    assert [pk_fail_req] = trace_pk_f.prompt_requests
+    assert Enum.all?(trace_pk_f.sub_decisions, & &1.fallback?)
+
+    assert Enum.sort(Enum.map(trace_pk_f.sub_decisions, & &1.question_key)) ==
+             Enum.sort(Map.keys(pk_fail_req.questions))
+
+    # 2. rank_by_score (order 5 library cards -> :score), success and failure
+    order_prompt = %{
+      id: 2,
+      kind: :order_library_cards,
+      message: "Order top 5",
+      options: %{cards: cards, destination: :top}
+    }
+
+    {_ans_rk, trace_rk, _} =
+      DecisionClient.answer_prompt(proj, order_prompt, [], multi_q_ctx([]))
+
+    assert trace_rk.metric == :score
+    assert trace_rk.fallback? == false
+    assert [rk_req] = trace_rk.prompt_requests
+    assert length(trace_rk.sub_decisions) == 5
+
+    assert Enum.sort(Enum.map(trace_rk.sub_decisions, & &1.question_key)) ==
+             Enum.sort(Map.keys(rk_req.questions))
+
+    assert Enum.sort(trace_rk.question_keys) == Enum.sort(Map.keys(rk_req.questions))
+
+    {_ans_rk_f, trace_rk_f, _} =
+      DecisionClient.answer_prompt(proj, order_prompt, [], multi_q_ctx([0]))
+
+    assert trace_rk_f.fallback? == true
+    assert [rk_fail_req] = trace_rk_f.prompt_requests
+
+    assert Enum.sort(Enum.map(trace_rk_f.sub_decisions, & &1.question_key)) ==
+             Enum.sort(Map.keys(rk_fail_req.questions))
+
+    # 3. pick_targets_by_score (min 0, max 2 targets), both multi-target and 1-target
+    tgt_prompt = %{
+      id: 3,
+      kind: :choose_targets,
+      message: "Choose up to 2 targets",
+      options: %{
+        legal_targets: [{:object, 3}, {:object, 4}, {:object, 5}],
+        min_targets: 0,
+        max_targets: 2,
+        description: "Tap up to two creatures"
+      }
+    }
+
+    {_ans_t, trace_t, _} = DecisionClient.answer_prompt(proj, tgt_prompt, [], multi_q_ctx([]))
+    assert trace_t.metric == :score
+    assert trace_t.fallback? == false
+    assert [t_req] = trace_t.prompt_requests
+
+    assert Enum.sort(Enum.map(trace_t.sub_decisions, & &1.question_key)) ==
+             Enum.sort(Map.keys(t_req.questions))
+
+    assert Enum.sort(trace_t.question_keys) == Enum.sort(Map.keys(t_req.questions))
+
+    single_tgt_prompt = put_in(tgt_prompt, [:options, :legal_targets], [{:object, 3}])
+
+    {_ans_t1, trace_t1, _} =
+      DecisionClient.answer_prompt(proj, single_tgt_prompt, [], multi_q_ctx([]))
+
+    assert [t1_req] = trace_t1.prompt_requests
+    assert trace_t1.question_key == "t_0"
+    assert Map.has_key?(t1_req.questions, trace_t1.question_key)
+    assert [%{question_key: "t_0"}] = trace_t1.sub_decisions
+
+    # 4. :score_only mode never records an unmatched question_key and matches prompt_requests exactly
+    score_only_scorer = fn req ->
+      answers = Map.new(req.questions, fn {k, %{"type" => "score"}} -> {k, %{"score" => 3.0}} end)
+      {:ok, answers}
+    end
+
+    ctx_so =
+      DecisionClient.new_ctx(
+        backend: :local,
+        local_scorer: score_only_scorer,
+        shared_choice_mode: :score_only
+      )
+
+    {_act_so, trace_so, _} =
+      DecisionClient.choose_action(sample_proj(), [:pass_priority, {:play_land, 11}], [], ctx_so)
+
+    assert trace_so.fallback? == false
+    refute Map.has_key?(trace_so, :question_key)
+    assert [so_req] = trace_so.prompt_requests
+    assert length(trace_so.question_keys) == 2
+
+    assert Enum.sort(trace_so.question_keys) == Enum.sort(Map.keys(so_req.questions))
+    assert Enum.all?(trace_so.question_keys, &Map.has_key?(so_req.questions, &1))
+
+    # :score_only on failure also preserves prompt_requests and matching question_keys
+    ctx_so_fail =
+      DecisionClient.new_ctx(
+        backend: :local,
+        local_scorer: fn _ -> {:error, :boom} end,
+        shared_choice_mode: :score_only
+      )
+
+    {_act_sof, trace_sof, _} =
+      DecisionClient.choose_action(
+        sample_proj(),
+        [:pass_priority, {:play_land, 11}],
+        [],
+        ctx_so_fail
+      )
+
+    assert trace_sof.fallback? == true
+    refute Map.has_key?(trace_sof, :question_key)
+    assert [sof_req] = trace_sof.prompt_requests
+    assert Enum.sort(trace_sof.question_keys) == Enum.sort(Map.keys(sof_req.questions))
+
+    # Combined :score_only steps (2 attackers) have distinct question_keys matching each prompt
+    spec = fn bs ->
+      %{
+        power: 5,
+        blockers: bs,
+        trample?: false,
+        attack_target: nil,
+        lethal: Map.new(bs, &{&1, 2})
+      }
+    end
+
+    dmg = %{
+      id: 4,
+      kind: :assign_combat_damage,
+      message: "Assign combat damage",
+      options: %{attackers: %{1 => spec.([3, 4]), 2 => spec.([5, 6])}}
+    }
+
+    {_dmg_ans, dmg_trace, _} = DecisionClient.answer_prompt(proj, dmg, [], ctx_so)
+    assert length(dmg_trace.sub_decisions) == 2
+    assert length(dmg_trace.prompt_requests) == 2
+
+    for sub <- dmg_trace.sub_decisions do
+      refute Map.has_key?(sub, :question_key)
+      assert is_list(sub.question_keys) and sub.question_keys != []
+
+      matching =
+        Enum.filter(dmg_trace.prompt_requests, fn pr ->
+          Enum.all?(sub.question_keys, &Map.has_key?(pr.questions, &1))
+        end)
+
+      assert length(matching) == 1
+    end
+  end
+
+  test "failed steps record their own prompt and failed reversed-order debias keeps first prompt and tokens" do
+    # 1. Single failed ask_noul over HTTP 401 records its own prompt_request
+    http_401 = fn _url, _headers, _body -> {:ok, {401, [], ~s({"error":"denied"})}} end
+
+    ctx_401 = DecisionClient.new_ctx(backend: :jev, api_key: "stub", http_fun: http_401)
+    may_prompt = %{id: 1, kind: :confirm_may, message: "Draw?", options: %{}}
+
+    {_ans_n, trace_n, _} = DecisionClient.answer_prompt(sample_proj(), may_prompt, [], ctx_401)
+    assert trace_n.fallback? == true
+    assert [n_req] = trace_n.prompt_requests
+    assert n_req.field == "state"
+    assert Map.has_key?(n_req.questions, "may")
+
+    # 2. HTTP 200 with invalid answer records its prompt_request AND billed input_tokens
+    http_bad_200 = fn _url, _headers, _body ->
+      resp = %{"answers" => %{"may" => nil}, "usage" => %{"total_input_tokens" => 321}}
+      {:ok, {200, [], JSON.encode!(resp)}}
+    end
+
+    ctx_bad_200 = DecisionClient.new_ctx(backend: :jev, api_key: "stub", http_fun: http_bad_200)
+
+    {_ans_b, trace_b, _} =
+      DecisionClient.answer_prompt(sample_proj(), may_prompt, [], ctx_bad_200)
+
+    assert trace_b.fallback? == true
+    assert trace_b.input_tokens == 321
+    assert [b_req] = trace_b.prompt_requests
+    assert Map.has_key?(b_req.questions, "may")
+
+    # 3. Failed partition (scry 6) records its prompt_request and per-card fallback question_keys
+    proj = sample_proj()
+    [card | _] = proj.players["seat1"].hand
+    scry_cards = for id <- 301..306, do: %{card | object_id: id, name: "Card #{id}"}
+    scry_prompt = %{id: 2, kind: :scry, message: "Scry 6", options: %{cards: scry_cards}}
+
+    {_ans_scry, trace_scry, _} = DecisionClient.answer_prompt(proj, scry_prompt, [], ctx_401)
+    assert trace_scry.fallback? == true
+    assert [scry_req] = trace_scry.prompt_requests
+    assert Enum.sort(trace_scry.question_keys) == Enum.sort(Map.keys(scry_req.questions))
+
+    assert Enum.sort(Enum.map(trace_scry.sub_decisions, & &1.question_key)) ==
+             Enum.sort(Map.keys(scry_req.questions))
+
+    # 4. Failed reversed-order debias call keeps the first prompt, its tokens, AND the failed second prompt
+    for {second_reply, expected_tokens} <- [
+          {{:ok, {401, [], ~s({"error":"second call failed"})}}, 410},
+          {{:ok,
+            {200, [],
+             JSON.encode!(%{
+               "answers" => %{"action" => nil},
+               "usage" => %{"total_input_tokens" => 395}
+             })}}, 805}
+        ] do
+      counter = :atomics.new(1, [])
+
+      http_fun = fn _endpoint, _headers, body ->
+        call_n = :atomics.add_get(counter, 1, 1)
+
+        if call_n == 1 do
+          criteria = JSON.decode!(body)["questions"]["action"]["criteria"]
+          [k1, k2] = Map.keys(criteria) |> Enum.sort()
+
+          resp =
+            JSON.encode!(%{
+              "answers" => %{
+                "action" => %{"choice" => k1, "probabilities" => %{k1 => 0.52, k2 => 0.48}}
+              },
+              "usage" => %{"total_input_tokens" => 410}
+            })
+
+          {:ok, {200, [], resp}}
+        else
+          second_reply
+        end
+      end
+
+      ctx_deb =
+        DecisionClient.new_ctx(
+          backend: :jev,
+          api_key: "stub",
+          http_fun: http_fun,
+          debias_margin: 0.20
+        )
+
+      {_action, trace_deb, next_ctx} =
+        DecisionClient.choose_action(
+          sample_proj(),
+          [:pass_priority, {:play_land, 11}],
+          [],
+          ctx_deb
+        )
+
+      assert :atomics.get(counter, 1) == 2
+      assert trace_deb.fallback? == true
+      assert trace_deb.input_tokens == expected_tokens
+      assert next_ctx.stats.api_errors == 1
+      assert next_ctx.stats.fallbacks == 1
+      assert [fwd_req, rev_req] = trace_deb.prompt_requests
+
+      assert fwd_req.questions["action"]["criteria"]["o000"] ==
+               rev_req.questions["action"]["criteria"]["o001"]
+
+      assert fwd_req.questions["action"]["criteria"]["o001"] ==
+               rev_req.questions["action"]["criteria"]["o000"]
+    end
   end
 end

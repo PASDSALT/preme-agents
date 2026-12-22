@@ -137,6 +137,8 @@ defmodule PremeAgents.Replay.Codec do
     :field,
     :observation,
     :questions,
+    :question_key,
+    :question_keys,
     :label,
     :scripted?,
     :policy_proposal,

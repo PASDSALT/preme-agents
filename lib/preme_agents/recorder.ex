@@ -1028,8 +1028,13 @@ defmodule PremeAgents.Recorder do
       event_log: step_logs
     }
 
-    p1_evs = Projection.filter_events(raw_events, before_gs, next_gs, @seat1)
-    p2_evs = Projection.filter_events(raw_events, before_gs, next_gs, @seat2)
+    p1_evs =
+      Projection.filter_events(raw_events, before_gs, next_gs, @seat1)
+      |> ModelContext.annotate_declare_blockers(raw_events)
+
+    p2_evs =
+      Projection.filter_events(raw_events, before_gs, next_gs, @seat2)
+      |> ModelContext.annotate_declare_blockers(raw_events)
 
     unseen_by_player = %{
       @seat1 =>

@@ -89,7 +89,13 @@ defmodule PremeAgents.BlockOfferTest do
     assert trace.fallback? == true
     assert trace.fallback_reason =~ "blk_#{second}"
     assert next_ctx.stats.fallbacks == 1
-    assert length(trace.prompt_requests) == 1
+    assert length(trace.prompt_requests) == 2
+
+    assert Enum.map(trace.prompt_requests, &(Map.keys(&1.questions) |> hd())) == [
+             "blk_#{first}",
+             "blk_#{second}"
+           ]
+
     assert Enum.map(trace.sub_decisions, & &1.question_key) == ["blk_#{first}", "blk_#{second}"]
     assert Enum.map(trace.sub_decisions, & &1.fallback?) == [false, true]
     assert map_size(hd(trace.sub_decisions).choice_probabilities) > 0

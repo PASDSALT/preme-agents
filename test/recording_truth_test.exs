@@ -404,6 +404,346 @@ defmodule PremeAgents.RecordingTruthTest do
     assert length(t5_second) <= 14
   end
 
+  @tag :tmp_dir
+  test "face-down multi-blocker counts as blocked (1) while two face-down blockers count as blocked (2) against raw engine events",
+       %{tmp_dir: dir} do
+    alias Preme.{CardDefinition, CardStore}
+    alias Preme.Deck.Pool
+    alias PremeAgents.Decks.Deck
+
+    land = %CardDefinition{
+      oracle_id: "fd-land",
+      name: "Plain Field",
+      layout: "normal",
+      types: [:land],
+      supertypes: [:basic],
+      subtypes: ["Plains"],
+      supported?: true
+    }
+
+    {:ok, zero_cost} = Preme.ManaCost.parse("{0}")
+
+    haste_ab = %{id: {:line, 1}, line: 1, kind: :keyword, keywords: [:haste]}
+
+    attackers =
+      for i <- 1..10 do
+        %CardDefinition{
+          oracle_id: "fd-atk-#{i}",
+          name: "Swift Scout #{i}",
+          layout: "normal",
+          types: [:creature],
+          mana_value: 0,
+          mana_cost: zero_cost,
+          power: 1,
+          toughness: 1,
+          abilities: [haste_ab],
+          supported?: true
+        }
+      end
+
+    extra_guards =
+      for i <- 1..8 do
+        %CardDefinition{
+          oracle_id: "fd-extra-guard-#{i}",
+          name: "Extra Guard #{i}",
+          layout: "normal",
+          types: [:enchantment],
+          mana_value: 0,
+          mana_cost: zero_cost,
+          abilities: [
+            %{
+              id: {:line, 1},
+              line: 1,
+              kind: :static,
+              filter: {:and, [:permanent, {:type, :creature}]},
+              modifications: [{:rule, {:block_additional, 1}}],
+              source_zones: [:battlefield]
+            }
+          ],
+          supported?: true
+        }
+      end
+
+    manifests =
+      for i <- 1..7 do
+        %CardDefinition{
+          oracle_id: "fd-manifest-#{i}",
+          name: "Manifest Call #{i}",
+          layout: "normal",
+          types: [:sorcery],
+          mana_value: 0,
+          mana_cost: zero_cost,
+          abilities: [
+            %{
+              id: {:line, 1},
+              line: 1,
+              kind: :spell,
+              effect: {:manifest, :controller, {:library_top, 1}, %{}}
+            }
+          ],
+          supported?: true
+        }
+      end
+
+    store = CardStore.new([land | attackers ++ extra_guards ++ manifests])
+    pool = Pool.from_supported(store)
+
+    atk_deck = %Deck{
+      id: "fd-atk-deck",
+      name: "Attackers",
+      by: "Test",
+      credit: "Test",
+      category: :custom,
+      cards: [%{card: land.name, count: 20} | Enum.map(attackers, &%{card: &1.name, count: 4})],
+      total_cards: 60
+    }
+
+    single_fd_deck = %Deck{
+      id: "fd-single-deck",
+      name: "Single Face-Down",
+      by: "Test",
+      credit: "Test",
+      category: :custom,
+      cards:
+        Enum.map(extra_guards, &%{card: &1.name, count: 4}) ++
+          Enum.map(manifests, &%{card: &1.name, count: 4}),
+      total_cards: 60
+    }
+
+    pick_matching = fn criteria, pred ->
+      {k, _} = Enum.find(criteria, fn {_k, desc} -> pred.(desc) end) || hd(Map.to_list(criteria))
+      probs = Map.new(criteria, fn {kk, _} -> {kk, if(kk == k, do: 1.0, else: 0.0)} end)
+      %{"choice" => k, "probabilities" => probs}
+    end
+
+    # Run both scenarios:
+    # 1) 1 face-down creature (with Extra Guard) blocking 2 attackers -> "seat1 blocked (1)"
+    # 2) 2 face-down creatures each blocking 1 attacker -> "seat1 blocked (2)"
+    for {label, want_fd_creatures, expected_count} <- [
+          {"one_fd_blocks_two", 1, 1},
+          {"two_fd_block_one_each", 2, 2}
+        ] do
+      seat1_scorer = fn req ->
+        answers =
+          Map.new(req.questions, fn {qkey, q} ->
+            ans =
+              case {q["type"], req.kind} do
+                {"noul", :mulligan} ->
+                  %{"noul" => 0.99}
+
+                {"choice", :play_draw} ->
+                  pick_matching.(q["criteria"], &String.contains?(&1, "Play first"))
+
+                {"choice", :blockers} ->
+                  # Pick a plan that blocks 2 attackers with exactly `want_fd_creatures` blockers.
+                  {k, _} =
+                    Enum.find(req.items || [], fn {_k, val, _api, _pretty} ->
+                      is_map(val) and map_size(val) == expected_count and
+                        val |> Map.values() |> List.flatten() |> length() == 2
+                    end)
+                    |> case do
+                      {found_k, _, _, _} -> {found_k, nil}
+                      nil -> hd(Map.to_list(q["criteria"]))
+                    end
+
+                  probs =
+                    Map.new(q["criteria"], fn {kk, _} -> {kk, if(kk == k, do: 1.0, else: 0.0)} end)
+
+                  %{"choice" => k, "probabilities" => probs}
+
+                {"choice", :priority} ->
+                  my_bf = Enum.filter(req.proj.battlefield, &(&1.controller_id == "seat1"))
+
+                  has_guard? =
+                    Enum.any?(
+                      my_bf,
+                      &(is_binary(&1.name) and String.starts_with?(&1.name, "Extra Guard"))
+                    )
+
+                  fd_count = Enum.count(my_bf, & &1.face_down?)
+                  stack_empty? = req.proj.stack == []
+
+                  cond do
+                    req.proj.turn_number == 1 and stack_empty? and want_fd_creatures == 1 and
+                      not has_guard? and
+                        Enum.any?(q["criteria"], fn {_, d} ->
+                          String.contains?(d, "Extra Guard")
+                        end) ->
+                      pick_matching.(q["criteria"], &String.contains?(&1, "Extra Guard"))
+
+                    req.proj.turn_number == 1 and stack_empty? and fd_count < want_fd_creatures and
+                        Enum.any?(q["criteria"], fn {_, d} ->
+                          String.contains?(d, "Manifest Call")
+                        end) ->
+                      pick_matching.(q["criteria"], &String.contains?(&1, "Manifest Call"))
+
+                    true ->
+                      pick_matching.(q["criteria"], &String.contains?(&1, "Pass priority"))
+                  end
+
+                {"choice", _} ->
+                  pick_matching.(q["criteria"], fn _ -> true end)
+
+                {"noul", _} ->
+                  %{"noul" => 0.1}
+
+                {"score", _} ->
+                  %{"score" => 2}
+              end
+
+            {qkey, ans}
+          end)
+
+        {:ok, answers}
+      end
+
+      seat2_scorer = fn req ->
+        answers =
+          Map.new(req.questions, fn {qkey, q} ->
+            ans =
+              case {q["type"], req.kind} do
+                {"noul", :mulligan} ->
+                  %{"noul" => 0.99}
+
+                {"choice", :play_draw} ->
+                  pick_matching.(q["criteria"], &String.contains?(&1, "Draw first"))
+
+                {"choice", :attackers} ->
+                  # Attack with all creatures (2 Swift Scouts)
+                  {k, _} =
+                    Enum.max_by(req.items || [], fn {_k, val, _api, _pretty} ->
+                      if is_map(val), do: map_size(val), else: -1
+                    end)
+                    |> then(fn {found_k, _, _, _} -> {found_k, nil} end)
+
+                  probs =
+                    Map.new(q["criteria"], fn {kk, _} -> {kk, if(kk == k, do: 1.0, else: 0.0)} end)
+
+                  %{"choice" => k, "probabilities" => probs}
+
+                {"choice", :priority} ->
+                  my_creatures =
+                    Enum.count(
+                      req.proj.battlefield,
+                      &(&1.controller_id == "seat2" and :creature in &1.types)
+                    )
+
+                  if req.proj.turn_number == 2 and req.proj.stack == [] and my_creatures < 2 and
+                       Enum.any?(q["criteria"], fn {_, d} ->
+                         String.contains?(d, "Swift Scout")
+                       end) do
+                    pick_matching.(q["criteria"], &String.contains?(&1, "Swift Scout"))
+                  else
+                    pick_matching.(q["criteria"], &String.contains?(&1, "Pass priority"))
+                  end
+
+                {"choice", _} ->
+                  pick_matching.(q["criteria"], fn _ -> true end)
+
+                {"noul", _} ->
+                  %{"noul" => 0.1}
+
+                {"score", _} ->
+                  %{"score" => 2}
+              end
+
+            {qkey, ans}
+          end)
+
+        {:ok, answers}
+      end
+
+      {:ok, recording, diag} =
+        PremeAgents.record_with_diagnostics(single_fd_deck, atk_deck,
+          seed: 4,
+          max_turns: 3,
+          card_store: store,
+          pool: pool,
+          seat1_backend: :local,
+          seat2_backend: :local,
+          seat1_client_opts: [local_scorer: seat1_scorer],
+          seat2_client_opts: [local_scorer: seat2_scorer]
+        )
+
+      path = Path.join(dir, "fd-#{label}.json.gz")
+      {:ok, _} = Replay.save!(recording, path)
+      {:ok, r} = Replay.load(path)
+      assert r.result.seat_stats["seat1"].fallbacks == 0
+      assert r.result.seat_stats["seat2"].fallbacks == 0
+
+      # Replay independently against raw engine events and verify exact raw blocker counts.
+      successful = Enum.filter(diag.attempts, &(&1.step_after > &1.step_before))
+
+      spec = %{
+        turn_order: diag.turn_order,
+        decks: diag.decks,
+        seed: 4,
+        player_names: Map.new(r.seats, fn {id, seat} -> {id, seat.display_name} end),
+        predefined_tokens: CardStore.predefined_tokens(store)
+      }
+
+      {:awaiting_input, _, _, initial, _} = Engine.new_game(spec)
+
+      {step_records, _} =
+        Enum.map_reduce(successful, {initial, initial.turn_number}, fn att, {gs, cur_turn} ->
+          {:ok, next, raw} =
+            Attempt.run(gs, att.player_id, att.action,
+              card_store: store,
+              manland_exclude_oid: att.manland_exclude_oid
+            )
+
+          seq = att.step_after + 1
+          p1 = Projection.filter_events(raw, gs, next, "seat1")
+          p2 = Projection.filter_events(raw, gs, next, "seat2")
+          {expected1, next_turn1} = extract_expected_tracked_with_turns(p1, raw, cur_turn)
+          {expected2, _next_turn2} = extract_expected_tracked_with_turns(p2, raw, cur_turn)
+          plays1 = ModelContext.count_recent_plays(p1)
+          plays2 = ModelContext.count_recent_plays(p2)
+          raw_blk = Enum.filter(raw, &match?(%Preme.Events.DeclareBlockers{}, &1))
+          {{seq, raw_blk, p1, expected1, expected2, plays1, plays2}, {next, next_turn1}}
+        end)
+
+      # Verify the raw engine actually recorded our face-down block with nil projected blocker refs.
+      raw_blk_events = Enum.flat_map(step_records, &elem(&1, 1))
+
+      assert Enum.any?(raw_blk_events, fn ev ->
+               ev.player_id == "seat1" and map_size(ev.blockers) == expected_count and
+                 ev.blockers |> Map.values() |> List.flatten() |> length() == 2
+             end),
+             "#{label}: expected raw DeclareBlockers with #{expected_count} distinct blockers covering 2 attackers, got #{inspect(raw_blk_events)}"
+
+      proj_blk_events =
+        for {_, _, p1, _, _, _, _} <- step_records,
+            ev <- p1,
+            ev.type == :declare_blockers and ev.blockers != [],
+            do: ev
+
+      assert Enum.any?(proj_blk_events, fn ev ->
+               length(ev.blockers) == 2 and Enum.all?(ev.blockers, &is_nil(&1.blocker))
+             end)
+
+      seat_steps_by_seq = %{
+        "seat1" => Map.new(step_records, fn {seq, _, _, exp1, _, n1, _} -> {seq, {exp1, n1}} end),
+        "seat2" => Map.new(step_records, fn {seq, _, _, _, exp2, _, n2} -> {seq, {exp2, n2}} end)
+      }
+
+      assert_every_new_tracked_event_seen(r.beats, seat_steps_by_seq)
+
+      # Confirm the exact phrase appears in post-block observations for both seats.
+      obs_text =
+        for beat <- r.beats,
+            d = beat.decision,
+            d != nil,
+            req <- d.prompt_requests,
+            do: req.observation
+
+      assert Enum.any?(obs_text, &String.contains?(&1, "seat1 blocked (#{expected_count})"))
+
+      wrong_count = if expected_count == 1, do: 2, else: 1
+      refute Enum.any?(obs_text, &String.contains?(&1, "seat1 blocked (#{wrong_count})"))
+    end
+  end
+
   # Set all three paths to repeat the real-card gate with a local card store.
   if System.get_env("D1_CARD_ROOT") do
     @tag timeout: :infinity, tmp_dir: true
@@ -493,8 +833,8 @@ defmodule PremeAgents.RecordingTruthTest do
         check_types(p1)
         check_types(p2)
         tracked1 = for ev <- p1, ev.type in @tracked, do: {seq, ev}
-        {expected1, next_turn1} = extract_expected_tracked_with_turns(p1, cur_turn)
-        {expected2, _next_turn2} = extract_expected_tracked_with_turns(p2, cur_turn)
+        {expected1, next_turn1} = extract_expected_tracked_with_turns(p1, raw, cur_turn)
+        {expected2, _next_turn2} = extract_expected_tracked_with_turns(p2, raw, cur_turn)
         plays1 = ModelContext.count_recent_plays(p1)
         plays2 = ModelContext.count_recent_plays(p2)
         {{seq, tracked1, expected1, expected2, plays1, plays2}, {next, next_turn1}}
@@ -519,16 +859,31 @@ defmodule PremeAgents.RecordingTruthTest do
     r
   end
 
-  defp extract_expected_tracked_with_turns(events, init_turn) do
-    {rev, last_turn} =
-      Enum.reduce(events, {[], init_turn}, fn
-        %{type: :turn_started, turn_number: t}, {acc, _cur} ->
-          {acc, t}
+  defp extract_expected_tracked_with_turns(events, raw_events, init_turn) do
+    raw_blockers = Enum.filter(raw_events, &match?(%Preme.Events.DeclareBlockers{}, &1))
 
-        %{type: type} = ev, {acc, cur} when type in @tracked ->
+    {rev, last_turn, []} =
+      Enum.reduce(events, {[], init_turn, raw_blockers}, fn
+        %{type: :turn_started, turn_number: t}, {acc, _cur, rb} ->
+          {acc, t, rb}
+
+        %{type: :declare_blockers, player_id: pid, blockers: blks},
+        {acc, cur,
+         [%Preme.Events.DeclareBlockers{player_id: raw_pid, blockers: raw_map} | rest_rb]}
+        when raw_pid == pid ->
+          if blks != [] do
+            distinct = map_size(raw_map)
+            assert distinct > 0
+            {[{cur, "#{pid} blocked (#{distinct})"} | acc], cur, rest_rb}
+          else
+            assert map_size(raw_map) == 0
+            {acc, cur, rest_rb}
+          end
+
+        %{type: type} = ev, {acc, cur, rb} when type in @tracked ->
           case expected_tracked_phrase(ev) do
-            nil -> {acc, cur}
-            phrase -> {[{cur, phrase} | acc], cur}
+            nil -> {acc, cur, rb}
+            phrase -> {[{cur, phrase} | acc], cur, rb}
           end
 
         _ev, state ->
@@ -631,26 +986,6 @@ defmodule PremeAgents.RecordingTruthTest do
          attackers: [_ | _] = atks
        }),
        do: "#{pid} attacked (#{length(atks)})"
-
-  defp expected_tracked_phrase(%{
-         type: :declare_blockers,
-         player_id: pid,
-         blockers: [_ | _] = blks
-       }) do
-    distinct =
-      blks
-      |> Enum.with_index()
-      |> Enum.uniq_by(fn {entry, idx} ->
-        case Map.get(entry, :blocker) do
-          %{object_id: oid} when is_integer(oid) -> {:id, oid}
-          oid when is_integer(oid) -> {:id, oid}
-          _ -> {:anon, idx}
-        end
-      end)
-      |> length()
-
-    "#{pid} blocked (#{distinct})"
-  end
 
   defp expected_tracked_phrase(%{type: :deal_damage, amount: amt} = ev)
        when is_integer(amt) and amt > 0 do

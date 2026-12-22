@@ -63,6 +63,7 @@ defmodule PremeAgents.DecisionClient do
 
   @type sub_decision :: %{
           optional(:question_key) => String.t(),
+          optional(:question_keys) => [String.t()],
           optional(:choice_probabilities) => %{String.t() => float() | nil},
           optional(:chosen_key) => String.t(),
           optional(:fallback?) => boolean(),
@@ -83,6 +84,7 @@ defmodule PremeAgents.DecisionClient do
 
   @type decision_trace :: %{
           optional(:question_key) => String.t(),
+          optional(:question_keys) => [String.t()],
           optional(:choice_probabilities) => %{String.t() => float() | nil},
           optional(:chosen_key) => String.t(),
           optional(:summoning_sick_ids) => [integer()],
@@ -3833,10 +3835,10 @@ defmodule PremeAgents.DecisionClient do
                  {:ok, chosen_ids ++ [picked_oid], chosen_names ++ [picked_name], next_rem,
                   [sub | subs_rev], merge_call_meta(meta_acc, call_meta), c2}}
 
-              {:error, reason, c2} ->
+              {:error, reason, err_meta, c2} ->
                 {:halt,
                  {:error, reason, "Pick ##{step_idx} of #{count}", "#{spec.qkey}_#{step_idx}",
-                  subs_rev, meta_acc, c2}}
+                  subs_rev, merge_call_meta(meta_acc, err_meta), c2}}
             end
         end
       end)
@@ -4902,10 +4904,10 @@ defmodule PremeAgents.DecisionClient do
                  {:ok, chosen_tgts ++ [picked_tgt], chosen_names ++ [picked_name], next_rem,
                   [sub | subs_rev], merge_call_meta(meta_acc, call_meta), c2}}
 
-              {:error, reason, c2} ->
+              {:error, reason, err_meta, c2} ->
                 {:halt,
                  {:error, reason, "Target ##{step_idx} of #{count}", "tgt_#{step_idx}", subs_rev,
-                  meta_acc, c2}}
+                  merge_call_meta(meta_acc, err_meta), c2}}
             end
         end
       end)
@@ -5043,9 +5045,12 @@ defmodule PremeAgents.DecisionClient do
          {:ok, next_map, next_committed, [sub | subs_rev], merge_call_meta(meta_acc, call_meta),
           c2}}
 
-      {:error, reason, c2} ->
+      {:error, reason, err_meta, c2} ->
         subject = pretty_obj_name(Map.get(by_id, aid), aid)
-        {:halt, {:error, reason, subject, "atk_#{aid}", subs_rev, meta_acc, c2}}
+
+        {:halt,
+         {:error, reason, subject, "atk_#{aid}", subs_rev, merge_call_meta(meta_acc, err_meta),
+          c2}}
     end
   end
 
@@ -5176,9 +5181,12 @@ defmodule PremeAgents.DecisionClient do
          {:ok, next_map, next_committed, [sub | subs_rev], merge_call_meta(meta_acc, call_meta),
           c2}}
 
-      {:error, reason, c2} ->
+      {:error, reason, err_meta, c2} ->
         subject = pretty_obj_name(Map.get(by_id, bid), bid)
-        {:halt, {:error, reason, subject, "blk_#{bid}", subs_rev, meta_acc, c2}}
+
+        {:halt,
+         {:error, reason, subject, "blk_#{bid}", subs_rev, merge_call_meta(meta_acc, err_meta),
+          c2}}
     end
   end
 
@@ -5273,8 +5281,13 @@ defmodule PremeAgents.DecisionClient do
 
         {:ok, chosen_val, sub, tagged_meta, c3}
 
-      {:error, reason, c2} ->
-        {:error, reason, c2}
+      {:error, reason, err_meta, c2} ->
+        tagged_err =
+          Map.update(err_meta, :prompt_requests, [], fn reqs ->
+            Enum.map(reqs, &Map.put(&1, :label, subject))
+          end)
+
+        {:error, reason, tagged_err, c2}
     end
   end
 
@@ -5341,11 +5354,11 @@ defmodule PremeAgents.DecisionClient do
 
         {yes?, trace, ctx}
 
-      {:error, reason, ctx} ->
+      {:error, reason, err_meta, ctx} ->
         {ans, ctx2} = fallback.(ctx)
 
         {ans,
-         build_fallback_trace(proj, ctx2, kind, question, inspect(reason))
+         build_fallback_trace(proj, ctx2, kind, question, inspect(reason), err_meta)
          |> Map.put(:question_key, qkey), ctx2}
     end
   end
@@ -5394,12 +5407,12 @@ defmodule PremeAgents.DecisionClient do
           end
 
         case result do
-          {:error, reason, failed_ctx} ->
+          {:error, reason, err_meta, failed_ctx} ->
             {val, ctx2} = fallback.(failed_ctx)
 
             {val,
-             build_fallback_trace(proj, ctx2, kind, question, inspect(reason))
-             |> Map.put(:question_key, qspec.qkey), ctx2}
+             build_fallback_trace(proj, ctx2, kind, question, inspect(reason), err_meta)
+             |> put_choice_question_key(shared_mode, qspec.qkey, indexed), ctx2}
 
           {final_ans, final_meta, ctx} ->
             effective_ctx =
@@ -5407,6 +5420,7 @@ defmodule PremeAgents.DecisionClient do
 
             decode_choice_response(
               qspec,
+              shared_mode,
               indexed,
               by_key,
               final_ans,
@@ -5416,14 +5430,37 @@ defmodule PremeAgents.DecisionClient do
             )
         end
 
-      {:error, reason, ctx} ->
+      {:error, reason, err_meta, ctx} ->
         {val, ctx2} = fallback.(ctx)
 
         {val,
-         build_fallback_trace(proj, ctx2, kind, question, inspect(reason))
-         |> Map.put(:question_key, qspec.qkey), ctx2}
+         build_fallback_trace(proj, ctx2, kind, question, inspect(reason), err_meta)
+         |> put_choice_question_key(shared_mode, qspec.qkey, indexed), ctx2}
     end
   end
+
+  defp score_choice_qkey(qkey, opt_key), do: "#{qkey}_s_#{opt_key}"
+
+  defp put_choice_question_key(trace, :score_only, qkey, indexed) do
+    qkeys = Enum.map(indexed, fn {k, _v, _api, _p} -> score_choice_qkey(qkey, k) end)
+    put_batch_question_keys(trace, qkeys)
+  end
+
+  defp put_choice_question_key(trace, _shared_mode, qkey, _indexed) do
+    Map.put(trace, :question_key, qkey)
+  end
+
+  defp put_batch_question_keys(trace, [single]) do
+    trace
+    |> Map.put(:question_key, single)
+    |> Map.put(:question_keys, [single])
+  end
+
+  defp put_batch_question_keys(trace, [_ | _] = qkeys) do
+    Map.put(trace, :question_keys, qkeys)
+  end
+
+  defp put_batch_question_keys(trace, _), do: trace
 
   defp effective_shared_choice_mode(ctx, indexed) do
     mode = Map.get(ctx, :shared_choice_mode, :single)
@@ -5525,7 +5562,7 @@ defmodule PremeAgents.DecisionClient do
   defp build_shared_choice_questions(:score_only, qspec, indexed, _criteria) do
     qs =
       Map.new(indexed, fn {k, _v, api_desc, _p} ->
-        {"s_#{k}",
+        {score_choice_qkey(qspec.qkey, k),
          %{
            "type" => "score",
            "instructions" => "#{qspec.instructions}\nRate this option right now: #{api_desc}",
@@ -5554,7 +5591,7 @@ defmodule PremeAgents.DecisionClient do
 
     score_qs =
       Map.new(indexed, fn {k, _v, api_desc, _p} ->
-        {"s_#{k}",
+        {score_choice_qkey(qspec.qkey, k),
          %{
            "type" => "score",
            "instructions" => "#{qspec.instructions}\nRate this option right now: #{api_desc}",
@@ -5649,8 +5686,8 @@ defmodule PremeAgents.DecisionClient do
     end
   end
 
-  defp merge_shared_choice_answers(:score_only, _qspec, indexed, answers, _meta) do
-    probs = score_answers_to_probs(indexed, answers, 1.8)
+  defp merge_shared_choice_answers(:score_only, qspec, indexed, answers, _meta) do
+    probs = score_answers_to_probs(qspec.qkey, indexed, answers, 1.8)
     {best_k, _} = Enum.max_by(probs, &elem(&1, 1))
     %{"choice" => best_k, "probabilities" => probs}
   end
@@ -5663,7 +5700,7 @@ defmodule PremeAgents.DecisionClient do
          %{rev_to_orig: rev_to_orig}
        ) do
     p_debias = average_fwd_rev_probs(qspec.qkey, indexed, answers, rev_to_orig)
-    p_score = score_answers_to_probs(indexed, answers, 1.8)
+    p_score = score_answers_to_probs(qspec.qkey, indexed, answers, 1.8)
 
     blended =
       Map.new(indexed, fn {k, _v, _a, _p} ->
@@ -5693,11 +5730,11 @@ defmodule PremeAgents.DecisionClient do
     end)
   end
 
-  defp score_answers_to_probs(indexed, answers, beta) do
+  defp score_answers_to_probs(qkey, indexed, answers, beta) do
     scores =
       Enum.map(indexed, fn {k, _v, _a, _p} ->
         sc =
-          get_in(answers, ["s_#{k}", "score"]) * 1.0
+          get_in(answers, [score_choice_qkey(qkey, k), "score"]) * 1.0
 
         {k, sc}
       end)
@@ -5774,15 +5811,15 @@ defmodule PremeAgents.DecisionClient do
           merged_ans = Map.merge(ans, %{"choice" => best_k, "probabilities" => avg_probs})
           {merged_ans, merge_call_meta(call_meta, rev_meta), ctx2}
 
-        {:error, _, _} = error ->
-          error
+        {:error, reason, rev_err_meta, ctx2} ->
+          {:error, reason, merge_call_meta(call_meta, rev_err_meta), ctx2}
       end
     else
       {ans, call_meta, ctx}
     end
   end
 
-  defp decode_choice_response(qspec, indexed, by_key, ans, call_meta, ctx, fallback) do
+  defp decode_choice_response(qspec, shared_mode, indexed, by_key, ans, call_meta, ctx, fallback) do
     {raw_key, sampled_non_top?, ctx} = sample_choice_answer(ans, ctx)
     probs = Map.get(ans, "probabilities", %{})
 
@@ -5803,7 +5840,7 @@ defmodule PremeAgents.DecisionClient do
             :probability,
             call_meta
           )
-          |> Map.put(:question_key, qspec.qkey)
+          |> put_choice_question_key(shared_mode, qspec.qkey, indexed)
           # Keep the display shortlist separate from the full keyed distribution.
           # A human-readable option label is not a unique action identifier.
           |> Map.put(:choice_probabilities, Map.take(probs, Map.keys(by_key)))
@@ -5822,9 +5859,10 @@ defmodule PremeAgents.DecisionClient do
            ctx2,
            qspec.kind,
            qspec.question,
-           "unmatched choice key"
+           "unmatched choice key",
+           call_meta
          )
-         |> Map.put(:question_key, qspec.qkey), ctx2}
+         |> put_choice_question_key(shared_mode, qspec.qkey, indexed), ctx2}
     end
   end
 
@@ -5973,13 +6011,22 @@ defmodule PremeAgents.DecisionClient do
 
         trace =
           base_trace(proj, ctx, kind, headline, question, :yes_no, call_meta)
+          |> put_batch_question_keys(Enum.map(subs, & &1.question_key))
           |> Map.put(:sub_decisions, subs)
 
         {result_map, trace, ctx}
 
-      {:error, reason, ctx} ->
+      {:error, reason, err_meta, ctx} ->
         {ans, ctx2} = fallback.(ctx)
-        {ans, build_fallback_trace(proj, ctx2, kind, question, inspect(reason)), ctx2}
+        reason_str = inspect(reason)
+        subs = build_failed_card_subs(cards, proj, reason_str)
+
+        trace =
+          build_fallback_trace(proj, ctx2, kind, question, reason_str, err_meta)
+          |> put_batch_question_keys(Enum.map(subs, & &1.question_key))
+          |> Map.put(:sub_decisions, subs)
+
+        {ans, trace, ctx2}
     end
   end
 
@@ -6055,19 +6102,30 @@ defmodule PremeAgents.DecisionClient do
     case call_api(input, questions, ctx) do
       {:ok, answers, call_meta, ctx} ->
         scored = score_cards(cards, answers, proj)
+        verb = Map.get(qspec, :verb, "Choose")
 
-        {chosen_ids, options, headline} =
-          finalize_scored_picks(scored, min_k, max_k, 2.2, Map.get(qspec, :verb, "Choose"))
+        {chosen_ids, options, subs, headline} =
+          finalize_scored_picks(scored, min_k, max_k, 2.2, verb)
 
         trace =
           base_trace(proj, ctx, kind, headline, question, :score, call_meta)
+          |> put_batch_question_keys(Enum.map(subs, & &1.question_key))
           |> Map.put(:options, Enum.take(options, 8))
+          |> Map.put(:sub_decisions, subs)
 
         {chosen_ids, trace, ctx}
 
-      {:error, reason, ctx} ->
+      {:error, reason, err_meta, ctx} ->
         {ans, ctx2} = fallback.(ctx)
-        {ans, build_fallback_trace(proj, ctx2, kind, question, inspect(reason)), ctx2}
+        reason_str = inspect(reason)
+        subs = build_failed_card_subs(cards, proj, reason_str)
+
+        trace =
+          build_fallback_trace(proj, ctx2, kind, question, reason_str, err_meta)
+          |> put_batch_question_keys(Enum.map(subs, & &1.question_key))
+          |> Map.put(:sub_decisions, subs)
+
+        {ans, trace, ctx2}
     end
   end
 
@@ -6093,21 +6151,46 @@ defmodule PremeAgents.DecisionClient do
         ordered_ids = Enum.map(scored, &elem(&1, 0))
 
         options =
-          Enum.map(scored, fn {_id, label, sc} ->
+          Enum.map(scored, fn {_id, label, sc, _qkey} ->
             %{label: label, prob: nil, score: sc, chosen?: true}
+          end)
+
+        subs =
+          scored
+          |> Enum.with_index(1)
+          |> Enum.map(fn {{_id, label, sc, qkey}, rank} ->
+            %{
+              subject: label,
+              question_key: qkey,
+              chosen_label: "##{rank} #{label}",
+              top_prob: nil,
+              options: [%{label: label, prob: nil, score: sc, chosen?: true}],
+              fallback?: false,
+              fallback_reason: nil
+            }
           end)
 
         headline = "Top → " <> Enum.map_join(Enum.take(scored, 3), ", ", &elem(&1, 1))
 
         trace =
           base_trace(proj, ctx, kind, headline, question, :score, call_meta)
+          |> put_batch_question_keys(Enum.map(subs, & &1.question_key))
           |> Map.put(:options, Enum.take(options, 8))
+          |> Map.put(:sub_decisions, subs)
 
         {ordered_ids, trace, ctx}
 
-      {:error, reason, ctx} ->
+      {:error, reason, err_meta, ctx} ->
         {ans, ctx2} = fallback.(ctx)
-        {ans, build_fallback_trace(proj, ctx2, kind, question, inspect(reason)), ctx2}
+        reason_str = inspect(reason)
+        subs = build_failed_card_subs(cards, proj, reason_str)
+
+        trace =
+          build_fallback_trace(proj, ctx2, kind, question, reason_str, err_meta)
+          |> put_batch_question_keys(Enum.map(subs, & &1.question_key))
+          |> Map.put(:sub_decisions, subs)
+
+        {ans, trace, ctx2}
     end
   end
 
@@ -6115,8 +6198,9 @@ defmodule PremeAgents.DecisionClient do
     cards
     |> Enum.map(fn c ->
       oid = card_id(c)
-      sc = Float.round(get_in(answers, ["c_#{oid}", "score"]) * 1.0, 2)
-      {oid, pretty_card(c, proj), sc}
+      qkey = "c_#{oid}"
+      sc = Float.round(get_in(answers, [qkey, "score"]) * 1.0, 2)
+      {oid, pretty_card(c, proj), sc, qkey}
     end)
     |> Enum.sort_by(&(-elem(&1, 2)))
   end
@@ -6140,23 +6224,40 @@ defmodule PremeAgents.DecisionClient do
           items
           |> Enum.with_index()
           |> Enum.map(fn {{tgt, _api, pretty}, idx} ->
-            sc = Float.round(get_in(answers, ["t_#{idx}", "score"]) * 1.0, 2)
-            {tgt, pretty, sc}
+            qkey = "t_#{idx}"
+            sc = Float.round(get_in(answers, [qkey, "score"]) * 1.0, 2)
+            {tgt, pretty, sc, qkey}
           end)
           |> Enum.sort_by(&(-elem(&1, 2)))
 
-        {chosen_tgts, options, headline} =
+        {chosen_tgts, options, subs, headline} =
           finalize_scored_picks(scored, min_k, max_k, 2.3, "Target")
 
         trace =
           base_trace(proj, ctx, :targets, headline, "Choose targets (#{desc})", :score, call_meta)
+          |> put_batch_question_keys(Enum.map(subs, & &1.question_key))
           |> Map.put(:options, Enum.take(options, 8))
+          |> Map.put(:sub_decisions, subs)
 
         {chosen_tgts, trace, ctx}
 
-      {:error, reason, ctx} ->
+      {:error, reason, err_meta, ctx} ->
         {ans, ctx2} = fallback.(ctx)
-        {ans, build_fallback_trace(proj, ctx2, :targets, "Choose targets", inspect(reason)), ctx2}
+        reason_str = inspect(reason)
+
+        subs =
+          items
+          |> Enum.with_index()
+          |> Enum.map(fn {{_tgt, _api, pretty}, idx} ->
+            build_failed_batch_sub(pretty, "t_#{idx}", reason_str)
+          end)
+
+        trace =
+          build_fallback_trace(proj, ctx2, :targets, "Choose targets", reason_str, err_meta)
+          |> put_batch_question_keys(Enum.map(subs, & &1.question_key))
+          |> Map.put(:sub_decisions, subs)
+
+        {ans, trace, ctx2}
     end
   end
 
@@ -6165,7 +6266,7 @@ defmodule PremeAgents.DecisionClient do
       if min_k == max_k do
         min_k
       else
-        above = Enum.count(scored, fn {_id, _label, sc} -> sc >= threshold end)
+        above = Enum.count(scored, fn {_id, _label, sc, _qkey} -> sc >= threshold end)
         max(min_k, min(max_k, above))
       end
 
@@ -6174,13 +6275,46 @@ defmodule PremeAgents.DecisionClient do
     chosen_set = MapSet.new(chosen_ids)
 
     options =
-      Enum.map(scored, fn {id, label, sc} ->
+      Enum.map(scored, fn {id, label, sc, _qkey} ->
         %{label: label, prob: nil, score: sc, chosen?: MapSet.member?(chosen_set, id)}
+      end)
+
+    subs =
+      Enum.map(scored, fn {id, label, sc, qkey} ->
+        chosen? = MapSet.member?(chosen_set, id)
+
+        %{
+          subject: label,
+          question_key: qkey,
+          chosen_label: if(chosen?, do: "#{verb} #{label}", else: "Skip #{label}"),
+          top_prob: nil,
+          options: [%{label: label, prob: nil, score: sc, chosen?: chosen?}],
+          fallback?: false,
+          fallback_reason: nil
+        }
       end)
 
     chosen_names = Enum.map_join(picked, ", ", &elem(&1, 1))
     headline = if chosen_names == "", do: "None", else: "#{verb} #{chosen_names}"
-    {chosen_ids, options, headline}
+    {chosen_ids, options, subs, headline}
+  end
+
+  defp build_failed_card_subs(cards, proj, reason_str) do
+    Enum.map(cards, fn c ->
+      build_failed_batch_sub(pretty_card(c, proj), "c_#{card_id(c)}", reason_str)
+    end)
+  end
+
+  defp build_failed_batch_sub(subject, qkey, reason_str) do
+    %{
+      subject: subject,
+      question_key: qkey,
+      chosen_label: "Fallback to heuristic",
+      top_prob: nil,
+      options: [],
+      fallback?: true,
+      fallback_reason: reason_str
+    }
   end
 
   # --- Heuristic / Demo Backend ---
@@ -6329,8 +6463,8 @@ defmodule PremeAgents.DecisionClient do
   end
 
   defp trace_to_sub_decisions(subject, trace) do
-    case {Map.get(trace, :sub_decisions, []), Map.get(trace, :options, [])} do
-      {[_ | _] = existing_subs, []} ->
+    case Map.get(trace, :sub_decisions, []) do
+      [_ | _] = existing_subs ->
         existing_subs
 
       _ ->
@@ -6349,6 +6483,12 @@ defmodule PremeAgents.DecisionClient do
         sub =
           case Map.fetch(trace, :question_key) do
             {:ok, qkey} when is_binary(qkey) -> Map.put(sub, :question_key, qkey)
+            _ -> sub
+          end
+
+        sub =
+          case Map.fetch(trace, :question_keys) do
+            {:ok, qkeys} when is_list(qkeys) -> Map.put(sub, :question_keys, qkeys)
             _ -> sub
           end
 
@@ -6397,11 +6537,15 @@ defmodule PremeAgents.DecisionClient do
     |> Map.put(:fallback_reason, reason_str)
   end
 
-  defp build_fallback_trace(proj, ctx, kind, question, reason) do
-    base_trace(proj, ctx, kind, "Fallback to heuristic", question, :heuristic, %{
-      latency_ms: 0,
-      input_tokens: 0
-    })
+  defp build_fallback_trace(
+         proj,
+         ctx,
+         kind,
+         question,
+         reason,
+         call_meta \\ %{latency_ms: 0, input_tokens: 0, prompt_requests: []}
+       ) do
+    base_trace(proj, ctx, kind, "Fallback to heuristic", question, :heuristic, call_meta)
     |> Map.put(:fallback?, true)
     |> Map.put(:fallback_reason, reason)
   end
@@ -6505,6 +6649,14 @@ defmodule PremeAgents.DecisionClient do
       ctx: ctx
     }
 
+    prompt_req = %{
+      field: questions |> Map.keys() |> List.first() || "local",
+      model: ctx.model,
+      observation: input,
+      questions: questions,
+      label: nil
+    }
+
     case invoke_scorer(scorer, req) do
       {:ok, answers} when is_map(answers) ->
         elapsed = System.monotonic_time(:millisecond) - t0
@@ -6512,21 +6664,21 @@ defmodule PremeAgents.DecisionClient do
         meta = %{
           latency_ms: elapsed,
           input_tokens: 0,
-          prompt_requests: [
-            %{
-              field: questions |> Map.keys() |> List.first() || "local",
-              model: ctx.model,
-              observation: input,
-              questions: questions,
-              label: nil
-            }
-          ]
+          prompt_requests: [prompt_req]
         }
 
         validate_answers(questions, answers, meta, record_call(ctx, 0, elapsed))
 
       {:error, reason} ->
-        {:error, reason, bump_api_error(ctx, reason)}
+        elapsed = System.monotonic_time(:millisecond) - t0
+
+        meta = %{
+          latency_ms: elapsed,
+          input_tokens: 0,
+          prompt_requests: [prompt_req]
+        }
+
+        {:error, reason, meta, bump_api_error(ctx, reason)}
     end
   end
 
@@ -6604,7 +6756,7 @@ defmodule PremeAgents.DecisionClient do
 
       {key, _} ->
         reason = {:invalid_answer, key}
-        {:error, reason, bump_api_error(ctx, reason)}
+        {:error, reason, meta, bump_api_error(ctx, reason)}
     end
   end
 
@@ -6637,6 +6789,24 @@ defmodule PremeAgents.DecisionClient do
      {~c"x-goog-api-key", String.to_charlist(to_string(ctx.api_key))}}
   end
 
+  defp http_prompt_request(ctx, input, questions) do
+    %{
+      field: if(ctx.backend == :jev, do: "state", else: "input"),
+      model: ctx.model,
+      observation: input,
+      questions: questions,
+      label: nil
+    }
+  end
+
+  defp failed_http_meta(ctx, dt, input, questions) do
+    %{
+      latency_ms: dt,
+      input_tokens: 0,
+      prompt_requests: [http_prompt_request(ctx, input, questions)]
+    }
+  end
+
   defp handle_api_response(
          {:ok, {200, _h, resp_body}},
          dt,
@@ -6656,30 +6826,23 @@ defmodule PremeAgents.DecisionClient do
         pace_record(ctx.pacer_pid, tokens)
         ctx = record_call(ctx, tokens, dt)
 
-        prompt_req = %{
-          field: if(ctx.backend == :jev, do: "state", else: "input"),
-          model: ctx.model,
-          observation: input,
-          questions: questions,
-          label: nil
-        }
-
         call_meta = %{
           latency_ms: dt,
           input_tokens: tokens,
-          prompt_requests: [prompt_req]
+          prompt_requests: [http_prompt_request(ctx, input, questions)]
         }
 
         validate_answers(questions, decoded["answers"], call_meta, ctx)
 
       _ ->
-        {:error, :invalid_json, bump_api_error(ctx, :invalid_json)}
+        {:error, :invalid_json, failed_http_meta(ctx, dt, input, questions),
+         bump_api_error(ctx, :invalid_json)}
     end
   end
 
   defp handle_api_response(
          {:ok, {429, resp_headers, resp_body}},
-         _dt,
+         dt,
          _est,
          input,
          questions,
@@ -6692,7 +6855,7 @@ defmodule PremeAgents.DecisionClient do
 
     if is_integer(retry_sec) and retry_sec > 60 do
       # Daily/long quota exhaustion (e.g. Retry-After: 50000s): fail fast instead of hanging!
-      {:error, err, bump_api_error(ctx, err)}
+      {:error, err, failed_http_meta(ctx, dt, input, questions), bump_api_error(ctx, err)}
     else
       wait_ms =
         if is_integer(retry_sec), do: retry_sec * 1_000, else: min(attempt * 5_000, 20_000)
@@ -6717,9 +6880,9 @@ defmodule PremeAgents.DecisionClient do
     call_api(input, questions, bump_retry(ctx, err), attempt + 1)
   end
 
-  defp handle_api_response({:ok, {status, _h, resp_body}}, _dt, _est, _in, _q, ctx, _attempt) do
+  defp handle_api_response({:ok, {status, _h, resp_body}}, dt, _est, input, questions, ctx, _att) do
     err = {:http, status, String.slice(to_string(resp_body), 0, 120)}
-    {:error, err, bump_api_error(ctx, err)}
+    {:error, err, failed_http_meta(ctx, dt, input, questions), bump_api_error(ctx, err)}
   end
 
   defp handle_api_response({:error, reason}, _dt, _est, input, questions, ctx, attempt)
@@ -6728,8 +6891,9 @@ defmodule PremeAgents.DecisionClient do
     call_api(input, questions, bump_retry(ctx, {:transport, reason}), attempt + 1)
   end
 
-  defp handle_api_response({:error, reason}, _dt, _est, _in, _q, ctx, _attempt) do
-    {:error, {:transport, reason}, bump_api_error(ctx, {:transport, reason})}
+  defp handle_api_response({:error, reason}, dt, _est, input, questions, ctx, _attempt) do
+    {:error, {:transport, reason}, failed_http_meta(ctx, dt, input, questions),
+     bump_api_error(ctx, {:transport, reason})}
   end
 
   defp perform_http_post(http_fun, endpoint, headers, body) when is_function(http_fun, 3) do
