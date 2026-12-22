@@ -20,6 +20,7 @@ defmodule PremeAgents.ModelContext do
   alias Preme.Playtest.StateFormatter
 
   @max_recent_plays 14
+  @max_retained_recent_events 80
   @max_graveyard_names 10
   @max_exile_cards 10
   @max_ability_text_len 520
@@ -71,6 +72,72 @@ defmodule PremeAgents.ModelContext do
   @doc false
   def recent_event_types, do: @meaningful_events
 
+  @doc false
+  def summarize_recent_event(%{type: type} = ev) do
+    if MapSet.member?(@meaningful_events, type), do: summarize_play(ev), else: nil
+  end
+
+  def summarize_recent_event(_), do: nil
+
+  @doc """
+  Counts player-filtered events that produce a `RECENT PLAYS:` summary entry.
+  """
+  @spec count_recent_plays([map()]) :: non_neg_integer()
+  def count_recent_plays(events) when is_list(events) do
+    Enum.count(events, &(not is_nil(summarize_recent_event(&1))))
+  end
+
+  @doc """
+  Filters `new_events` down to turn markers and summarizable plays before
+  appending to `existing` and trimming to `limit` entries, preserving the most
+  recent preceding `:turn_started` marker when older events are dropped.
+  """
+  @spec append_recent_events([map()], [map()], pos_integer()) :: [map()]
+  def append_recent_events(existing, new_events, limit \\ @max_retained_recent_events)
+      when is_list(existing) and is_list(new_events) and is_integer(limit) and limit > 0 do
+    kept_new = Enum.filter(new_events, &retain_recent_event?/1)
+
+    if kept_new == [] do
+      existing
+    else
+      trim_recent_events(existing ++ kept_new, limit)
+    end
+  end
+
+  defp retain_recent_event?(%{type: :turn_started}), do: true
+  defp retain_recent_event?(ev), do: not is_nil(summarize_recent_event(ev))
+
+  defp trim_recent_events(events, limit) do
+    compacted = collapse_turn_markers(events)
+    excess = length(compacted) - limit
+
+    if excess <= 0 do
+      compacted
+    else
+      {dropped, kept} = Enum.split(compacted, excess)
+
+      case kept do
+        [%{type: :turn_started} | _] ->
+          kept
+
+        _ ->
+          case dropped |> Enum.reverse() |> Enum.find(&match?(%{type: :turn_started}, &1)) do
+            nil -> kept
+            turn_ev -> [turn_ev | kept]
+          end
+      end
+    end
+  end
+
+  defp collapse_turn_markers(events) do
+    events
+    |> Enum.reduce([], fn
+      %{type: :turn_started} = ev, [%{type: :turn_started} | rest] -> [ev | rest]
+      ev, acc -> [ev | acc]
+    end)
+    |> Enum.reverse()
+  end
+
   @doc """
   Formats the full plain-text observation for `proj` using deck metadata and
   legal notepad state in `ctx`, plus `recent_events` (player-filtered).
@@ -94,7 +161,7 @@ defmodule PremeAgents.ModelContext do
       format_graveyards(proj),
       format_exile(Map.get(proj, :exile, []), player_order),
       format_known_opp_hand(Map.get(ctx, :known_opp_hand, [])),
-      format_recent_plays(recent_events)
+      format_recent_plays(recent_events, ctx)
     ]
     |> Enum.reject(&(&1 == ""))
     |> Enum.join("\n\n")
@@ -1345,11 +1412,13 @@ defmodule PremeAgents.ModelContext do
     "KNOWN OPPONENT CARDS IN HAND (legally revealed/bounced): #{formatted}"
   end
 
-  defp format_recent_plays([]), do: ""
+  defp format_recent_plays([], _ctx), do: ""
 
-  defp format_recent_plays(events) do
+  defp format_recent_plays(events, ctx) do
     {entries, _turn} = Enum.reduce(events, {[], nil}, &collect_play_entry/2)
-    recent = entries |> Enum.reverse() |> Enum.take(-@max_recent_plays)
+    min_plays = Map.get(ctx, :min_recent_plays, 0)
+    limit = max(@max_recent_plays, min(min_plays, @max_retained_recent_events))
+    recent = entries |> Enum.reverse() |> Enum.take(-limit)
 
     if recent == [] do
       ""

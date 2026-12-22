@@ -60,6 +60,50 @@ defmodule PremeAgents.BlockOfferTest do
     assert {:ok, _, _} = Preme.Playtest.Attempt.run(s, :bob, {:respond, p.id, plan}, [])
   end
 
+  test "heuristic and fallback block plans are repaired against the combat offer" do
+    for {keyword, seed} <-
+          Enum.with_index(
+            [:forestwalk, :horsemanship, :menace, {:protection, {:type, :creature}}],
+            10
+          ) do
+      s = position(keyword, seed, 2)
+      proj = Projection.for_player(s, :bob)
+      p = Projection.describe_prompt(s, :bob)
+
+      # Verify raw Heuristic produces an illegal block plan that requires repair.
+      {raw_plan, _} = Preme.Playtest.Policy.Heuristic.answer_prompt(proj, p, [], %{})
+
+      assert {:error, _} =
+               Preme.Playtest.Attempt.run(s, :bob, {:respond, p.id, raw_plan}, [])
+
+      heur_ctx = PremeAgents.DecisionClient.new_ctx(backend: :heuristic)
+
+      {repaired_plan, _trace, _ctx} =
+        PremeAgents.DecisionClient.answer_prompt(proj, p, [], heur_ctx)
+
+      assert {:ok, _, _} =
+               Preme.Playtest.Attempt.run(s, :bob, {:respond, p.id, repaired_plan}, [])
+    end
+
+    # Also verify repair runs when a local/provider scorer fails on a joint block prompt.
+    s = position(:menace, 20, 2)
+    proj = Projection.for_player(s, :bob)
+    p = Projection.describe_prompt(s, :bob)
+
+    failing_ctx =
+      PremeAgents.DecisionClient.new_ctx(
+        backend: :local,
+        local_scorer: fn _ -> {:error, :scorer_failed} end
+      )
+
+    {fallback_plan, trace, next_ctx} =
+      PremeAgents.DecisionClient.answer_prompt(proj, p, [], failing_ctx)
+
+    assert trace.fallback? == true
+    assert next_ctx.stats.fallbacks == 1
+    assert {:ok, _, _} = Preme.Playtest.Attempt.run(s, :bob, {:respond, p.id, fallback_plan}, [])
+  end
+
   defp position(keyword, seed, count) do
     card = fn name, attrs ->
       struct!(

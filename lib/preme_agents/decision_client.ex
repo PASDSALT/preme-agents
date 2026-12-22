@@ -61,6 +61,10 @@ defmodule PremeAgents.DecisionClient do
         }
 
   @type sub_decision :: %{
+          optional(:choice_probabilities) => %{String.t() => float() | nil},
+          optional(:chosen_key) => String.t(),
+          optional(:fallback?) => boolean(),
+          optional(:fallback_reason) => String.t() | nil,
           subject: String.t(),
           chosen_label: String.t(),
           top_prob: float() | nil,
@@ -2936,28 +2940,29 @@ defmodule PremeAgents.DecisionClient do
     else
       by_id = StateFormatter.index_objects(proj)
 
-      {result_map, last_trace, next_ctx} =
+      {result_map, traces_rev, next_ctx} =
         attackers
         |> Enum.sort_by(&elem(&1, 0))
-        |> Enum.reduce({%{}, nil, ctx}, fn {aid, spec}, {acc, prev_trace, c} ->
+        |> Enum.reduce({%{}, [], ctx}, fn {aid, spec}, {acc, traces, c} ->
           plans = build_damage_plans(aid, spec, proj, by_id)
 
           case plans do
             [] ->
-              {acc, prev_trace, c}
+              {acc, traces, c}
 
             [{only_dist, _api, _pretty}] ->
-              {Map.put(acc, aid, only_dist), prev_trace, c}
+              {Map.put(acc, aid, only_dist), traces, c}
 
             many ->
               a_label = StateFormatter.short_obj_label(Map.get(by_id, aid), aid)
+              subject = pretty_obj_name(Map.get(by_id, aid), aid)
 
               qspec = %{
                 proj: proj,
                 input: input,
                 qkey: "dmg_#{aid}",
                 kind: :assign_combat_damage,
-                question: "Assign combat damage for #{pretty_obj_name(Map.get(by_id, aid), aid)}",
+                question: "Assign combat damage for #{subject}",
                 instructions:
                   "Choose how #{a_label} assigns its #{spec.power} combat damage. " <>
                     "Prefer assigning lethal to blockers and trampling excess damage to the opponent, or killing the highest-value blockers."
@@ -2969,11 +2974,20 @@ defmodule PremeAgents.DecisionClient do
                   {Map.get(fb_map, aid, elem(hd(many), 0)), c3}
                 end)
 
-              {Map.put(acc, aid, dist), trace || prev_trace, c2}
+              {Map.put(acc, aid, dist), [{subject, trace} | traces], c2}
           end
         end)
 
-      {result_map, last_trace, next_ctx}
+      trace =
+        combine_traces(
+          proj,
+          next_ctx,
+          :assign_combat_damage,
+          "Assign combat damage",
+          Enum.reverse(traces_rev)
+        )
+
+      {result_map, trace, next_ctx}
     end
   end
 
@@ -3369,22 +3383,31 @@ defmodule PremeAgents.DecisionClient do
       msg: Map.get(prompt, :message) || "Choose permanents to keep"
     }
 
-    {chosen_map, last_trace, next_ctx} =
-      Enum.reduce(types, {%{}, nil, ctx}, fn type, {acc, prev_trace, c} ->
+    {chosen_map, traces_rev, next_ctx} =
+      Enum.reduce(types, {%{}, [], ctx}, fn type, {acc, traces, c} ->
         cands = Map.get(cbt, type, [])
-        pick_keep_for_type(type, cands, info, {acc, prev_trace, c}, fallback)
+        pick_keep_for_type(type, cands, info, {acc, traces, c}, fallback)
       end)
 
-    {chosen_map, last_trace, next_ctx}
+    trace =
+      combine_traces(
+        proj,
+        next_ctx,
+        :choose_keep_per_type,
+        info.msg,
+        Enum.reverse(traces_rev)
+      )
+
+    {chosen_map, trace, next_ctx}
   end
 
   defp pick_keep_for_type(_type, [], _info, state, _fallback), do: state
 
-  defp pick_keep_for_type(type, [only], _info, {acc, trace, ctx}, _fallback) do
-    {Map.put(acc, type, card_id(only)), trace, ctx}
+  defp pick_keep_for_type(type, [only], _info, {acc, traces, ctx}, _fallback) do
+    {Map.put(acc, type, card_id(only)), traces, ctx}
   end
 
-  defp pick_keep_for_type(type, cands, info, {acc, _prev_trace, ctx}, fallback) do
+  defp pick_keep_for_type(type, cands, info, {acc, traces, ctx}, fallback) do
     proj = info.proj
 
     items =
@@ -3410,7 +3433,7 @@ defmodule PremeAgents.DecisionClient do
         {Map.get(map_ans, type, card_id(hd(cands))), c2}
       end)
 
-    {Map.put(acc, type, picked), trace, next_ctx}
+    {Map.put(acc, type, picked), [{to_string(type), trace} | traces], next_ctx}
   end
 
   defp answer_discard(kind, proj, prompt, opts, input, ctx, fallback) do
@@ -3437,9 +3460,20 @@ defmodule PremeAgents.DecisionClient do
           {ans != [], c2}
         end)
 
-      if do_it?,
-        do: pick_discards(kind, proj, input, cards, count, question, ctx, fallback),
-        else: {[], noul_trace, ctx}
+      if do_it? do
+        {picked, pick_trace, ctx2} =
+          pick_discards(kind, proj, input, cards, count, question, ctx, fallback)
+
+        trace =
+          combine_traces(proj, ctx2, kind, question, [
+            {qspec.question, noul_trace},
+            {question, pick_trace}
+          ])
+
+        {picked, trace, ctx2}
+      else
+        {[], noul_trace, ctx}
+      end
     else
       pick_discards(kind, proj, input, cards, count, question, ctx, fallback)
     end
@@ -3597,8 +3631,8 @@ defmodule PremeAgents.DecisionClient do
         {ans != [], c2}
       end)
 
-    if do_it?,
-      do:
+    if do_it? do
+      {picked, pick_trace, ctx2} =
         run_cost_object_pick(
           spec.kind,
           spec.proj,
@@ -3608,8 +3642,18 @@ defmodule PremeAgents.DecisionClient do
           spec.desc,
           ctx,
           fallback
-        ),
-      else: {[], noul_trace, ctx}
+        )
+
+      trace =
+        combine_traces(spec.proj, ctx2, spec.kind, spec.desc, [
+          {qspec.question, noul_trace},
+          {spec.desc, pick_trace}
+        ])
+
+      {picked, trace, ctx2}
+    else
+      {[], noul_trace, ctx}
+    end
   end
 
   defp run_cost_object_pick(kind, proj, input, cands, bounds, desc, ctx, fallback) do
@@ -5139,9 +5183,10 @@ defmodule PremeAgents.DecisionClient do
       {:ok, answers, call_meta, c2} ->
         ans = Map.get(answers, qkey, %{})
         {chosen_key, _non_top?, c3} = sample_choice_answer(ans, c2)
+        probs = Map.get(ans, "probabilities", %{})
 
         opt_entries =
-          build_choice_options(indexed, Map.get(ans, "probabilities", %{}), chosen_key)
+          build_choice_options(indexed, probs, chosen_key)
 
         chosen_entry = Enum.find(opt_entries, & &1.chosen?)
         chosen_val = lookup_option_value(indexed, chosen_key)
@@ -5150,6 +5195,8 @@ defmodule PremeAgents.DecisionClient do
           subject: subject,
           chosen_label: (chosen_entry && chosen_entry.label) || default_label,
           top_prob: chosen_entry && chosen_entry.prob,
+          choice_probabilities: Map.take(probs, Map.keys(criteria)),
+          chosen_key: chosen_key,
           options: opt_entries
         }
 
@@ -6121,6 +6168,117 @@ defmodule PremeAgents.DecisionClient do
     {ans, trace, ctx2}
   end
 
+  defp combine_traces(proj, ctx, kind, question, parts) when is_list(parts) do
+    present = Enum.filter(parts, fn {_subject, trace} -> is_map(trace) end)
+
+    case present do
+      [] ->
+        nil
+
+      [{_subject, single}] ->
+        single
+
+      many ->
+        subs =
+          Enum.flat_map(many, fn {subject, trace} -> trace_to_sub_decisions(subject, trace) end)
+
+        call_meta =
+          Enum.reduce(many, %{latency_ms: 0, input_tokens: 0, prompt_requests: []}, fn {subject,
+                                                                                        t},
+                                                                                       acc ->
+            tagged_reqs =
+              t
+              |> Map.get(:prompt_requests, [])
+              |> Enum.map(fn req ->
+                if is_nil(Map.get(req, :label)), do: Map.put(req, :label, subject), else: req
+              end)
+
+            %{
+              latency_ms: acc.latency_ms + Map.get(t, :latency_ms, 0),
+              input_tokens: acc.input_tokens + Map.get(t, :input_tokens, 0),
+              prompt_requests: acc.prompt_requests ++ tagged_reqs
+            }
+          end)
+
+        fallback? = Enum.any?(many, fn {_, t} -> Map.get(t, :fallback?, false) end)
+
+        fallback_reason =
+          if fallback? do
+            many
+            |> Enum.filter(fn {_, t} -> Map.get(t, :fallback?, false) end)
+            |> Enum.map(fn {_, t} -> Map.get(t, :fallback_reason) end)
+            |> Enum.reject(&is_nil/1)
+            |> Enum.uniq()
+            |> Enum.join("; ")
+            |> case do
+              "" -> "fallback"
+              reason -> reason
+            end
+          else
+            nil
+          end
+
+        non_fallback = Enum.reject(many, fn {_, t} -> Map.get(t, :fallback?, false) end)
+
+        metric =
+          cond do
+            non_fallback == [] -> :heuristic
+            Enum.any?(non_fallback, fn {_, t} -> t.metric == :probability end) -> :probability
+            true -> non_fallback |> hd() |> elem(1) |> Map.get(:metric, :probability)
+          end
+
+        headline =
+          if non_fallback == [] do
+            "Fallback to heuristic"
+          else
+            Enum.map_join(many, "; ", fn {_subject, t} -> t.headline end)
+          end
+
+        sampled_non_top? =
+          Enum.any?(many, fn {_, t} -> Map.get(t, :sampled_non_top?, false) end)
+
+        base_trace(proj, ctx, kind, headline, question, metric, call_meta)
+        |> Map.put(:sub_decisions, subs)
+        |> Map.put(:sampled_non_top?, sampled_non_top?)
+        |> Map.put(:fallback?, fallback?)
+        |> Map.put(:fallback_reason, fallback_reason)
+    end
+  end
+
+  defp trace_to_sub_decisions(subject, trace) do
+    case {Map.get(trace, :sub_decisions, []), Map.get(trace, :options, [])} do
+      {[_ | _] = existing_subs, []} ->
+        existing_subs
+
+      _ ->
+        options = Map.get(trace, :options, [])
+        chosen = Enum.find(options, & &1.chosen?)
+
+        sub = %{
+          subject: subject || trace.question,
+          chosen_label: (chosen && chosen.label) || trace.headline,
+          top_prob: chosen && chosen.prob,
+          options: options,
+          fallback?: Map.get(trace, :fallback?, false),
+          fallback_reason: Map.get(trace, :fallback_reason)
+        }
+
+        sub =
+          case Map.fetch(trace, :choice_probabilities) do
+            {:ok, probs} -> Map.put(sub, :choice_probabilities, probs)
+            :error -> sub
+          end
+
+        sub =
+          case Map.fetch(trace, :chosen_key) do
+            {:ok, key} -> Map.put(sub, :chosen_key, key)
+            :error -> sub
+          end
+
+        [sub]
+    end
+  end
+
   defp build_fallback_trace(proj, ctx, kind, question, reason) do
     base_trace(proj, ctx, kind, "Fallback to heuristic", question, :heuristic, %{
       latency_ms: 0,
@@ -6280,6 +6438,9 @@ defmodule PremeAgents.DecisionClient do
     end
   rescue
     e -> {:error, {:scorer_exception, Exception.message(e)}}
+  catch
+    :exit, reason -> {:error, {:scorer_exit, reason}}
+    :throw, value -> {:error, {:scorer_throw, value}}
   end
 
   # Validate the whole batch before ranking or combining any answers.

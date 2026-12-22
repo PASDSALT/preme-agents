@@ -5394,4 +5394,238 @@ defmodule PremeAgents.ModelEnhancementsTest do
     cast = {:cast_spell, 901, %{}}
     assert [] == ActionDedup.prune_unpayable_unsure([cast], [cast], proj, "seat1")
   end
+
+  test "stack targets keep otherwise identical objects separate during deduplication" do
+    g1 = card(301, "Goblin", zone: :battlefield, types: [:creature], power: 2, toughness: 2)
+    g2 = %{g1 | object_id: 302}
+    g3 = %{g1 | object_id: 303}
+
+    for shock_stack <- [
+          [
+            %{
+              object_id: 500,
+              name: "Shock",
+              zone: :stack,
+              controller_id: "seat2",
+              stack_info: %{
+                kind: :spell,
+                targets: [%{kind: :object, object_id: 302, name: "Goblin", hidden?: false}]
+              }
+            }
+          ],
+          [
+            %{
+              object_id: 501,
+              name: "Shock",
+              zone: :stack,
+              controller_id: "seat2",
+              targets: [{:object, 302}],
+              stack_info: %{kind: :spell, targets: [{:object, 302}]}
+            }
+          ]
+        ] do
+      proj = base_proj(%{battlefield: [g1, g2], stack: shock_stack})
+
+      assert [{{:object, 301}, 1}, {{:object, 302}, 1}] ==
+               ActionDedup.dedup_targets([{:object, 301}, {:object, 302}], proj)
+
+      assert [{g1, 1}, {g2, 1}] == ActionDedup.dedup_cards([g1, g2], proj)
+
+      # Untargeted identical copies still collapse, while the targeted copy stays distinct.
+      proj_three = %{proj | battlefield: [g1, g2, g3]}
+
+      assert [{{:object, 301}, 2}, {{:object, 302}, 1}] ==
+               ActionDedup.dedup_targets(
+                 [{:object, 301}, {:object, 302}, {:object, 303}],
+                 proj_three
+               )
+    end
+  end
+
+  test "combat view renders blocked_by blockers and combat status accurately" do
+    atk1 =
+      card(401, "Grizzly Bears", zone: :battlefield, types: [:creature], power: 2, toughness: 2)
+
+    atk2 =
+      card(402, "Savannah Lions", zone: :battlefield, types: [:creature], power: 2, toughness: 1)
+
+    atk3 = card(403, "Watchwolf", zone: :battlefield, types: [:creature], power: 3, toughness: 3)
+    atk4 = card(404, "Isamaru", zone: :battlefield, types: [:creature], power: 2, toughness: 2)
+
+    blk =
+      card(405, "Wall of Omens",
+        zone: :battlefield,
+        controller_id: "seat2",
+        owner_id: "seat2",
+        types: [:creature],
+        power: 0,
+        toughness: 4
+      )
+
+    combat = %{
+      attackers: [
+        %{attacker_id: 401, target: {:player, "seat2"}, blocked?: true, blocked_by: [405]},
+        %{attacker_id: 402, target: {:player, "seat2"}, blocked?: true, blocked_by: []},
+        %{
+          attacker_id: 403,
+          target: {:player, "seat2"},
+          blocked?: false,
+          unblocked?: false,
+          blocked_by: []
+        },
+        %{
+          attacker_id: 404,
+          target: {:player, "seat2"},
+          blocked?: false,
+          unblocked?: true,
+          blocked_by: []
+        }
+      ]
+    }
+
+    proj =
+      base_proj(%{
+        phase: :combat,
+        step: :declare_blockers,
+        battlefield: [atk1, atk2, atk3, atk4, blk],
+        combat: combat
+      })
+
+    text = ModelContext.format_view(proj, %{}, [])
+    assert text =~ "COMBAT:"
+    assert text =~ "Grizzly Bears"
+    assert text =~ "(blocked by [#405] Wall of Omens 0/4)"
+    assert text =~ "Savannah Lions"
+    assert text =~ "(blocked)"
+    assert text =~ "Watchwolf"
+    assert text =~ "(blocks pending)"
+    assert text =~ "Isamaru"
+    assert text =~ "(unblocked)"
+
+    # ActionDedup also recognizes blocked_by when preserving combat regeneration during declare_blockers.
+    regen_bear =
+      %{
+        atk1
+        | abilities: [%{id: :r1, text: "{G}: Regenerate Grizzly Bears."}]
+      }
+
+    proj_regen = %{proj | battlefield: [regen_bear, blk]}
+    regen_act = {:activate_ability, 401, :r1}
+
+    assert regen_act in ActionDedup.prune_redundant_actions(
+             [:pass_priority, regen_act],
+             proj_regen
+           )
+  end
+
+  test "mana_supply colour floor combines with pool, lifts lower estimates, and never double-counts" do
+    mtn =
+      card(910, "Mountain",
+        zone: :battlefield,
+        types: [:land],
+        supertypes: [:basic],
+        subtypes: ["Mountain"]
+      )
+
+    rr_spell = card(911, "Double Red", mana_cost: %{R: 2})
+    rrr_spell = card(912, "Triple Red", mana_cost: %{R: 3})
+    u_spell = card(913, "Blue Spell", mana_cost: %{U: 1})
+    cast_rr = {:cast_spell, 911, %{}}
+    cast_rrr = {:cast_spell, 912, %{}}
+    cast_u = {:cast_spell, 913, %{}}
+
+    # 1. Floating pool + mana_supply colour floor combine for {R}{R}.
+    pool_and_supply =
+      base_proj(%{battlefield: []})
+      |> put_in([:players, "seat1", :hand], [rr_spell])
+      |> put_in([:players, "seat1", :mana_pool], %{R: 1})
+      |> put_in([:players, "seat1", :mana_supply], %{untapped_sources: 1, R: 1})
+
+    assert [cast_rr] ==
+             ActionDedup.prune_unpayable_unsure([cast_rr], [cast_rr], pool_and_supply, "seat1")
+
+    # 2. Existing battlefield Mountain (1 R) is raised to 2 R by mana_supply floor of 2.
+    bf_and_higher_supply =
+      base_proj(%{battlefield: [mtn]})
+      |> put_in([:players, "seat1", :hand], [rr_spell])
+      |> put_in([:players, "seat1", :mana_supply], %{untapped_sources: 2, R: 2})
+
+    assert [cast_rr] ==
+             ActionDedup.prune_unpayable_unsure(
+               [cast_rr],
+               [cast_rr],
+               bf_and_higher_supply,
+               "seat1"
+             )
+
+    # 3. mana_supply acts as a floor, NOT additive: 1 Mountain + supply R=1 + floating {C} cannot pay {R}{R}.
+    no_double_count =
+      base_proj(%{battlefield: [mtn]})
+      |> put_in([:players, "seat1", :hand], [rr_spell])
+      |> put_in([:players, "seat1", :mana_pool], %{C: 1})
+      |> put_in([:players, "seat1", :mana_supply], %{untapped_sources: 1, R: 1})
+
+    assert [] ==
+             ActionDedup.prune_unpayable_unsure([cast_rr], [cast_rr], no_double_count, "seat1")
+
+    # 4. Five-color source ("any") + opaque second R source in supply covers {R}{R} but not {R}{R}{R}.
+    prism =
+      card(914, "Prism", zone: :battlefield, types: [:artifact])
+      |> Map.put(:repeatable_mana_colors, [:any, :R, :G, :B, :W, :U])
+
+    prism_plus_opaque_r =
+      base_proj(%{battlefield: [prism]})
+      |> put_in([:players, "seat1", :hand], [rr_spell, rrr_spell])
+      |> put_in([:players, "seat1", :mana_pool], %{C: 1})
+      |> put_in([:players, "seat1", :mana_supply], %{untapped_sources: 2, R: 2, any: 1})
+
+    assert [cast_rr] ==
+             ActionDedup.prune_unpayable_unsure(
+               [cast_rr, cast_rrr],
+               [cast_rr, cast_rrr],
+               prism_plus_opaque_r,
+               "seat1"
+             )
+
+    # 5. Other colours (e.g. :U) are also covered by the mana_supply floor.
+    blue_supply =
+      base_proj(%{battlefield: []})
+      |> put_in([:players, "seat1", :hand], [u_spell])
+      |> put_in([:players, "seat1", :mana_supply], %{untapped_sources: 1, U: 1})
+
+    assert [cast_u] ==
+             ActionDedup.prune_unpayable_unsure([cast_u], [cast_u], blue_supply, "seat1")
+  end
+
+  test "ModelContext.append_recent_events filters noise before trimming and keeps turn markers" do
+    t1 = %{type: :turn_started, turn_number: 1}
+
+    atk = %{
+      type: :declare_attackers,
+      player_id: "seat2",
+      attackers: [%{attacker: 1, target: "seat1"}]
+    }
+
+    dmg = %{
+      type: :deal_damage,
+      amount: 2,
+      source: %{name: "Bear"},
+      target: %{kind: :player, player_id: "seat1"}
+    }
+
+    noise =
+      for i <- 1..100 do
+        if rem(i, 2) == 0,
+          do: %{type: :tap_permanent, object_id: i},
+          else: %{type: :step_changed, step: :upkeep}
+      end
+
+    retained =
+      []
+      |> ModelContext.append_recent_events([t1, atk, dmg])
+      |> ModelContext.append_recent_events(noise)
+
+    text = ModelContext.format_view(base_proj(), %{}, retained)
+    assert text =~ "T1: seat2 attacked (1); Bear dealt 2 to seat1"
+  end
 end

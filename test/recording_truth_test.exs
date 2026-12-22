@@ -34,19 +34,126 @@ defmodule PremeAgents.RecordingTruthTest do
   @tag :tmp_dir
   test "real engine games show combat in player observations and preserve the event and action log",
        %{tmp_dir: dir} do
-    views =
-      for seed <- 1..3 do
-        r = check_game(Demo.setup(), seed, dir)
+    games = for seed <- 1..3, do: check_game(Demo.setup(), seed, dir)
 
-        for beat <- r.beats,
-            d = beat.decision,
-            req <- d.prompt_requests,
-            [_, recent] <- [String.split(req.observation, "RECENT PLAYS:\n")],
-            do: hd(String.split(recent, "\n\n"))
+    blocker_decisions =
+      for r <- games,
+          beat <- r.beats,
+          d = beat.decision,
+          d.kind == :blockers,
+          do: d
+
+    assert blocker_decisions != []
+
+    views =
+      for r <- games,
+          beat <- r.beats,
+          d = beat.decision,
+          req <- d.prompt_requests,
+          [_, recent] <- [String.split(req.observation, "RECENT PLAYS:\n")],
+          do: hd(String.split(recent, "\n\n"))
+
+    text = Enum.join(views, "\n")
+    for phrase <- [" attacked (", " blocked (", " dealt "], do: assert(text =~ phrase)
+  end
+
+  @tag :tmp_dir
+  test "history retains combat and damage across more than 10 events between a player's decisions",
+       %{tmp_dir: dir} do
+    alias Preme.{CardDefinition, CardStore}
+    alias Preme.Deck.Pool
+    alias PremeAgents.Decks.Deck
+
+    land = %CardDefinition{
+      oracle_id: "hist-land",
+      name: "Plain Field",
+      layout: "normal",
+      types: [:land],
+      supertypes: [:basic],
+      subtypes: ["Mountain"],
+      supported?: true
+    }
+
+    {:ok, zero_cost} = Preme.ManaCost.parse("{0}")
+    {:ok, expensive_cost} = Preme.ManaCost.parse("{7}")
+
+    # Zero-mana haste 1/1s let seat2 cast many creatures and deal damage in one turn
+    # while seat1 has no instants or blockers (generating >10 meaningful plays + dozens of raw events).
+    haste_bugs =
+      for i <- 1..10 do
+        %CardDefinition{
+          oracle_id: "hist-bug-#{i}",
+          name: "Swarm Bug #{i}",
+          layout: "normal",
+          types: [:creature],
+          mana_value: 0,
+          mana_cost: zero_cost,
+          power: 1,
+          toughness: 1,
+          abilities: [%{kind: :keyword, keywords: [:haste], id: {:line, 1}, line: 1}],
+          supported?: true
+        }
       end
 
-    text = List.flatten(views) |> Enum.join("\n")
-    for phrase <- [" attacked (", " blocked (", " dealt "], do: assert(text =~ phrase)
+    slow_vanillas =
+      for i <- 1..5 do
+        %CardDefinition{
+          oracle_id: "hist-slow-#{i}",
+          name: "Slow Golem #{i}",
+          layout: "normal",
+          types: [:creature],
+          mana_value: 7,
+          mana_cost: expensive_cost,
+          power: 5,
+          toughness: 5,
+          supported?: true
+        }
+      end
+
+    store = CardStore.new([land | slow_vanillas ++ haste_bugs])
+    pool = Pool.from_supported(store)
+
+    slow_deck = %Deck{
+      id: "slow",
+      name: "Slow",
+      by: "Test",
+      credit: "Test",
+      category: :custom,
+      cards: [
+        %{card: land.name, count: 40} | Enum.map(slow_vanillas, &%{card: &1.name, count: 4})
+      ],
+      total_cards: 60
+    }
+
+    swarm_deck = %Deck{
+      id: "swarm",
+      name: "Swarm",
+      by: "Test",
+      credit: "Test",
+      category: :custom,
+      cards: [%{card: land.name, count: 20} | Enum.map(haste_bugs, &%{card: &1.name, count: 4})],
+      total_cards: 60
+    }
+
+    setup = {slow_deck, swarm_deck, [card_store: store, pool: pool]}
+    r = check_game(setup, 7, dir)
+
+    # Confirm a player actually saw a burst of >10 recent plays in a single observation,
+    # so cutting the history window to 10 events would drop earlier combat/damage events.
+    max_plays_in_view =
+      for beat <- r.beats,
+          d = beat.decision,
+          req <- d.prompt_requests,
+          [_, recent] <- [String.split(req.observation, "RECENT PLAYS:\n")],
+          block = hd(String.split(recent, "\n\n")) do
+        block
+        |> String.split("\n", trim: true)
+        |> Enum.map(fn line -> line |> String.split("; ") |> length() end)
+        |> Enum.sum()
+      end
+      |> Enum.max(fn -> 0 end)
+
+    assert max_plays_in_view > 10
   end
 
   # Set all three paths to repeat the real-card gate with a local card store.
@@ -95,7 +202,12 @@ defmodule PremeAgents.RecordingTruthTest do
     assert Enum.map(successful, &{&1.player_id, &1.action}) == diag.action_log
     actions = Enum.group_by(successful, & &1.decision_ref, &{&1.player_id, &1.action})
 
+    assert r.result.seat_stats["seat1"].fallbacks == 0
+    assert r.result.seat_stats["seat2"].fallbacks == 0
+
     for beat <- r.beats, d = beat.decision do
+      refute d.fallback?
+
       unless d.substituted? do
         assert {d.player_id, d.applied_action} in Map.get(actions, d.id, [])
 
@@ -119,7 +231,7 @@ defmodule PremeAgents.RecordingTruthTest do
 
     {:awaiting_input, _, _, initial, _} = Engine.new_game(spec)
 
-    {events, final} =
+    {step_records, final} =
       Enum.map_reduce(successful, initial, fn att, gs ->
         {:ok, next, raw} =
           Attempt.run(gs, att.player_id, att.action,
@@ -127,10 +239,14 @@ defmodule PremeAgents.RecordingTruthTest do
             manland_exclude_oid: att.manland_exclude_oid
           )
 
-        projected = Projection.filter_events(raw, gs, next, "seat1")
-        check_types(projected)
-        tracked = for ev <- projected, ev.type in @tracked, do: {att.step_after + 1, ev}
-        {tracked, next}
+        seq = att.step_after + 1
+        p1 = Projection.filter_events(raw, gs, next, "seat1")
+        p2 = Projection.filter_events(raw, gs, next, "seat2")
+        check_types(p1)
+        check_types(p2)
+        tracked1 = for ev <- p1, ev.type in @tracked, do: {seq, ev}
+        tracked2 = for ev <- p2, ev.type in @tracked, do: {seq, ev}
+        {{seq, tracked1, tracked2}, next}
       end)
 
     assert final.status == :finished
@@ -141,9 +257,128 @@ defmodule PremeAgents.RecordingTruthTest do
           entry.event.type in @tracked,
           do: {entry.seq, entry.event}
 
-    assert logged == List.flatten(events)
+    assert logged == Enum.flat_map(step_records, &elem(&1, 1))
+
+    seat_tracked_by_seq = %{
+      "seat1" =>
+        Map.new(step_records, fn {seq, t1, _t2} -> {seq, Enum.map(t1, &elem(&1, 1))} end),
+      "seat2" => Map.new(step_records, fn {seq, _t1, t2} -> {seq, Enum.map(t2, &elem(&1, 1))} end)
+    }
+
+    assert_every_new_tracked_event_seen(r.beats, seat_tracked_by_seq)
     r
   end
+
+  defp assert_every_new_tracked_event_seen(beats, seat_tracked_by_seq) do
+    Enum.reduce(beats, %{"seat1" => [], "seat2" => []}, fn beat, pending ->
+      pending =
+        case beat.decision do
+          %{player_id: pid, prompt_requests: [%{observation: obs} | _]} ->
+            expected = Map.fetch!(pending, pid)
+
+            if expected != [] do
+              recent_lines = extract_recent_play_entries(obs)
+              assert_submultiset(expected, recent_lines, pid, beat.index)
+            end
+
+            Map.put(pending, pid, [])
+
+          _ ->
+            pending
+        end
+
+      beat_seqs = beat.event_log |> Enum.map(& &1.seq) |> Enum.uniq()
+
+      Enum.reduce(["seat1", "seat2"], pending, fn pid, acc ->
+        new_phrases =
+          beat_seqs
+          |> Enum.flat_map(&Map.get(seat_tracked_by_seq[pid], &1, []))
+          |> Enum.map(&expected_tracked_phrase/1)
+          |> Enum.reject(&is_nil/1)
+
+        Map.update!(acc, pid, &(&1 ++ new_phrases))
+      end)
+    end)
+  end
+
+  defp extract_recent_play_entries(obs) do
+    case String.split(obs, "RECENT PLAYS:\n", parts: 2) do
+      [_, rest] ->
+        rest
+        |> String.split("\n\n", parts: 2)
+        |> hd()
+        |> String.split("\n", trim: true)
+        |> Enum.flat_map(fn line ->
+          line
+          |> String.trim()
+          |> String.replace(~r/^T\d+:\s*/, "")
+          |> String.split("; ")
+        end)
+
+      _ ->
+        []
+    end
+  end
+
+  defp assert_submultiset(expected, actual, pid, beat_index) do
+    exp_counts = Enum.frequencies(expected)
+    act_counts = Enum.frequencies(actual)
+
+    for {phrase, needed} <- exp_counts do
+      seen = Map.get(act_counts, phrase, 0)
+
+      assert seen >= needed,
+             "#{pid} at beat #{beat_index} missed #{needed - seen}x #{inspect(phrase)} in RECENT PLAYS: #{inspect(actual)}"
+    end
+  end
+
+  defp expected_tracked_phrase(%{
+         type: :declare_attackers,
+         player_id: pid,
+         attackers: [_ | _] = atks
+       }),
+       do: "#{pid} attacked (#{length(atks)})"
+
+  defp expected_tracked_phrase(%{
+         type: :declare_blockers,
+         player_id: pid,
+         blockers: [_ | _] = blks
+       }),
+       do: "#{pid} blocked (#{length(Enum.uniq_by(blks, & &1.blocker))})"
+
+  defp expected_tracked_phrase(%{type: :deal_damage, amount: amt} = ev)
+       when is_integer(amt) and amt > 0 do
+    src =
+      get_in(ev, [:card, :name]) ||
+        get_in(ev, [:source, :name]) ||
+        ev[:name] || ev[:source_name] || "damage"
+
+    tgt =
+      case ev.target do
+        %{kind: :player, player_id: pid} -> " to #{pid}"
+        %{kind: :object, name: name} when is_binary(name) -> " to #{name}"
+        {:player, pid} -> " to #{pid}"
+        pid when is_binary(pid) or is_atom(pid) -> " to #{pid}"
+        _ -> ""
+      end
+
+    "#{src} dealt #{amt}#{tgt}"
+  end
+
+  defp expected_tracked_phrase(%{type: :life_change, reason: :damage}), do: nil
+
+  defp expected_tracked_phrase(%{
+         type: :life_change,
+         player_id: pid,
+         delta: delta,
+         new_life: life
+       })
+       when delta != 0 do
+    verb = if delta > 0, do: "gained", else: "lost"
+    "#{pid} #{verb} #{abs(delta)} life (now #{life})"
+  end
+
+  defp expected_tracked_phrase(_), do: nil
 
   defp random_answers(req) do
     answers =

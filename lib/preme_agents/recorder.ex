@@ -31,6 +31,7 @@ defmodule PremeAgents.Recorder do
   @default_max_turns 100
   @default_max_steps 3_000
   @max_auto_chain 24
+  @recent_events_limit 80
 
   @delay_decision_ms 1_350
   @delay_spell_cast_ms 1_450
@@ -134,6 +135,7 @@ defmodule PremeAgents.Recorder do
             )
         },
         recent_events_by_player: %{@seat1 => [], @seat2 => []},
+        unseen_plays_by_player: %{@seat1 => 0, @seat2 => 0},
         cancelled_actions: MapSet.new(),
         last_decision_action: nil,
         next_decision_id: 1,
@@ -297,13 +299,23 @@ defmodule PremeAgents.Recorder do
   defp decide_and_apply_prompt(state, pid, prompt) do
     seat_proj = Projection.for_player(state.engine_state, pid)
     recent = Map.get(state.recent_events_by_player, pid, [])
-    ctx = attach_local_determinizer(Map.fetch!(state.decision_ctxs, pid), state.engine_state, pid)
+
+    ctx =
+      state.decision_ctxs
+      |> Map.fetch!(pid)
+      |> attach_local_determinizer(state.engine_state, pid)
+      |> Map.put(:min_recent_plays, Map.get(state.unseen_plays_by_player, pid, 0))
 
     {answer, trace, next_ctx} =
       DecisionClient.answer_prompt(seat_proj, prompt, recent, ctx)
 
     {answer, trace} = maybe_override(state.decision_override, :prompt, pid, prompt, answer, trace)
-    state = put_in(state.decision_ctxs[pid], clear_local_determinizer(next_ctx))
+
+    state =
+      state
+      |> put_in([:decision_ctxs, pid], clear_local_determinizer(next_ctx))
+      |> maybe_mark_recent_plays_seen(pid, trace)
+
     {state, tagged_trace} = tag_decision(state, trace)
     emit_progress(state, tagged_trace)
     decision_id = tagged_trace && tagged_trace[:id]
@@ -534,7 +546,12 @@ defmodule PremeAgents.Recorder do
   defp decide_and_apply_priority(state, pid, legal, unsure_actions) do
     seat_proj = Projection.for_player(state.engine_state, pid)
     recent = Map.get(state.recent_events_by_player, pid, [])
-    ctx = attach_local_determinizer(Map.fetch!(state.decision_ctxs, pid), state.engine_state, pid)
+
+    ctx =
+      state.decision_ctxs
+      |> Map.fetch!(pid)
+      |> attach_local_determinizer(state.engine_state, pid)
+      |> Map.put(:min_recent_plays, Map.get(state.unseen_plays_by_player, pid, 0))
 
     {action, trace, next_ctx} =
       DecisionClient.choose_action(seat_proj, legal, recent, ctx)
@@ -545,6 +562,7 @@ defmodule PremeAgents.Recorder do
     state =
       state
       |> put_in([:decision_ctxs, pid], clear_local_determinizer(next_ctx))
+      |> maybe_mark_recent_plays_seen(pid, trace)
       |> Map.put(:last_decision_action, action)
 
     {state, tagged_trace} = tag_decision(state, trace)
@@ -1013,9 +1031,28 @@ defmodule PremeAgents.Recorder do
     p1_evs = Projection.filter_events(raw_events, before_gs, next_gs, @seat1)
     p2_evs = Projection.filter_events(raw_events, before_gs, next_gs, @seat2)
 
+    unseen_by_player = %{
+      @seat1 =>
+        Map.get(state.unseen_plays_by_player, @seat1, 0) +
+          ModelContext.count_recent_plays(p1_evs),
+      @seat2 =>
+        Map.get(state.unseen_plays_by_player, @seat2, 0) +
+          ModelContext.count_recent_plays(p2_evs)
+    }
+
     recent_by_player = %{
-      @seat1 => Enum.take(Map.get(state.recent_events_by_player, @seat1, []) ++ p1_evs, -80),
-      @seat2 => Enum.take(Map.get(state.recent_events_by_player, @seat2, []) ++ p2_evs, -80)
+      @seat1 =>
+        ModelContext.append_recent_events(
+          Map.get(state.recent_events_by_player, @seat1, []),
+          p1_evs,
+          @recent_events_limit
+        ),
+      @seat2 =>
+        ModelContext.append_recent_events(
+          Map.get(state.recent_events_by_player, @seat2, []),
+          p2_evs,
+          @recent_events_limit
+        )
     }
 
     decision_ctxs = %{
@@ -1043,6 +1080,7 @@ defmodule PremeAgents.Recorder do
         steps: state.steps + 1,
         decision_ctxs: decision_ctxs,
         recent_events_by_player: recent_by_player,
+        unseen_plays_by_player: unseen_by_player,
         cancelled_actions: cancelled
     }
 
@@ -1181,7 +1219,14 @@ defmodule PremeAgents.Recorder do
     |> Map.delete(:current_proj)
     |> Map.delete(:current_kind)
     |> Map.delete(:current_items)
+    |> Map.delete(:min_recent_plays)
   end
+
+  defp maybe_mark_recent_plays_seen(state, pid, %{prompt_requests: [_ | _]}) do
+    put_in(state.unseen_plays_by_player[pid], 0)
+  end
+
+  defp maybe_mark_recent_plays_seen(state, _pid, _trace), do: state
 
   defp build_decision_ctx(seat_spec, opp_spec, store, opts, extra_client_opts) do
     pacers = Keyword.get(opts, :pacers, %{})

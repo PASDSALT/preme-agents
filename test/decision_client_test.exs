@@ -504,11 +504,13 @@ defmodule PremeAgents.DecisionClientTest do
     end
   end
 
-  test "a scorer exception or invalid return is recorded and the match continues" do
+  test "a scorer exception, exit, throw or invalid return is recorded and the match continues" do
     {a, b, opts} = PremeAgents.Demo.setup()
 
     for {scorer, reason} <- [
           {fn _ -> raise "boom" end, "boom"},
+          {fn _ -> exit(:timeout) end, "scorer_exit"},
+          {fn _ -> throw(:x) end, "scorer_throw"},
           {fn _ -> {:ok, nil} end, "invalid_scorer_reply"}
         ] do
       {:ok, r} =
@@ -526,6 +528,7 @@ defmodule PremeAgents.DecisionClientTest do
              end)
 
       assert r.result.seat_stats["seat1"].api_errors > 0
+      assert r.result.seat_stats["seat1"].fallbacks > 0
     end
   end
 
@@ -565,5 +568,412 @@ defmodule PremeAgents.DecisionClientTest do
         DecisionClient.choose_action(sample_proj(), [:pass_priority, {:play_land, 11}], [], ctx)
       )
     end
+  end
+
+  defp multi_q_ctx(bad_indices) do
+    counter = :atomics.new(1, [])
+
+    scorer = fn req ->
+      idx = :atomics.add_get(counter, 1, 1) - 1
+
+      answers =
+        Map.new(req.questions, fn {k, q} ->
+          ans =
+            if idx in bad_indices do
+              nil
+            else
+              case q["type"] do
+                "choice" ->
+                  ks = Map.keys(q["criteria"]) |> Enum.sort()
+                  n = length(ks)
+                  probs = Map.new(ks, &{&1, Float.round(1.0 / n, 4)})
+                  %{"choice" => hd(ks), "probabilities" => probs}
+
+                "noul" ->
+                  %{"noul" => 0.9}
+
+                "score" ->
+                  %{"score" => 2}
+              end
+            end
+
+          {k, ans}
+        end)
+
+      {:ok, answers}
+    end
+
+    DecisionClient.new_ctx(backend: :local, local_scorer: scorer)
+  end
+
+  defp multi_q_proj do
+    bf = fn attrs ->
+      Map.merge(
+        %{
+          zone: :battlefield,
+          controller_id: "seat1",
+          owner_id: "seat1",
+          types: [:creature],
+          supertypes: [],
+          subtypes: [],
+          keywords: [],
+          abilities: [],
+          power: 4,
+          toughness: 4,
+          tapped?: false,
+          summoning_sick?: false,
+          damage_marked: 0,
+          counters: %{},
+          attached_to: nil,
+          mana_cost: nil,
+          colors: []
+        },
+        attrs
+      )
+    end
+
+    objs = [
+      bf.(%{object_id: 1, name: "A1"}),
+      bf.(%{object_id: 2, name: "A2"}),
+      bf.(%{
+        object_id: 3,
+        name: "B3",
+        controller_id: "seat2",
+        owner_id: "seat2",
+        power: 2,
+        toughness: 2
+      }),
+      bf.(%{
+        object_id: 4,
+        name: "B4",
+        controller_id: "seat2",
+        owner_id: "seat2",
+        power: 2,
+        toughness: 2
+      }),
+      bf.(%{
+        object_id: 5,
+        name: "B5",
+        controller_id: "seat2",
+        owner_id: "seat2",
+        power: 2,
+        toughness: 2
+      }),
+      bf.(%{
+        object_id: 6,
+        name: "B6",
+        controller_id: "seat2",
+        owner_id: "seat2",
+        power: 2,
+        toughness: 2
+      }),
+      bf.(%{
+        object_id: 7,
+        name: "Forest",
+        types: [:land],
+        subtypes: ["Forest"],
+        power: nil,
+        toughness: nil
+      }),
+      bf.(%{
+        object_id: 8,
+        name: "Mountain",
+        types: [:land],
+        subtypes: ["Mountain"],
+        power: nil,
+        toughness: nil
+      })
+    ]
+
+    %{sample_proj() | phase: :combat, step: :combat_damage, battlefield: objs}
+  end
+
+  test "assign_combat_damage records every attacker's probabilities and flags earlier fallbacks" do
+    proj = multi_q_proj()
+
+    spec = fn bs ->
+      %{
+        power: 5,
+        blockers: bs,
+        trample?: false,
+        attack_target: nil,
+        lethal: Map.new(bs, &{&1, 2})
+      }
+    end
+
+    prompt = %{
+      id: 1,
+      kind: :assign_combat_damage,
+      message: "Assign combat damage",
+      options: %{attackers: %{1 => spec.([3, 4]), 2 => spec.([5, 6])}}
+    }
+
+    {_ans, trace, ctx} = DecisionClient.answer_prompt(proj, prompt, [], multi_q_ctx([]))
+    assert trace.fallback? == false
+    assert trace.fallback_reason == nil
+    assert ctx.stats.fallbacks == 0
+    assert length(trace.sub_decisions) == 2
+    assert length(trace.prompt_requests) == 2
+
+    for {sub, pr} <- Enum.zip(trace.sub_decisions, trace.prompt_requests) do
+      [{_qkey, q}] = Map.to_list(pr.questions)
+      assert sub.fallback? == false
+      assert length(sub.options) == map_size(q["criteria"])
+      assert Enum.sort(Map.keys(sub.choice_probabilities)) == Enum.sort(Map.keys(q["criteria"]))
+      assert Map.has_key?(sub.choice_probabilities, sub.chosen_key)
+    end
+
+    encoded = PremeAgents.Replay.Codec.encode_gzip!(trace)
+    assert {:ok, ^trace} = PremeAgents.Replay.Codec.decode_gzip(encoded)
+
+    {_ans0, trace0, ctx0} = DecisionClient.answer_prompt(proj, prompt, [], multi_q_ctx([0]))
+    assert trace0.fallback? == true
+    assert trace0.fallback_reason =~ "dmg_1"
+    assert ctx0.stats.fallbacks == 1
+    assert [sub_bad, sub_ok] = trace0.sub_decisions
+    assert sub_bad.fallback? == true
+    assert sub_ok.fallback? == false
+    assert length(sub_ok.options) == 2
+    assert length(trace0.prompt_requests) == 1
+
+    {_ans1, trace1, ctx1} = DecisionClient.answer_prompt(proj, prompt, [], multi_q_ctx([1]))
+    assert trace1.fallback? == true
+    assert trace1.fallback_reason =~ "dmg_2"
+    assert ctx1.stats.fallbacks == 1
+    assert [sub_ok2, sub_bad2] = trace1.sub_decisions
+    assert sub_ok2.fallback? == false
+    assert length(sub_ok2.options) == 2
+    assert sub_bad2.fallback? == true
+    assert length(trace1.prompt_requests) == 1
+  end
+
+  test "choose_keep_per_type records every type's probabilities and flags earlier fallbacks" do
+    proj = multi_q_proj()
+
+    prompt = %{
+      id: 1,
+      kind: :choose_keep_per_type,
+      message: "Cataclysm",
+      options: %{types: [:creature, :land], candidates_by_type: %{creature: [1, 2], land: [7, 8]}}
+    }
+
+    {_ans, trace, ctx} = DecisionClient.answer_prompt(proj, prompt, [], multi_q_ctx([]))
+    assert trace.fallback? == false
+    assert ctx.stats.fallbacks == 0
+    assert length(trace.sub_decisions) == 2
+    assert length(trace.prompt_requests) == 2
+
+    for sub <- trace.sub_decisions do
+      assert sub.fallback? == false
+      assert length(sub.options) == 2
+      assert map_size(sub.choice_probabilities) == 2
+    end
+
+    {_ans0, trace0, ctx0} = DecisionClient.answer_prompt(proj, prompt, [], multi_q_ctx([0]))
+    assert trace0.fallback? == true
+    assert trace0.fallback_reason =~ "keep_creature"
+    assert ctx0.stats.fallbacks == 1
+    assert [%{fallback?: true}, %{fallback?: false, options: [_, _]}] = trace0.sub_decisions
+
+    {_ans1, trace1, ctx1} = DecisionClient.answer_prompt(proj, prompt, [], multi_q_ctx([1]))
+    assert trace1.fallback? == true
+    assert trace1.fallback_reason =~ "keep_land"
+    assert ctx1.stats.fallbacks == 1
+    assert [%{fallback?: false, options: [_, _]}, %{fallback?: true}] = trace1.sub_decisions
+  end
+
+  test "optional discard and optional sacrifice record yes/no and pick traces including single-card hands" do
+    proj = multi_q_proj()
+    hand = proj.players["seat1"].hand
+    [one_card | _] = hand
+
+    od_one = %{
+      id: 1,
+      kind: :discard,
+      message: "Discard a card?",
+      options: %{
+        candidates: [one_card.object_id],
+        cards: [one_card],
+        hand: [one_card],
+        count: 1,
+        optional?: true
+      }
+    }
+
+    {ans_one, trace_one, ctx_one} =
+      DecisionClient.answer_prompt(proj, od_one, [], multi_q_ctx([]))
+
+    assert ans_one == [one_card.object_id]
+    assert trace_one != nil
+    assert trace_one.kind == :discard
+    assert trace_one.fallback? == false
+    assert ctx_one.stats.fallbacks == 0
+    assert length(trace_one.options) == 2
+    assert length(trace_one.prompt_requests) == 1
+
+    od_two = %{
+      id: 2,
+      kind: :discard,
+      message: "Discard a card?",
+      options: %{
+        candidates: Enum.map(hand, & &1.object_id),
+        cards: hand,
+        hand: hand,
+        count: 1,
+        optional?: true
+      }
+    }
+
+    {ans_two, trace_two, _} = DecisionClient.answer_prompt(proj, od_two, [], multi_q_ctx([]))
+    assert length(ans_two) == 1
+    assert trace_two.fallback? == false
+    assert length(trace_two.sub_decisions) == 2
+    assert length(trace_two.prompt_requests) == 2
+
+    {_ans_fail2, trace_fail2, ctx_fail2} =
+      DecisionClient.answer_prompt(proj, od_two, [], multi_q_ctx([1]))
+
+    assert trace_fail2.fallback? == true
+    assert trace_fail2.fallback_reason =~ "discard"
+    assert ctx_fail2.stats.fallbacks == 1
+    assert [%{fallback?: false, options: [_, _]}, %{fallback?: true}] = trace_fail2.sub_decisions
+    assert length(trace_fail2.prompt_requests) == 1
+
+    # Optional sacrifice/cost objects with 1 candidate and with 2 candidates (including earlier fallback)
+    opt_sac_one = %{
+      id: 3,
+      kind: :sacrifice_objects,
+      message: "Sacrifice a creature?",
+      options: %{candidates: [1], count: 1, optional?: true, cost_kind: :sacrifice}
+    }
+
+    {sac_ans1, sac_trace1, _} =
+      DecisionClient.answer_prompt(proj, opt_sac_one, [], multi_q_ctx([]))
+
+    assert sac_ans1 == [1]
+    assert sac_trace1 != nil
+    assert sac_trace1.fallback? == false
+    assert length(sac_trace1.options) == 2
+    assert length(sac_trace1.prompt_requests) == 1
+
+    opt_sac_two = %{
+      id: 4,
+      kind: :sacrifice_objects,
+      message: "Sacrifice a creature?",
+      options: %{candidates: [1, 2], count: 1, optional?: true, cost_kind: :sacrifice}
+    }
+
+    {_sac_ans2, sac_trace2, _} =
+      DecisionClient.answer_prompt(proj, opt_sac_two, [], multi_q_ctx([]))
+
+    assert sac_trace2.fallback? == false
+    assert length(sac_trace2.sub_decisions) == 2
+    assert length(sac_trace2.prompt_requests) == 2
+
+    # Heuristic returns a non-empty list for sacrifice_objects, so bad=[0] exercises step 1 fallback + step 2 model call.
+    {_sac_ans_bad0, sac_trace_bad0, sac_ctx_bad0} =
+      DecisionClient.answer_prompt(proj, opt_sac_two, [], multi_q_ctx([0]))
+
+    assert sac_trace_bad0.fallback? == true
+    assert sac_trace_bad0.fallback_reason =~ "opt_sac"
+    assert sac_ctx_bad0.stats.fallbacks == 1
+  end
+
+  test "a failed second order-reversal debias call falls back and records the error" do
+    for second_reply <- [
+          {:ok, {401, [], ~s({"error":"second call failed"})}},
+          {:ok, {200, [], JSON.encode!(%{"answers" => %{"action" => nil}})}}
+        ] do
+      counter = :atomics.new(1, [])
+
+      http_fun = fn _endpoint, _headers, body ->
+        call_n = :atomics.add_get(counter, 1, 1)
+
+        if call_n == 1 do
+          criteria = JSON.decode!(body)["questions"]["action"]["criteria"]
+          [k1, k2] = Map.keys(criteria) |> Enum.sort()
+
+          resp =
+            JSON.encode!(%{
+              "answers" => %{
+                "action" => %{"choice" => k1, "probabilities" => %{k1 => 0.52, k2 => 0.48}}
+              }
+            })
+
+          {:ok, {200, [], resp}}
+        else
+          second_reply
+        end
+      end
+
+      ctx =
+        DecisionClient.new_ctx(
+          backend: :jev,
+          api_key: "stub",
+          http_fun: http_fun,
+          debias_margin: 0.20
+        )
+
+      {action, trace, next_ctx} =
+        DecisionClient.choose_action(sample_proj(), [:pass_priority, {:play_land, 11}], [], ctx)
+
+      assert :atomics.get(counter, 1) == 2
+      assert action in [:pass_priority, {:play_land, 11}]
+      assert trace.fallback? == true
+      assert trace.fallback_reason != nil
+      assert next_ctx.stats.api_errors == 1
+      assert next_ctx.stats.fallbacks == 1
+    end
+  end
+
+  test "choose_targets offers both identical creatures when one is targeted on the stack" do
+    proj = sample_proj()
+    [_, creature] = proj.battlefield
+    g1 = %{creature | object_id: 21, name: "Goblin", power: 2, toughness: 2, keywords: []}
+    g2 = %{g1 | object_id: 22}
+
+    shock = %{
+      object_id: 50,
+      name: "Shock",
+      zone: :stack,
+      controller_id: "seat2",
+      stack_info: %{
+        kind: :spell,
+        targets: [%{kind: :object, object_id: 22, name: "Goblin", hidden?: false}]
+      }
+    }
+
+    proj_stack = %{proj | battlefield: [g1, g2], stack: [shock]}
+
+    prompt = %{
+      id: 1,
+      kind: :choose_targets,
+      message: "Choose target creature for Giant Growth",
+      options: %{
+        legal_targets: [{:object, 21}, {:object, 22}],
+        min_targets: 1,
+        max_targets: 1,
+        description: "Target creature gets +3/+3 until end of turn."
+      }
+    }
+
+    test_pid = self()
+
+    scorer = fn req ->
+      send(test_pid, {:target_req, req})
+      %{"target" => %{"criteria" => crit}} = req.questions
+      {pick_key, _} = Enum.find(crit, fn {_k, desc} -> desc =~ "#22" end)
+      {:ok, %{"target" => %{"choice" => pick_key, "probabilities" => one_hot(crit, pick_key)}}}
+    end
+
+    ctx = DecisionClient.new_ctx(backend: :local, local_scorer: scorer)
+    {ans, trace, _ctx} = DecisionClient.answer_prompt(proj_stack, prompt, [], ctx)
+
+    assert ans == [{:object, 22}]
+    assert trace != nil
+    assert trace.fallback? == false
+    assert length(trace.options) == 2
+    assert_received {:target_req, req}
+    assert map_size(req.questions["target"]["criteria"]) == 2
   end
 end

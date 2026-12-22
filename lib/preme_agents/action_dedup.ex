@@ -329,8 +329,8 @@ defmodule PremeAgents.ActionDedup do
   def object_equivalence_key(nil, oid, _attached_map), do: {:unknown, oid}
 
   def object_equivalence_key(obj, oid, context) when is_map(obj) do
-    # Keep individual combatants addressable, even if a blocker has left play.
-    if Map.has_key?(context, {:combat, oid}) or is_nil(obj[:name]) do
+    # Keep individual combatants and stack-targeted objects addressable.
+    if Map.has_key?(context, {:individual, oid}) or is_nil(obj[:name]) do
       {:individual, oid}
     else
       {Map.drop(obj, [:object_id]), Map.get(context, oid, [])}
@@ -342,12 +342,48 @@ defmodule PremeAgents.ActionDedup do
     attackers = combat[:attackers] || []
     blockers = combat[:blockers] || []
 
-    ids =
-      Enum.flat_map(attackers, fn a -> [a.attacker_id | a[:blocked_by] || a[:blockers] || []] end)
+    combat_ids =
+      Enum.flat_map(attackers, fn a -> [a.attacker_id | a[:blocked_by] || a[:blockers] || []] end) ++
+        Enum.map(blockers, & &1.blocker_id)
 
-    combatants = ids ++ Enum.map(blockers, & &1.blocker_id)
-    Enum.reduce(combatants, attachments_by_host(proj), &Map.put(&2, {:combat, &1}, true))
+    targeted_ids = stack_targeted_object_ids(proj)
+
+    (combat_ids ++ targeted_ids)
+    |> Enum.reduce(attachments_by_host(proj), &Map.put(&2, {:individual, &1}, true))
   end
+
+  defp stack_targeted_object_ids(proj) do
+    proj
+    |> Map.get(:stack, [])
+    |> Enum.flat_map(&extract_stack_item_target_ids/1)
+  end
+
+  defp extract_stack_item_target_ids(item) when is_map(item) do
+    info =
+      case Map.get(item, :stack_info) do
+        map when is_map(map) -> map
+        _ -> %{}
+      end
+
+    slot_targets =
+      case Map.get(info, :targets_by_slot) do
+        map when is_map(map) -> map |> Map.values() |> List.flatten()
+        _ -> []
+      end
+
+    targets =
+      List.wrap(Map.get(info, :targets, [])) ++
+        List.wrap(Map.get(item, :targets, [])) ++
+        slot_targets
+
+    Enum.flat_map(targets, fn
+      %{object_id: oid} when is_integer(oid) -> [oid]
+      {:object, oid} when is_integer(oid) -> [oid]
+      _ -> []
+    end)
+  end
+
+  defp extract_stack_item_target_ids(_), do: []
 
   defp legal_action_key(:pass_priority, _by_id, _att), do: :pass_priority
 
