@@ -156,6 +156,254 @@ defmodule PremeAgents.RecordingTruthTest do
     assert max_plays_in_view > 10
   end
 
+  @tag :tmp_dir
+  test "recorder expands recent history past 14 and 40 plays for both prompts and priority, then marks plays seen",
+       %{tmp_dir: dir} do
+    alias Preme.{CardDefinition, CardStore}
+    alias Preme.Deck.Pool
+    alias PremeAgents.Decks.Deck
+
+    land = %CardDefinition{
+      oracle_id: "burst-land",
+      name: "Plain Field",
+      layout: "normal",
+      types: [:land],
+      supertypes: [:basic],
+      subtypes: ["Plains"],
+      supported?: true
+    }
+
+    {:ok, zero_cost} = Preme.ManaCost.parse("{0}")
+
+    gain_ab = %{
+      id: {:line, 1},
+      line: 1,
+      kind: :activated,
+      text: "{0}: You gain 1 life.",
+      cost: [{:mana, zero_cost}],
+      effect: {:change_life, :gain, :controller, 1}
+    }
+
+    haste_ab = %{id: {:line, 2}, line: 2, kind: :keyword, keywords: [:haste]}
+
+    # 15 distinct 0-mana haste 1/1 creatures with "{0}: You gain 1 life." so seat2 always opens with one.
+    engines =
+      for i <- 1..15 do
+        %CardDefinition{
+          oracle_id: "burst-engine-#{i}",
+          name: "Life Engine #{i}",
+          layout: "normal",
+          types: [:creature],
+          mana_value: 0,
+          mana_cost: zero_cost,
+          power: 1,
+          toughness: 1,
+          abilities: [gain_ab, haste_ab],
+          supported?: true
+        }
+      end
+
+    # 0-mana 0/4 Walls for seat1 so seat1 gets a :declare_blockers prompt on turn 2, plus 7-mana blanks.
+    walls =
+      for i <- 1..10 do
+        %CardDefinition{
+          oracle_id: "burst-wall-#{i}",
+          name: "Guard Wall #{i}",
+          layout: "normal",
+          types: [:creature],
+          mana_value: 0,
+          mana_cost: zero_cost,
+          power: 0,
+          toughness: 4,
+          supported?: true
+        }
+      end
+
+    store = CardStore.new([land | engines ++ walls])
+    pool = Pool.from_supported(store)
+
+    seat1_deck = %Deck{
+      id: "seat1-walls",
+      name: "Walls",
+      by: "Test",
+      credit: "Test",
+      category: :custom,
+      cards: [%{card: land.name, count: 20}] ++ Enum.map(walls, &%{card: &1.name, count: 4}),
+      total_cards: 60
+    }
+
+    seat2_deck = %Deck{
+      id: "seat2-engines",
+      name: "Engines",
+      by: "Test",
+      credit: "Test",
+      category: :custom,
+      cards: Enum.map(engines, &%{card: &1.name, count: 4}),
+      total_cards: 60
+    }
+
+    pick_matching = fn criteria, pred ->
+      {k, _} = Enum.find(criteria, fn {_k, desc} -> pred.(desc) end) || hd(Map.to_list(criteria))
+      probs = Map.new(criteria, fn {kk, _} -> {kk, if(kk == k, do: 1.0, else: 0.0)} end)
+      %{"choice" => k, "probabilities" => probs}
+    end
+
+    seat1_scorer = fn req ->
+      answers =
+        Map.new(req.questions, fn {qkey, q} ->
+          ans =
+            case {q["type"], req.kind} do
+              {"noul", :mulligan} ->
+                %{"noul" => 0.99}
+
+              {"choice", :play_draw} ->
+                pick_matching.(q["criteria"], &String.contains?(&1, "Play first"))
+
+              {"choice", :blockers} ->
+                pick_matching.(q["criteria"], &String.starts_with?(&1, "Do not block"))
+
+              {"choice", :priority} ->
+                turn = req.proj.turn_number
+                has_wall? = Enum.any?(req.proj.battlefield, &(&1.controller_id == "seat1"))
+
+                cond do
+                  turn == 1 and not has_wall? and
+                      Enum.any?(q["criteria"], fn {_, d} -> String.contains?(d, "Guard Wall") end) ->
+                    pick_matching.(q["criteria"], &String.contains?(&1, "Guard Wall"))
+
+                  turn >= 3 and
+                      Enum.any?(q["criteria"], fn {_, d} -> String.contains?(d, "Play") end) ->
+                    pick_matching.(q["criteria"], &String.contains?(&1, "Play"))
+
+                  true ->
+                    pick_matching.(q["criteria"], &String.contains?(&1, "Pass priority"))
+                end
+
+              {"choice", _} ->
+                pick_matching.(q["criteria"], fn _ -> true end)
+
+              {"noul", _} ->
+                %{"noul" => 0.1}
+
+              {"score", _} ->
+                %{"score" => 2}
+            end
+
+          {qkey, ans}
+        end)
+
+      {:ok, answers}
+    end
+
+    seat2_scorer = fn req ->
+      answers =
+        Map.new(req.questions, fn {qkey, q} ->
+          ans =
+            case {q["type"], req.kind} do
+              {"noul", :mulligan} ->
+                %{"noul" => 0.99}
+
+              {"choice", :play_draw} ->
+                pick_matching.(q["criteria"], &String.contains?(&1, "Draw first"))
+
+              {"choice", :attackers} ->
+                if req.proj.turn_number == 2 do
+                  pick_matching.(q["criteria"], &String.starts_with?(&1, "Attack"))
+                else
+                  pick_matching.(q["criteria"], &String.starts_with?(&1, "Do not attack"))
+                end
+
+              {"choice", :priority} ->
+                life = get_in(req.proj, [:players, "seat2", :life]) || 20
+                turn = req.proj.turn_number
+                has_engine? = Enum.any?(req.proj.battlefield, &(&1.controller_id == "seat2"))
+                stack_empty? = req.proj.stack == []
+
+                cond do
+                  turn == 2 and not has_engine? ->
+                    pick_matching.(q["criteria"], &String.contains?(&1, "Life Engine"))
+
+                  turn == 2 and stack_empty? and life < 45 and
+                      Enum.any?(q["criteria"], fn {_, d} -> String.contains?(d, "Activate") end) ->
+                    pick_matching.(q["criteria"], &String.contains?(&1, "Activate"))
+
+                  turn == 4 and stack_empty? and life < 70 and
+                      Enum.any?(q["criteria"], fn {_, d} -> String.contains?(d, "Activate") end) ->
+                    pick_matching.(q["criteria"], &String.contains?(&1, "Activate"))
+
+                  true ->
+                    pick_matching.(q["criteria"], &String.contains?(&1, "Pass priority"))
+                end
+
+              {"choice", _} ->
+                pick_matching.(q["criteria"], fn _ -> true end)
+
+              {"noul", _} ->
+                %{"noul" => 0.1}
+
+              {"score", _} ->
+                %{"score" => 2}
+            end
+
+          {qkey, ans}
+        end)
+
+      {:ok, answers}
+    end
+
+    {:ok, recording, diag} =
+      PremeAgents.record_with_diagnostics(seat1_deck, seat2_deck,
+        seed: 1,
+        max_turns: 5,
+        card_store: store,
+        pool: pool,
+        seat1_backend: :local,
+        seat2_backend: :local,
+        seat1_client_opts: [local_scorer: seat1_scorer],
+        seat2_client_opts: [local_scorer: seat2_scorer]
+      )
+
+    path = Path.join(dir, "burst.json.gz")
+    {:ok, _} = Replay.save!(recording, path)
+    {:ok, r} = Replay.load(path)
+    assert r.result.seat_stats["seat1"].fallbacks == 0
+    assert r.result.seat_stats["seat2"].fallbacks == 0
+    assert diag.status == :turn_limit
+
+    seat1_decisions =
+      for beat <- r.beats,
+          d = beat.decision,
+          d != nil and d.player_id == "seat1" and d.prompt_requests != [] do
+        entries = extract_recent_play_entries(hd(d.prompt_requests).observation)
+        {d.turn, d.kind, entries}
+      end
+
+    # Prompt decision on T2 saw the entire 50-play burst (>40 plays, past both 14 and 40 limits).
+    {2, :blockers, prompt_entries} =
+      Enum.find(seat1_decisions, &match?({2, :blockers, _}, &1))
+
+    assert length(prompt_entries) > 45
+    assert {2, "seat2 gained 1 life (now 21)"} in prompt_entries
+    assert {2, "seat2 gained 1 life (now 45)"} in prompt_entries
+    assert {2, "seat2 attacked (1)"} in prompt_entries
+
+    # After the T2 prompt marked plays seen, T3's first priority decision shrinks back to <= 14 plays.
+    {3, :priority, t3_entries} =
+      Enum.find(seat1_decisions, &match?({3, :priority, _}, &1))
+
+    assert length(t3_entries) <= 14
+
+    # Priority decision on T5 saw the entire T4 50-play burst (>40 plays).
+    t5_priorities = Enum.filter(seat1_decisions, &match?({5, :priority, _}, &1))
+    assert [{5, :priority, t5_first}, {5, :priority, t5_second} | _] = t5_priorities
+    assert length(t5_first) > 45
+    assert {4, "seat2 gained 1 life (now 46)"} in t5_first
+    assert {4, "seat2 gained 1 life (now 70)"} in t5_first
+
+    # After T5's first priority decision marked plays seen, the next decision shrinks back to <= 14 plays.
+    assert length(t5_second) <= 14
+  end
+
   # Set all three paths to repeat the real-card gate with a local card store.
   if System.get_env("D1_CARD_ROOT") do
     @tag timeout: :infinity, tmp_dir: true
@@ -231,8 +479,8 @@ defmodule PremeAgents.RecordingTruthTest do
 
     {:awaiting_input, _, _, initial, _} = Engine.new_game(spec)
 
-    {step_records, final} =
-      Enum.map_reduce(successful, initial, fn att, gs ->
+    {step_records, {final, _turn}} =
+      Enum.map_reduce(successful, {initial, initial.turn_number}, fn att, {gs, cur_turn} ->
         {:ok, next, raw} =
           Attempt.run(gs, att.player_id, att.action,
             card_store: store,
@@ -245,8 +493,11 @@ defmodule PremeAgents.RecordingTruthTest do
         check_types(p1)
         check_types(p2)
         tracked1 = for ev <- p1, ev.type in @tracked, do: {seq, ev}
-        tracked2 = for ev <- p2, ev.type in @tracked, do: {seq, ev}
-        {{seq, tracked1, tracked2}, next}
+        {expected1, next_turn1} = extract_expected_tracked_with_turns(p1, cur_turn)
+        {expected2, _next_turn2} = extract_expected_tracked_with_turns(p2, cur_turn)
+        plays1 = ModelContext.count_recent_plays(p1)
+        plays2 = ModelContext.count_recent_plays(p2)
+        {{seq, tracked1, expected1, expected2, plays1, plays2}, {next, next_turn1}}
       end)
 
     assert final.status == :finished
@@ -259,29 +510,54 @@ defmodule PremeAgents.RecordingTruthTest do
 
     assert logged == Enum.flat_map(step_records, &elem(&1, 1))
 
-    seat_tracked_by_seq = %{
-      "seat1" =>
-        Map.new(step_records, fn {seq, t1, _t2} -> {seq, Enum.map(t1, &elem(&1, 1))} end),
-      "seat2" => Map.new(step_records, fn {seq, _t1, t2} -> {seq, Enum.map(t2, &elem(&1, 1))} end)
+    seat_steps_by_seq = %{
+      "seat1" => Map.new(step_records, fn {seq, _, exp1, _, n1, _} -> {seq, {exp1, n1}} end),
+      "seat2" => Map.new(step_records, fn {seq, _, _, exp2, _, n2} -> {seq, {exp2, n2}} end)
     }
 
-    assert_every_new_tracked_event_seen(r.beats, seat_tracked_by_seq)
+    assert_every_new_tracked_event_seen(r.beats, seat_steps_by_seq)
     r
   end
 
-  defp assert_every_new_tracked_event_seen(beats, seat_tracked_by_seq) do
-    Enum.reduce(beats, %{"seat1" => [], "seat2" => []}, fn beat, pending ->
+  defp extract_expected_tracked_with_turns(events, init_turn) do
+    {rev, last_turn} =
+      Enum.reduce(events, {[], init_turn}, fn
+        %{type: :turn_started, turn_number: t}, {acc, _cur} ->
+          {acc, t}
+
+        %{type: type} = ev, {acc, cur} when type in @tracked ->
+          case expected_tracked_phrase(ev) do
+            nil -> {acc, cur}
+            phrase -> {[{cur, phrase} | acc], cur}
+          end
+
+        _ev, state ->
+          state
+      end)
+
+    {Enum.reverse(rev), last_turn}
+  end
+
+  defp assert_every_new_tracked_event_seen(beats, seat_steps_by_seq) do
+    init = %{"seat1" => {[], 0}, "seat2" => {[], 0}}
+
+    Enum.reduce(beats, init, fn beat, pending ->
       pending =
         case beat.decision do
           %{player_id: pid, prompt_requests: [%{observation: obs} | _]} ->
-            expected = Map.fetch!(pending, pid)
+            {expected, new_play_count} = Map.fetch!(pending, pid)
 
             if expected != [] do
-              recent_lines = extract_recent_play_entries(obs)
-              assert_submultiset(expected, recent_lines, pid, beat.index)
+              recent_entries = extract_recent_play_entries(obs)
+
+              assert length(recent_entries) >= new_play_count,
+                     "#{pid} at beat #{beat.index} only saw #{length(recent_entries)} plays, expected at least #{new_play_count}"
+
+              new_slice = Enum.take(recent_entries, -new_play_count)
+              assert_ordered_subsequence(expected, new_slice, pid, beat.index)
             end
 
-            Map.put(pending, pid, [])
+            Map.put(pending, pid, {[], 0})
 
           _ ->
             pending
@@ -290,13 +566,13 @@ defmodule PremeAgents.RecordingTruthTest do
       beat_seqs = beat.event_log |> Enum.map(& &1.seq) |> Enum.uniq()
 
       Enum.reduce(["seat1", "seat2"], pending, fn pid, acc ->
-        new_phrases =
-          beat_seqs
-          |> Enum.flat_map(&Map.get(seat_tracked_by_seq[pid], &1, []))
-          |> Enum.map(&expected_tracked_phrase/1)
-          |> Enum.reject(&is_nil/1)
+        {new_phrases, new_count} =
+          Enum.reduce(beat_seqs, {[], 0}, fn seq, {phrases_acc, count_acc} ->
+            {seq_phrases, seq_count} = Map.get(seat_steps_by_seq[pid], seq, {[], 0})
+            {phrases_acc ++ seq_phrases, count_acc + seq_count}
+          end)
 
-        Map.update!(acc, pid, &(&1 ++ new_phrases))
+        Map.update!(acc, pid, fn {exp, cnt} -> {exp ++ new_phrases, cnt + new_count} end)
       end)
     end)
   end
@@ -308,29 +584,46 @@ defmodule PremeAgents.RecordingTruthTest do
         |> String.split("\n\n", parts: 2)
         |> hd()
         |> String.split("\n", trim: true)
-        |> Enum.flat_map(fn line ->
-          line
-          |> String.trim()
-          |> String.replace(~r/^T\d+:\s*/, "")
-          |> String.split("; ")
-        end)
+        |> Enum.flat_map(&parse_recent_play_line/1)
 
       _ ->
         []
     end
   end
 
-  defp assert_submultiset(expected, actual, pid, beat_index) do
-    exp_counts = Enum.frequencies(expected)
-    act_counts = Enum.frequencies(actual)
+  defp parse_recent_play_line(line) do
+    trimmed = String.trim(line)
 
-    for {phrase, needed} <- exp_counts do
-      seen = Map.get(act_counts, phrase, 0)
+    cond do
+      String.starts_with?(trimmed, "(+") ->
+        []
 
-      assert seen >= needed,
-             "#{pid} at beat #{beat_index} missed #{needed - seen}x #{inspect(phrase)} in RECENT PLAYS: #{inspect(actual)}"
+      match = Regex.run(~r/^T(\d+):\s*(.+)$/, trimmed) ->
+        [_, turn_str, body] = match
+        turn = String.to_integer(turn_str)
+        body |> String.split("; ") |> Enum.map(&{turn, &1})
+
+      true ->
+        trimmed |> String.split("; ") |> Enum.map(&{nil, &1})
     end
   end
+
+  defp assert_ordered_subsequence(expected, actual, pid, beat_index) do
+    case match_subsequence(expected, actual) do
+      :ok ->
+        :ok
+
+      {:missing, remaining} ->
+        flunk(
+          "#{pid} at beat #{beat_index} missed/reordered #{inspect(remaining)} in new RECENT PLAYS slice: #{inspect(actual)}"
+        )
+    end
+  end
+
+  defp match_subsequence([], _actual), do: :ok
+  defp match_subsequence(remaining, []), do: {:missing, remaining}
+  defp match_subsequence([h | t], [h | rest]), do: match_subsequence(t, rest)
+  defp match_subsequence(expected, [_ | rest]), do: match_subsequence(expected, rest)
 
   defp expected_tracked_phrase(%{
          type: :declare_attackers,
@@ -343,8 +636,21 @@ defmodule PremeAgents.RecordingTruthTest do
          type: :declare_blockers,
          player_id: pid,
          blockers: [_ | _] = blks
-       }),
-       do: "#{pid} blocked (#{length(Enum.uniq_by(blks, & &1.blocker))})"
+       }) do
+    distinct =
+      blks
+      |> Enum.with_index()
+      |> Enum.uniq_by(fn {entry, idx} ->
+        case Map.get(entry, :blocker) do
+          %{object_id: oid} when is_integer(oid) -> {:id, oid}
+          oid when is_integer(oid) -> {:id, oid}
+          _ -> {:anon, idx}
+        end
+      end)
+      |> length()
+
+    "#{pid} blocked (#{distinct})"
+  end
 
   defp expected_tracked_phrase(%{type: :deal_damage, amount: amt} = ev)
        when is_integer(amt) and amt > 0 do

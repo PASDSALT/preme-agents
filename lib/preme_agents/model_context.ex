@@ -1423,7 +1423,12 @@ defmodule PremeAgents.ModelContext do
     if recent == [] do
       ""
     else
-      lines = recent |> Enum.chunk_by(&elem(&1, 0)) |> Enum.map(&format_turn_chunk/1)
+      omitted = max(min_plays - length(recent), 0)
+      omitted_lines = if omitted > 0, do: ["(+#{omitted} more earlier)"], else: []
+
+      lines =
+        omitted_lines ++ (recent |> Enum.chunk_by(&elem(&1, 0)) |> Enum.map(&format_turn_chunk/1))
+
       "RECENT PLAYS:\n" <> Enum.map_join(lines, "\n", &("  " <> &1))
     end
   end
@@ -1476,7 +1481,7 @@ defmodule PremeAgents.ModelContext do
 
   defp summarize_play(%{type: :declare_blockers, player_id: pid, blockers: blks})
        when is_list(blks) and blks != [] do
-    "#{pid} blocked (#{length(Enum.uniq_by(blks, & &1.blocker))})"
+    "#{pid} blocked (#{count_distinct_blockers(blks)})"
   end
 
   defp summarize_play(%{type: :deal_damage, amount: amt} = ev)
@@ -1500,6 +1505,19 @@ defmodule PremeAgents.ModelContext do
   end
 
   defp summarize_play(_), do: nil
+
+  defp count_distinct_blockers(blks) do
+    blks
+    |> Enum.with_index()
+    |> Enum.uniq_by(fn {entry, idx} ->
+      case Map.get(entry, :blocker) do
+        %{object_id: oid} when is_integer(oid) -> {:id, oid}
+        oid when is_integer(oid) -> {:id, oid}
+        _ -> {:anon, idx}
+      end
+    end)
+    |> length()
+  end
 
   defp summarize_zone_move(:battlefield, {:graveyard, pid}, name) when is_binary(name),
     do: "#{pid}'s #{name} died"

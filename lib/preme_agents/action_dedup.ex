@@ -346,19 +346,43 @@ defmodule PremeAgents.ActionDedup do
       Enum.flat_map(attackers, fn a -> [a.attacker_id | a[:blocked_by] || a[:blockers] || []] end) ++
         Enum.map(blockers, & &1.blocker_id)
 
-    targeted_ids = stack_targeted_object_ids(proj)
+    stack_ids = stack_referenced_object_ids(proj)
+    individual_ids = propagate_attached_hosts(MapSet.new(combat_ids ++ stack_ids), proj)
 
-    (combat_ids ++ targeted_ids)
-    |> Enum.reduce(attachments_by_host(proj), &Map.put(&2, {:individual, &1}, true))
+    Enum.reduce(individual_ids, attachments_by_host(proj), &Map.put(&2, {:individual, &1}, true))
   end
 
-  defp stack_targeted_object_ids(proj) do
+  defp propagate_attached_hosts(id_set, proj) do
+    bf = Map.get(proj, :battlefield, [])
+    do_propagate_attached_hosts(id_set, bf)
+  end
+
+  defp do_propagate_attached_hosts(id_set, bf) do
+    next_set =
+      Enum.reduce(bf, id_set, fn obj, acc ->
+        case {Map.get(obj, :object_id), Map.get(obj, :attached_to)} do
+          {oid, host_id} when is_integer(oid) and is_integer(host_id) ->
+            if MapSet.member?(acc, oid), do: MapSet.put(acc, host_id), else: acc
+
+          _ ->
+            acc
+        end
+      end)
+
+    if MapSet.size(next_set) == MapSet.size(id_set) do
+      next_set
+    else
+      do_propagate_attached_hosts(next_set, bf)
+    end
+  end
+
+  defp stack_referenced_object_ids(proj) do
     proj
     |> Map.get(:stack, [])
-    |> Enum.flat_map(&extract_stack_item_target_ids/1)
+    |> Enum.flat_map(&extract_stack_item_object_ids/1)
   end
 
-  defp extract_stack_item_target_ids(item) when is_map(item) do
+  defp extract_stack_item_object_ids(item) when is_map(item) do
     info =
       case Map.get(item, :stack_info) do
         map when is_map(map) -> map
@@ -376,14 +400,25 @@ defmodule PremeAgents.ActionDedup do
         List.wrap(Map.get(item, :targets, [])) ++
         slot_targets
 
-    Enum.flat_map(targets, fn
-      %{object_id: oid} when is_integer(oid) -> [oid]
-      {:object, oid} when is_integer(oid) -> [oid]
-      _ -> []
-    end)
+    target_ids =
+      Enum.flat_map(targets, fn
+        %{object_id: oid} when is_integer(oid) -> [oid]
+        {:object, oid} when is_integer(oid) -> [oid]
+        _ -> []
+      end)
+
+    source_ids =
+      case Map.get(info, :source) do
+        %{object_id: oid} when is_integer(oid) -> [oid]
+        {:object, oid} when is_integer(oid) -> [oid]
+        oid when is_integer(oid) -> [oid]
+        _ -> []
+      end
+
+    target_ids ++ source_ids
   end
 
-  defp extract_stack_item_target_ids(_), do: []
+  defp extract_stack_item_object_ids(_), do: []
 
   defp legal_action_key(:pass_priority, _by_id, _att), do: :pass_priority
 

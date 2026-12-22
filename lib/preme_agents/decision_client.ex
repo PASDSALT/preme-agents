@@ -22,6 +22,7 @@ defmodule PremeAgents.DecisionClient do
   @default_gemini_model "gemini-decision-2"
   @default_jev_model "jev-latest"
   @max_choice_options 255
+  @max_scorer_reason_len 120
   @library_relevant_prompts [
     :mulligan,
     :mulligan_bottom,
@@ -61,6 +62,7 @@ defmodule PremeAgents.DecisionClient do
         }
 
   @type sub_decision :: %{
+          optional(:question_key) => String.t(),
           optional(:choice_probabilities) => %{String.t() => float() | nil},
           optional(:chosen_key) => String.t(),
           optional(:fallback?) => boolean(),
@@ -80,6 +82,7 @@ defmodule PremeAgents.DecisionClient do
         }
 
   @type decision_trace :: %{
+          optional(:question_key) => String.t(),
           optional(:choice_probabilities) => %{String.t() => float() | nil},
           optional(:chosen_key) => String.t(),
           optional(:summoning_sick_ids) => [integer()],
@@ -3831,7 +3834,9 @@ defmodule PremeAgents.DecisionClient do
                   [sub | subs_rev], merge_call_meta(meta_acc, call_meta), c2}}
 
               {:error, reason, c2} ->
-                {:halt, {:error, reason, c2}}
+                {:halt,
+                 {:error, reason, "Pick ##{step_idx} of #{count}", "#{spec.qkey}_#{step_idx}",
+                  subs_rev, meta_acc, c2}}
             end
         end
       end)
@@ -3846,9 +3851,23 @@ defmodule PremeAgents.DecisionClient do
 
         {chosen_ids, trace, c2}
 
-      {:error, reason, c2} ->
+      {:error, reason, failed_subject, failed_qkey, subs_rev, call_meta, c2} ->
         {ans, c3} = fallback.(c2)
-        {ans, build_fallback_trace(proj, c3, spec.kind, spec.question, inspect(reason)), c3}
+
+        trace =
+          build_sequential_fallback_trace(
+            proj,
+            c3,
+            spec.kind,
+            spec.question,
+            failed_subject,
+            failed_qkey,
+            subs_rev,
+            call_meta,
+            reason
+          )
+
+        {ans, trace, c3}
     end
   end
 
@@ -4884,7 +4903,9 @@ defmodule PremeAgents.DecisionClient do
                   [sub | subs_rev], merge_call_meta(meta_acc, call_meta), c2}}
 
               {:error, reason, c2} ->
-                {:halt, {:error, reason, c2}}
+                {:halt,
+                 {:error, reason, "Target ##{step_idx} of #{count}", "tgt_#{step_idx}", subs_rev,
+                  meta_acc, c2}}
             end
         end
       end)
@@ -4907,9 +4928,23 @@ defmodule PremeAgents.DecisionClient do
 
         {chosen_tgts, trace, c2}
 
-      {:error, reason, c2} ->
+      {:error, reason, failed_subject, failed_qkey, subs_rev, call_meta, c2} ->
         {ans, c3} = fallback.(c2)
-        {ans, build_fallback_trace(proj, c3, :targets, "Choose targets", inspect(reason)), c3}
+
+        trace =
+          build_sequential_fallback_trace(
+            proj,
+            c3,
+            :targets,
+            "Choose targets",
+            failed_subject,
+            failed_qkey,
+            subs_rev,
+            call_meta,
+            reason
+          )
+
+        {ans, trace, c3}
     end
   end
 
@@ -4955,7 +4990,7 @@ defmodule PremeAgents.DecisionClient do
     result =
       Enum.reduce_while(
         ordered_ids,
-        {:ok, %{}, [], [], %{latency_ms: 0, input_tokens: 0}, ctx},
+        {:ok, %{}, [], [], %{latency_ms: 0, input_tokens: 0, prompt_requests: []}, ctx},
         &step_sequential_attacker(&1, &2, proj, base_input, valid_targets, by_id)
       )
 
@@ -4969,11 +5004,23 @@ defmodule PremeAgents.DecisionClient do
 
         {assignments, trace, c2}
 
-      {:error, reason, c2} ->
+      {:error, reason, failed_subject, failed_qkey, subs_rev, call_meta, c2} ->
         {ans, c3} = fallback.(c2)
 
-        {ans, build_fallback_trace(proj, c3, :attackers, "Declare attackers", inspect(reason)),
-         c3}
+        trace =
+          build_sequential_fallback_trace(
+            proj,
+            c3,
+            :attackers,
+            "Declare attackers",
+            failed_subject,
+            failed_qkey,
+            subs_rev,
+            call_meta,
+            reason
+          )
+
+        {ans, trace, c3}
     end
   end
 
@@ -4997,7 +5044,8 @@ defmodule PremeAgents.DecisionClient do
           c2}}
 
       {:error, reason, c2} ->
-        {:halt, {:error, reason, c2}}
+        subject = pretty_obj_name(Map.get(by_id, aid), aid)
+        {:halt, {:error, reason, subject, "atk_#{aid}", subs_rev, meta_acc, c2}}
     end
   end
 
@@ -5074,7 +5122,7 @@ defmodule PremeAgents.DecisionClient do
     result =
       Enum.reduce_while(
         offer.candidates,
-        {:ok, %{}, [], [], %{latency_ms: 0, input_tokens: 0}, ctx},
+        {:ok, %{}, [], [], %{latency_ms: 0, input_tokens: 0, prompt_requests: []}, ctx},
         &step_sequential_blocker(&1, &2, base_input, by_id, offer)
       )
 
@@ -5089,9 +5137,23 @@ defmodule PremeAgents.DecisionClient do
 
         {assignments, trace, c2}
 
-      {:error, reason, c2} ->
+      {:error, reason, failed_subject, failed_qkey, subs_rev, call_meta, c2} ->
         {ans, c3} = fallback.(c2)
-        {ans, build_fallback_trace(proj, c3, :blockers, "Declare blockers", inspect(reason)), c3}
+
+        trace =
+          build_sequential_fallback_trace(
+            proj,
+            c3,
+            :blockers,
+            "Declare blockers",
+            failed_subject,
+            failed_qkey,
+            subs_rev,
+            call_meta,
+            reason
+          )
+
+        {ans, trace, c3}
     end
   end
 
@@ -5115,7 +5177,8 @@ defmodule PremeAgents.DecisionClient do
           c2}}
 
       {:error, reason, c2} ->
-        {:halt, {:error, reason, c2}}
+        subject = pretty_obj_name(Map.get(by_id, bid), bid)
+        {:halt, {:error, reason, subject, "blk_#{bid}", subs_rev, meta_acc, c2}}
     end
   end
 
@@ -5193,11 +5256,14 @@ defmodule PremeAgents.DecisionClient do
 
         sub = %{
           subject: subject,
+          question_key: qkey,
           chosen_label: (chosen_entry && chosen_entry.label) || default_label,
           top_prob: chosen_entry && chosen_entry.prob,
           choice_probabilities: Map.take(probs, Map.keys(criteria)),
           chosen_key: chosen_key,
-          options: opt_entries
+          options: opt_entries,
+          fallback?: false,
+          fallback_reason: nil
         }
 
         tagged_meta =
@@ -5270,20 +5336,25 @@ defmodule PremeAgents.DecisionClient do
 
         trace =
           base_trace(proj, ctx, kind, headline, question, :yes_no, call_meta)
+          |> Map.put(:question_key, qkey)
           |> Map.put(:options, options)
 
         {yes?, trace, ctx}
 
       {:error, reason, ctx} ->
         {ans, ctx2} = fallback.(ctx)
-        {ans, build_fallback_trace(proj, ctx2, kind, question, inspect(reason)), ctx2}
+
+        {ans,
+         build_fallback_trace(proj, ctx2, kind, question, inspect(reason))
+         |> Map.put(:question_key, qkey), ctx2}
     end
   end
 
   defp ask_choice(_qspec, [{only, _, _}], ctx, _fallback), do: {only, nil, ctx}
 
-  defp ask_choice(%{proj: proj, kind: kind, question: question}, [], ctx, fallback) do
-    fallback_with_trace(proj, kind, question, ctx, fallback)
+  defp ask_choice(%{proj: proj, kind: kind, question: question} = qspec, [], ctx, fallback) do
+    {ans, trace, ctx2} = fallback_with_trace(proj, kind, question, ctx, fallback)
+    {ans, Map.put(trace, :question_key, qspec.qkey), ctx2}
   end
 
   defp ask_choice(
@@ -5325,7 +5396,10 @@ defmodule PremeAgents.DecisionClient do
         case result do
           {:error, reason, failed_ctx} ->
             {val, ctx2} = fallback.(failed_ctx)
-            {val, build_fallback_trace(proj, ctx2, kind, question, inspect(reason)), ctx2}
+
+            {val,
+             build_fallback_trace(proj, ctx2, kind, question, inspect(reason))
+             |> Map.put(:question_key, qspec.qkey), ctx2}
 
           {final_ans, final_meta, ctx} ->
             effective_ctx =
@@ -5344,7 +5418,10 @@ defmodule PremeAgents.DecisionClient do
 
       {:error, reason, ctx} ->
         {val, ctx2} = fallback.(ctx)
-        {val, build_fallback_trace(proj, ctx2, kind, question, inspect(reason)), ctx2}
+
+        {val,
+         build_fallback_trace(proj, ctx2, kind, question, inspect(reason))
+         |> Map.put(:question_key, qspec.qkey), ctx2}
     end
   end
 
@@ -5726,6 +5803,7 @@ defmodule PremeAgents.DecisionClient do
             :probability,
             call_meta
           )
+          |> Map.put(:question_key, qspec.qkey)
           # Keep the display shortlist separate from the full keyed distribution.
           # A human-readable option label is not a unique action identifier.
           |> Map.put(:choice_probabilities, Map.take(probs, Map.keys(by_key)))
@@ -5745,7 +5823,8 @@ defmodule PremeAgents.DecisionClient do
            qspec.kind,
            qspec.question,
            "unmatched choice key"
-         ), ctx2}
+         )
+         |> Map.put(:question_key, qspec.qkey), ctx2}
     end
   end
 
@@ -5912,9 +5991,10 @@ defmodule PremeAgents.DecisionClient do
     {yes_rev, no_rev, subs_rev} =
       Enum.reduce(cards, {[], [], []}, fn c, {y_acc, n_acc, s_acc} ->
         oid = card_id(c)
-        p = clamp_prob(get_in(answers, ["c_#{oid}", "noul"]))
+        qkey = "c_#{oid}"
+        p = clamp_prob(get_in(answers, [qkey, "noul"]))
         keep? = p >= 0.5
-        sub = build_partition_sub(pretty_card(c, proj), p, keep?, {yl, nl})
+        sub = build_partition_sub(pretty_card(c, proj), qkey, p, keep?, {yl, nl})
 
         if keep?,
           do: {[oid | y_acc], n_acc, [sub | s_acc]},
@@ -5927,17 +6007,20 @@ defmodule PremeAgents.DecisionClient do
     {%{yk => yes_list, nk => no_list}, headline, Enum.reverse(subs_rev)}
   end
 
-  defp build_partition_sub(name, p, keep?, {yes_lbl, no_lbl}) do
+  defp build_partition_sub(name, qkey, p, keep?, {yes_lbl, no_lbl}) do
     p_no = Float.round(1.0 - p, 4)
 
     %{
       subject: name,
+      question_key: qkey,
       chosen_label: if(keep?, do: yes_lbl, else: no_lbl),
       top_prob: if(keep?, do: p, else: p_no),
       options: [
         %{label: yes_lbl, prob: p, score: nil, chosen?: keep?},
         %{label: no_lbl, prob: p_no, score: nil, chosen?: not keep?}
-      ]
+      ],
+      fallback?: false,
+      fallback_reason: nil
     }
   end
 
@@ -6264,6 +6347,12 @@ defmodule PremeAgents.DecisionClient do
         }
 
         sub =
+          case Map.fetch(trace, :question_key) do
+            {:ok, qkey} when is_binary(qkey) -> Map.put(sub, :question_key, qkey)
+            _ -> sub
+          end
+
+        sub =
           case Map.fetch(trace, :choice_probabilities) do
             {:ok, probs} -> Map.put(sub, :choice_probabilities, probs)
             :error -> sub
@@ -6277,6 +6366,35 @@ defmodule PremeAgents.DecisionClient do
 
         [sub]
     end
+  end
+
+  defp build_sequential_fallback_trace(
+         proj,
+         ctx,
+         kind,
+         question,
+         failed_subject,
+         failed_qkey,
+         subs_rev,
+         call_meta,
+         reason
+       ) do
+    reason_str = inspect(reason)
+
+    failed_sub = %{
+      subject: failed_subject,
+      question_key: failed_qkey,
+      chosen_label: "Fallback to heuristic",
+      top_prob: nil,
+      options: [],
+      fallback?: true,
+      fallback_reason: reason_str
+    }
+
+    base_trace(proj, ctx, kind, "Fallback to heuristic", question, :heuristic, call_meta)
+    |> Map.put(:sub_decisions, Enum.reverse([failed_sub | subs_rev]))
+    |> Map.put(:fallback?, true)
+    |> Map.put(:fallback_reason, reason_str)
   end
 
   defp build_fallback_trace(proj, ctx, kind, question, reason) do
@@ -6433,14 +6551,47 @@ defmodule PremeAgents.DecisionClient do
   defp invoke_scorer(scorer, req) do
     case scorer.(req) do
       {:ok, answers} when is_map(answers) -> {:ok, answers}
-      {:error, reason} -> {:error, reason}
+      {:error, reason} -> {:error, shorten_scorer_error(reason)}
       _ -> {:error, :invalid_scorer_reply}
     end
   rescue
-    e -> {:error, {:scorer_exception, Exception.message(e)}}
+    e -> {:error, {:scorer_exception, truncate_reason(Exception.message(e))}}
   catch
-    :exit, reason -> {:error, {:scorer_exit, reason}}
-    :throw, value -> {:error, {:scorer_throw, value}}
+    :exit, reason -> {:error, {:scorer_exit, summarize_exit_reason(reason)}}
+    :throw, value -> {:error, {:scorer_throw, summarize_scorer_term(value)}}
+  end
+
+  defp summarize_exit_reason({kind, {mod, fun, _args}})
+       when is_atom(kind) and is_atom(mod) and is_atom(fun),
+       do: {kind, {mod, fun}}
+
+  defp summarize_exit_reason({:timeout, _}), do: :timeout
+  defp summarize_exit_reason(atom) when is_atom(atom), do: atom
+  defp summarize_exit_reason(other), do: summarize_scorer_term(other)
+
+  defp shorten_scorer_error(reason) when is_atom(reason), do: reason
+  defp shorten_scorer_error(reason) when is_binary(reason), do: truncate_reason(reason)
+
+  defp shorten_scorer_error({tag, detail}) when is_atom(tag),
+    do: {tag, summarize_scorer_term(detail)}
+
+  defp shorten_scorer_error(other), do: summarize_scorer_term(other)
+
+  defp summarize_scorer_term(atom) when is_atom(atom), do: atom
+  defp summarize_scorer_term(str) when is_binary(str), do: truncate_reason(str)
+
+  defp summarize_scorer_term(term) do
+    term
+    |> inspect(limit: 5, printable_limit: 80)
+    |> truncate_reason()
+  end
+
+  defp truncate_reason(str) when is_binary(str) do
+    if String.length(str) > @max_scorer_reason_len do
+      String.slice(str, 0, @max_scorer_reason_len - 1) <> "…"
+    else
+      str
+    end
   end
 
   # Validate the whole batch before ranking or combining any answers.

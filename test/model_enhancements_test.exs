@@ -5628,4 +5628,205 @@ defmodule PremeAgents.ModelEnhancementsTest do
     text = ModelContext.format_view(base_proj(), %{}, retained)
     assert text =~ "T1: seat2 attacked (1); Bear dealt 2 to seat1"
   end
+
+  test "history keeps turn markers when trimming, collapses empty turns, expands past 14, and notes cuts past 80" do
+    dm = fn i ->
+      %{
+        type: :deal_damage,
+        amount: i,
+        source: %{name: "S"},
+        target: %{kind: :player, player_id: "seat1"}
+      }
+    end
+
+    # 1. Turn marker is preserved at the head when earlier plays from the same turn are trimmed.
+    trimmed_single =
+      ModelContext.append_recent_events(
+        [],
+        [%{type: :turn_started, turn_number: 3}] ++ Enum.map(1..15, dm),
+        10
+      )
+
+    assert [%{type: :turn_started, turn_number: 3} | rest] = trimmed_single
+    assert length(rest) == 10
+    txt_t3 = ModelContext.format_view(base_proj(), %{}, trimmed_single)
+    assert txt_t3 =~ "RECENT PLAYS:\n  T3: S dealt 6 to seat1;"
+    refute txt_t3 =~ "S dealt 5 to seat1"
+
+    # Multi-turn trim keeps the turn marker for surviving earlier-turn plays as well as the later turn.
+    trimmed_multi =
+      ModelContext.append_recent_events(
+        [],
+        [%{type: :turn_started, turn_number: 3}] ++
+          Enum.map(1..6, dm) ++
+          [%{type: :turn_started, turn_number: 4}] ++ Enum.map(7..12, dm),
+        10
+      )
+
+    txt_multi = ModelContext.format_view(base_proj(), %{}, trimmed_multi)
+    assert txt_multi =~ "T3: S dealt 4 to seat1; S dealt 5 to seat1; S dealt 6 to seat1"
+    assert txt_multi =~ "T4: S dealt 7 to seat1;"
+
+    # 2. Empty turns with no plays collapse so they don't consume retention slots and evict real plays.
+    empty_turns =
+      [%{type: :turn_started, turn_number: 1}, dm.(1)] ++
+        Enum.map(2..10, &%{type: :turn_started, turn_number: &1}) ++ [dm.(2)]
+
+    collapsed = ModelContext.append_recent_events([], empty_turns, 5)
+    txt_collapsed = ModelContext.format_view(base_proj(), %{}, collapsed)
+    assert txt_collapsed =~ "T1: S dealt 1 to seat1"
+    assert txt_collapsed =~ "T10: S dealt 2 to seat1"
+
+    # 3. min_recent_plays expands past the default 14 plays (up to 80) without omitting unseen plays.
+    fifty = [%{type: :turn_started, turn_number: 5}] ++ Enum.map(1..50, dm)
+    kept_50 = ModelContext.append_recent_events([], fifty)
+
+    default_txt = ModelContext.format_view(base_proj(), %{}, kept_50)
+    refute default_txt =~ "S dealt 36 to seat1"
+    assert default_txt =~ "S dealt 37 to seat1"
+    assert default_txt =~ "S dealt 50 to seat1"
+    refute default_txt =~ "earlier"
+
+    expanded_txt = ModelContext.format_view(base_proj(), %{min_recent_plays: 50}, kept_50)
+    assert expanded_txt =~ "T5: S dealt 1 to seat1"
+    assert expanded_txt =~ "S dealt 50 to seat1"
+    refute expanded_txt =~ "earlier"
+
+    # 4. Beyond 80 unseen plays, retain the last 80, keep the turn marker, and note the exact omission count.
+    hundred = [%{type: :turn_started, turn_number: 7}] ++ Enum.map(1..100, dm)
+    kept_100 = ModelContext.append_recent_events([], hundred)
+    cut_txt = ModelContext.format_view(base_proj(), %{min_recent_plays: 100}, kept_100)
+    assert cut_txt =~ "(+20 more earlier)"
+    assert cut_txt =~ "T7: S dealt 21 to seat1"
+    assert cut_txt =~ "S dealt 100 to seat1"
+    refute cut_txt =~ "S dealt 20 to seat1"
+  end
+
+  test "history counts face-down blockers individually while deduplicating face-up multi-blockers" do
+    wall = %{object_id: 5, name: "Wall"}
+
+    events_nil = [
+      %{
+        type: :declare_blockers,
+        player_id: "seat1",
+        blockers: [%{blocker: nil, attacker: 1}, %{blocker: nil, attacker: 2}]
+      }
+    ]
+
+    assert ModelContext.format_view(base_proj(), %{}, events_nil) =~ "seat1 blocked (2)"
+
+    events_nil_oid = [
+      %{
+        type: :declare_blockers,
+        player_id: "seat1",
+        blockers: [
+          %{blocker: %{object_id: nil, name: nil}, attacker: 1},
+          %{blocker: %{object_id: nil, name: nil}, attacker: 2}
+        ]
+      }
+    ]
+
+    assert ModelContext.format_view(base_proj(), %{}, events_nil_oid) =~ "seat1 blocked (2)"
+
+    events_mixed = [
+      %{
+        type: :declare_blockers,
+        player_id: "seat1",
+        blockers: [
+          %{blocker: wall, attacker: 1},
+          %{blocker: wall, attacker: 2},
+          %{blocker: nil, attacker: 3},
+          %{blocker: nil, attacker: 4}
+        ]
+      }
+    ]
+
+    assert ModelContext.format_view(base_proj(), %{}, events_mixed) =~ "seat1 blocked (3)"
+  end
+
+  test "dedup distinguishes targets_by_slot, targeted Auras on identical hosts, and stack ability sources" do
+    g1 = card(301, "Goblin", zone: :battlefield, types: [:creature], power: 2, toughness: 2)
+    g2 = %{g1 | object_id: 302}
+    g3 = %{g1 | object_id: 303}
+
+    # 1. targets_by_slot only (with empty flat targets list) still keeps the targeted object separate.
+    slot_spell = %{
+      object_id: 510,
+      name: "Shock",
+      zone: :stack,
+      controller_id: "seat2",
+      stack_info: %{
+        kind: :spell,
+        targets: [],
+        targets_by_slot: %{
+          target_1: [%{kind: :object, object_id: 302, name: "Goblin", hidden?: false}]
+        }
+      }
+    }
+
+    assert [{{:object, 301}, 1}, {{:object, 302}, 1}] ==
+             ActionDedup.dedup_targets(
+               [{:object, 301}, {:object, 302}],
+               base_proj(%{battlefield: [g1, g2], stack: [slot_spell]})
+             )
+
+    # 2. Identical creatures enchanted with identical Auras stay separate when one Aura is targeted.
+    aura = fn id, host ->
+      card(id, "Rancor", zone: :battlefield, types: [:enchantment], attached_to: host)
+    end
+
+    disenchant = %{
+      object_id: 511,
+      name: "Disenchant",
+      zone: :stack,
+      controller_id: "seat2",
+      stack_info: %{
+        kind: :spell,
+        targets: [%{kind: :object, object_id: 312, name: "Rancor", hidden?: false}],
+        targets_by_slot: %{}
+      }
+    }
+
+    proj_auras =
+      base_proj(%{
+        battlefield: [g1, g2, aura.(311, 301), aura.(312, 302)],
+        stack: [disenchant]
+      })
+
+    assert [{{:object, 301}, 1}, {{:object, 302}, 1}] ==
+             ActionDedup.dedup_targets([{:object, 301}, {:object, 302}], proj_auras)
+
+    # A third creature with an untargeted Rancor still collapses with g1, while g2 stays separate.
+    proj_three_auras = %{
+      proj_auras
+      | battlefield: [g1, g2, g3, aura.(311, 301), aura.(312, 302), aura.(313, 303)]
+    }
+
+    assert [{{:object, 301}, 2}, {{:object, 302}, 1}] ==
+             ActionDedup.dedup_targets(
+               [{:object, 301}, {:object, 302}, {:object, 303}],
+               proj_three_auras
+             )
+
+    # 3. Identical creatures stay separate when one is the source of an ability on the stack.
+    firebreathing = %{
+      object_id: 512,
+      name: "Goblin",
+      zone: :stack,
+      controller_id: "seat1",
+      stack_info: %{
+        kind: :activated,
+        source: %{kind: :object, object_id: 302, name: "Goblin", hidden?: false},
+        ability_id: :pump,
+        targets: [],
+        targets_by_slot: %{}
+      }
+    }
+
+    assert [{{:object, 301}, 1}, {{:object, 302}, 1}] ==
+             ActionDedup.dedup_targets(
+               [{:object, 301}, {:object, 302}],
+               base_proj(%{battlefield: [g1, g2], stack: [firebreathing]})
+             )
+  end
 end

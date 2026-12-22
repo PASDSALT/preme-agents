@@ -57,6 +57,42 @@ defmodule PremeAgents.BlockOfferTest do
 
     assert Map.keys(plan) |> Enum.sort() == Enum.sort([fourth, last])
     assert length(List.last(trace.sub_decisions).options) == 1
+    assert Enum.all?(trace.sub_decisions, &String.starts_with?(&1.question_key, "blk_"))
+    assert {:ok, _, _} = Preme.Playtest.Attempt.run(s, :bob, {:respond, p.id, plan}, [])
+  end
+
+  test "sequential blockers keep answered steps and prompts when a later blocker fails" do
+    s = position(:menace, 7, 5)
+    p = Projection.describe_prompt(s, :bob)
+    {:combat_assign, offer} = p.choice_spec
+    [first, second | _] = offer.candidates
+    counter = :atomics.new(1, [])
+
+    scorer = fn req ->
+      idx = :atomics.add_get(counter, 1, 1) - 1
+
+      if idx == 1 do
+        {:ok, %{}}
+      else
+        [{key, q}] = Map.to_list(req.questions)
+        ks = Map.keys(q["criteria"]) |> Enum.sort()
+        probs = Map.new(ks, &{&1, Float.round(1.0 / length(ks), 4)})
+        {:ok, %{key => %{"choice" => hd(ks), "probabilities" => probs}}}
+      end
+    end
+
+    ctx = PremeAgents.DecisionClient.new_ctx(backend: :local, local_scorer: scorer)
+
+    {plan, trace, next_ctx} =
+      PremeAgents.DecisionClient.answer_prompt(Projection.for_player(s, :bob), p, [], ctx)
+
+    assert trace.fallback? == true
+    assert trace.fallback_reason =~ "blk_#{second}"
+    assert next_ctx.stats.fallbacks == 1
+    assert length(trace.prompt_requests) == 1
+    assert Enum.map(trace.sub_decisions, & &1.question_key) == ["blk_#{first}", "blk_#{second}"]
+    assert Enum.map(trace.sub_decisions, & &1.fallback?) == [false, true]
+    assert map_size(hd(trace.sub_decisions).choice_probabilities) > 0
     assert {:ok, _, _} = Preme.Playtest.Attempt.run(s, :bob, {:respond, p.id, plan}, [])
   end
 
