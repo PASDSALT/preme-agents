@@ -590,7 +590,7 @@ defmodule PremeAgents.ActionDedup do
       Enum.any?(Map.values(by_id), fn other ->
         other.controller_id == obj.controller_id and
           Enum.any?(Map.get(other, :abilities, []), fn ab ->
-            String.contains?(String.downcase(Map.get(ab, :text, "")), "sacrifice an artifact")
+            String.contains?(String.downcase(ab[:text] || ""), "sacrifice an artifact")
           end)
       end)
   end
@@ -643,11 +643,11 @@ defmodule PremeAgents.ActionDedup do
 
     abs != [] and
       Enum.any?(abs, fn ab ->
-        down = ab |> Map.get(:text, "") |> String.downcase()
+        down = String.downcase(ab[:text] || "")
         String.contains?(down, "counter target") and String.contains?(down, "spell")
       end) and
       not Enum.any?(abs, fn ab ->
-        down = ab |> Map.get(:text, "") |> String.downcase()
+        down = String.downcase(ab[:text] || "")
 
         String.contains?(down, "choose one") or String.contains?(down, "choose two") or
           String.contains?(down, "destroy ") or String.contains?(down, "exile ") or

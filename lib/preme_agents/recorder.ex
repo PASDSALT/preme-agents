@@ -8,9 +8,13 @@ defmodule PremeAgents.Recorder do
   `mix preme.play` uses this runner for both summary and replay output.
   """
 
+  alias Preme.CardStore
+  alias Preme.Determinize
   alias Preme.Engine
   alias Preme.PaymentPlanner
+  alias Preme.Playtest.Attempt
   alias Preme.Playtest.Policy.Heuristic
+  alias Preme.Playtest.Session
   alias Preme.Projection
   alias Preme.Prompt
   alias PremeAgents.BroadcastProjection
@@ -54,12 +58,24 @@ defmodule PremeAgents.Recorder do
   """
   @spec record(Deck.t(), Deck.t(), keyword()) :: {:ok, Replay.t()} | {:error, term()}
   def record(%Deck{} = deck1, %Deck{} = deck2, opts) do
+    with {:ok, replay, _diag} <- run(deck1, deck2, opts, true), do: {:ok, replay}
+  end
+
+  @doc """
+  Records a complete match and returns `{:ok, replay, diagnostics}` where
+  `diagnostics` contains PREME `Reproducer` v4 structured `attempts`, `action_log`,
+  `findings`, `substitutions`, and `card_store_digest` for private triage and
+  zero-API reproduction without bloating the public PREME TV `.json.gz` replay.
+  """
+  @spec record_with_diagnostics(Deck.t(), Deck.t(), keyword()) ::
+          {:ok, Replay.t(), map()} | {:error, term()}
+  def record_with_diagnostics(%Deck{} = deck1, %Deck{} = deck2, opts) do
     run(deck1, deck2, opts, true)
   end
 
   @doc "Run the same game loop, retaining just the result."
   def play(%Deck{} = deck1, %Deck{} = deck2, opts) do
-    with {:ok, game} <- run(deck1, deck2, opts, false), do: {:ok, game.result}
+    with {:ok, game, _diag} <- run(deck1, deck2, opts, false), do: {:ok, game.result}
   end
 
   defp run(deck1, deck2, opts, recording?) do
@@ -67,17 +83,20 @@ defmodule PremeAgents.Recorder do
     pool = Keyword.fetch!(opts, :pool)
     spec = Matchup.build(deck1, deck2, opts)
 
+    engine_decks = %{
+      @seat1 => Decks.expand_for_engine(spec.seat1.deck, pool),
+      @seat2 => Decks.expand_for_engine(spec.seat2.deck, pool)
+    }
+
     engine_spec = %{
       turn_order: [@seat1, @seat2],
-      decks: %{
-        @seat1 => Decks.expand_for_engine(spec.seat1.deck, pool),
-        @seat2 => Decks.expand_for_engine(spec.seat2.deck, pool)
-      },
+      decks: engine_decks,
       seed: spec.seed,
       player_names: %{
         @seat1 => spec.seat1.display_name,
         @seat2 => spec.seat2.display_name
-      }
+      },
+      predefined_tokens: CardStore.predefined_tokens(store)
     }
 
     with :ok <- check_players(spec, opts),
@@ -118,19 +137,28 @@ defmodule PremeAgents.Recorder do
         cancelled_actions: MapSet.new(),
         last_decision_action: nil,
         next_decision_id: 1,
+        session: Session.new(on_attempt: Keyword.get(opts, :on_attempt)),
+        attempts_rev: [],
+        action_log_rev: [],
+        findings_rev: [],
+        substitutions: 0,
         recording?: recording?,
         beats_rev: [],
         beat_count: 0,
         decision_count: 0,
         started_at_ms: System.monotonic_time(:millisecond),
         on_progress: Keyword.get(opts, :on_progress),
+        decision_override: Keyword.get(opts, :decision_override),
         outcome: nil,
+        status: :in_progress,
         ended_reason: nil,
         stopped?: false
       }
 
       finished = loop(runner_state)
-      {:ok, build_replay(finished, spec, deck1, deck2, opts)}
+      replay = build_replay(finished, spec, deck1, deck2, opts)
+      diagnostics = build_diagnostics(finished, spec, engine_decks, store)
+      {:ok, Replay.mark_rollbacks(replay, diagnostics.attempts), diagnostics}
     end
   end
 
@@ -166,13 +194,31 @@ defmodule PremeAgents.Recorder do
 
     cond do
       proj.status == :finished ->
-        %{state | outcome: proj.outcome, ended_reason: "normal", stopped?: true}
+        %{
+          state
+          | outcome: proj.outcome,
+            status: :finished,
+            ended_reason: "normal",
+            stopped?: true
+        }
 
       proj.turn_number > state.max_turns ->
-        %{state | outcome: :draw, ended_reason: "turn limit (#{state.max_turns})", stopped?: true}
+        %{
+          state
+          | outcome: :draw,
+            status: :turn_limit,
+            ended_reason: "turn limit (#{state.max_turns})",
+            stopped?: true
+        }
 
       state.steps >= state.max_steps ->
-        %{state | outcome: :draw, ended_reason: "step limit (#{state.max_steps})", stopped?: true}
+        %{
+          state
+          | outcome: :draw,
+            status: :step_limit,
+            ended_reason: "step limit (#{state.max_steps})",
+            stopped?: true
+        }
 
       true ->
         state
@@ -192,8 +238,8 @@ defmodule PremeAgents.Recorder do
   end
 
   defp handle_prompt(state, pid, _seat_proj, %{kind: :pay_mana} = prompt) do
-    case auto_pay_step(state, pid, prompt, [], [], []) do
-      {:ok, state, frames, logs, events} ->
+    case auto_pay_step(state, pid, prompt, [], [], [], nil) do
+      {:ok, state, frames, logs, events, _pay_meta} ->
         commit_beat(state, frames, logs, nil, events)
 
       {:stalled, state, reason} ->
@@ -204,17 +250,17 @@ defmodule PremeAgents.Recorder do
   defp handle_prompt(state, pid, _seat_proj, prompt) do
     cond do
       trivial_empty_combat?(prompt) ->
-        apply_and_commit_auto(state, pid, {:respond, prompt.id, %{}})
+        apply_and_commit_auto(state, pid, {:respond, prompt.id, %{}}, :auto_prompt)
 
       match?(%{kind: :opening_hand, options: %{candidates: []}}, prompt) ->
-        apply_and_commit_auto(state, pid, {:respond, prompt.id, []})
+        apply_and_commit_auto(state, pid, {:respond, prompt.id, []}, :auto_prompt)
 
       match?({:ok, _}, SmartPass.trivial_prompt_answer(prompt)) ->
         {:ok, ans} = SmartPass.trivial_prompt_answer(prompt)
-        apply_and_commit_auto(state, pid, {:respond, prompt.id, ans})
+        apply_and_commit_auto(state, pid, {:respond, prompt.id, ans}, :auto_prompt)
 
       prompt.kind == :pay_optional_cost and not optional_cost_payable?(state, pid, prompt) ->
-        apply_and_commit_auto(state, pid, {:respond, prompt.id, false})
+        apply_and_commit_auto(state, pid, {:respond, prompt.id, false}, :auto_prompt)
 
       true ->
         dispatch_model_prompt(state, pid, prompt)
@@ -230,7 +276,7 @@ defmodule PremeAgents.Recorder do
   end
 
   defp handle_priority(%{projection: %{priority_player_id: pid}} = state) when is_binary(pid) do
-    legal = legal_actions_for_seat(state, pid)
+    {legal, unsure_actions} = legal_actions_with_unsure(state, pid)
 
     cond do
       legal == [] ->
@@ -240,7 +286,7 @@ defmodule PremeAgents.Recorder do
         chain_auto_passes(state, pid, [], [], [], 0)
 
       true ->
-        decide_and_apply_priority(state, pid, legal)
+        decide_and_apply_priority(state, pid, legal, unsure_actions)
     end
   end
 
@@ -256,30 +302,60 @@ defmodule PremeAgents.Recorder do
     {answer, trace, next_ctx} =
       DecisionClient.answer_prompt(seat_proj, prompt, recent, ctx)
 
+    {answer, trace} = maybe_override(state.decision_override, :prompt, pid, prompt, answer, trace)
     state = put_in(state.decision_ctxs[pid], clear_local_determinizer(next_ctx))
     {state, tagged_trace} = tag_decision(state, trace)
     emit_progress(state, tagged_trace)
+    decision_id = tagged_trace && tagged_trace[:id]
+    attempted = {:respond, prompt.id, answer}
 
-    if prompt.kind == :pay_optional_cost and answer == true do
-      handle_pay_optional_cost(state, pid, prompt, tagged_trace)
+    # Some optional costs (such as paying life as a land enters) take a
+    # direct answer. A failed mana probe would mislabel it as a substitution.
+    if prompt.kind == :pay_optional_cost and answer == true and
+         Preme.Prompt.PaymentSpec.from_state(state.engine_state, pid, []) !=
+           {:error, :no_pending_payment} do
+      handle_pay_optional_cost(state, pid, prompt, tagged_trace, decision_id, attempted)
     else
       candidates = build_prompt_candidates(seat_proj, prompt, answer, state.cancelled_actions)
-      try_prompt_candidates(state, pid, prompt, candidates, tagged_trace)
+
+      try_prompt_candidates(
+        state,
+        pid,
+        prompt,
+        candidates,
+        tagged_trace,
+        decision_id,
+        attempted,
+        []
+      )
     end
   end
 
-  defp handle_pay_optional_cost(state, pid, prompt, trace) do
-    case PaymentPlanner.auto_pay(state.engine_state, pid, sources: :all_sources) do
-      {:ok, next_gs, raw_events} ->
-        {state, frame, logs, events} = commit_transition(state, next_gs, raw_events)
-        commit_beat(state, [frame], logs, trace, events)
+  defp handle_pay_optional_cost(state, pid, prompt, trace, decision_id, attempted) do
+    case run_session_action(state, pid, :auto_pay_optional,
+           source: :policy,
+           decision_ref: decision_id
+         ) do
+      {:ok, state, frame, logs, events, _rec} ->
+        final_trace = attach_execution(trace, attempted, :auto_pay_optional, nil, nil)
+        commit_beat(state, [frame], logs, final_trace, events)
 
-      {:awaiting_input, _np, _npr, next_gs, raw_events} ->
-        {state, frame, logs, events} = commit_transition(state, next_gs, raw_events)
-        commit_beat(state, [frame], logs, trace, events)
+      {:error, state, reason, rec} ->
+        rej = %{attempt_index: rec.attempt_index, attempted: :auto_pay_optional, reason: reason}
 
-      {:error, _} ->
-        try_prompt_candidates(state, pid, prompt, [true, false], trace)
+        try_prompt_candidates(
+          state,
+          pid,
+          prompt,
+          [{true, :fallback_true}, {false, :fallback_decline}],
+          trace,
+          decision_id,
+          attempted,
+          [rej]
+        )
+
+      {:crash, state, _reason, _rec} ->
+        stop_as_crash(state, "payment_planner_crash on pay_optional_cost")
     end
   end
 
@@ -288,40 +364,159 @@ defmodule PremeAgents.Recorder do
 
     extras =
       case prompt.kind do
-        :choose_cast_from_exile -> [heur_ans, :done]
-        :pay_optional_cost -> [heur_ans, false]
-        :confirm_may -> [heur_ans, false]
-        :declare_blockers -> [heur_ans, %{}]
-        :declare_attackers -> [heur_ans, %{}]
-        _ -> [heur_ans]
+        :choose_cast_from_exile -> [{heur_ans, :heuristic}, {:done, :empty}]
+        :pay_optional_cost -> [{heur_ans, :heuristic}, {false, :empty}]
+        :confirm_may -> [{heur_ans, :heuristic}, {false, :empty}]
+        :declare_blockers -> [{heur_ans, :heuristic}, {%{}, :empty}]
+        :declare_attackers -> [{heur_ans, :heuristic}, {%{}, :empty}]
+        _ -> [{heur_ans, :heuristic}]
       end
 
-    cancel_opt = if engine_prompt_cancellable?(prompt), do: [:cancel], else: []
+    cancel_opt = if engine_prompt_cancellable?(prompt), do: [{:cancel, :cancel}], else: []
 
-    ([answer] ++ extras ++ cancel_opt)
-    |> Enum.uniq()
-    |> Enum.reject(&MapSet.member?(cancelled, {:prompt_answer, prompt.id, &1}))
+    ([{answer, :model}] ++ extras ++ cancel_opt)
+    |> Enum.uniq_by(&elem(&1, 0))
+    |> Enum.reject(fn {ans, _src} ->
+      MapSet.member?(cancelled, {:prompt_answer, prompt.id, ans})
+    end)
   end
 
-  defp try_prompt_candidates(state, _pid, prompt, [], _trace) do
-    stop_as_draw(state, "all prompt answers rejected (#{prompt.kind})")
+  defp try_prompt_candidates(
+         state,
+         _pid,
+         prompt,
+         [],
+         trace,
+         _decision_id,
+         attempted,
+         rejections_rev
+       ) do
+    rejs = Enum.reverse(rejections_rev)
+
+    first_reason =
+      case rejs do
+        [%{reason: r} | _] -> r
+        _ -> :all_prompt_answers_rejected
+      end
+
+    recovery = %{
+      path: :terminal_failure,
+      reason: first_reason,
+      rejections: rejs,
+      applied_action: nil
+    }
+
+    final_trace = attach_execution(trace, attempted, nil, nil, recovery)
+    state = %{state | substitutions: state.substitutions + 1}
+
+    state
+    |> commit_beat([], [], final_trace, [])
+    |> stop_as_draw("all prompt answers rejected (#{prompt.kind})")
   end
 
-  defp try_prompt_candidates(state, pid, prompt, [ans | rest], trace) do
+  defp try_prompt_candidates(
+         state,
+         pid,
+         prompt,
+         [{ans, cand_source} | rest],
+         trace,
+         decision_id,
+         attempted,
+         rejections_rev
+       ) do
     state =
       if prompt.kind == :choose_cast_from_exile and ans != :done,
         do: %{state | last_decision_action: {:prompt_answer, prompt.id, ans}},
         else: state
 
-    case apply_engine_action(state, pid, {:respond, prompt.id, ans}) do
-      {:ok, state, frame, logs, events} ->
-        {state, frames, logs, events} =
-          drain_immediate_pay_mana(state, pid, [frame], logs, events)
+    action = {:respond, prompt.id, ans}
+    source = if rejections_rev == [] and cand_source == :model, do: :policy, else: :fallback
 
-        commit_beat(state, frames, logs, trace, events)
+    case run_session_action(state, pid, action, source: source, decision_ref: decision_id) do
+      {:ok, state, frame, logs, events, _rec} ->
+        {state, frames, logs, events, pay_meta} =
+          drain_immediate_pay_mana(state, pid, [frame], logs, events, decision_id)
 
-      {:error, _reason} ->
-        try_prompt_candidates(state, pid, prompt, rest, trace)
+        {final_trace, state} =
+          finalize_prompt_trace(
+            state,
+            trace,
+            attempted,
+            action,
+            cand_source,
+            rejections_rev,
+            pay_meta
+          )
+
+        commit_beat(state, frames, logs, final_trace, events)
+
+      {:error, state, reason, rec} ->
+        rej = %{
+          attempt_index: rec.attempt_index,
+          attempted: action,
+          reason: reason,
+          candidate_source: cand_source
+        }
+
+        try_prompt_candidates(
+          state,
+          pid,
+          prompt,
+          rest,
+          trace,
+          decision_id,
+          attempted,
+          [rej | rejections_rev]
+        )
+
+      {:crash, state, _reason, _rec} ->
+        stop_as_crash(state, "engine_crash answering prompt (#{prompt.kind})")
+    end
+  end
+
+  defp finalize_prompt_trace(
+         state,
+         trace,
+         attempted,
+         applied,
+         cand_source,
+         rejections_rev,
+         pay_meta
+       ) do
+    rejs = Enum.reverse(rejections_rev)
+
+    cond do
+      pay_meta[:cancelled?] == true ->
+        recovery = %{
+          path: :pay_mana_cancel,
+          reason: pay_meta[:reason] || :insufficient_mana,
+          rejections: rejs ++ (pay_meta[:rejections] || []),
+          applied_action: pay_meta[:applied_action] || :cancel
+        }
+
+        {attach_execution(trace, attempted, recovery.applied_action, nil, recovery),
+         %{state | substitutions: state.substitutions + 1}}
+
+      rejs != [] or applied != attempted ->
+        path =
+          if match?({:respond, _, true}, attempted) and
+               Enum.any?(rejs, &(&1.attempted == :auto_pay_optional)),
+             do: :optional_cost_fallback,
+             else: :prompt_fallback
+
+        recovery = %{
+          path: path,
+          reason: hd(rejs).reason,
+          rejections: rejs,
+          applied_action: applied,
+          applied_source: cand_source
+        }
+
+        {attach_execution(trace, attempted, applied, nil, recovery),
+         %{state | substitutions: state.substitutions + 1}}
+
+      true ->
+        {attach_execution(trace, attempted, applied, nil, nil), state}
     end
   end
 
@@ -329,16 +524,23 @@ defmodule PremeAgents.Recorder do
   defp engine_prompt_cancellable?(_), do: false
 
   defp stop_as_draw(state, reason) do
-    %{state | outcome: :draw, ended_reason: reason, stopped?: true}
+    %{state | outcome: :draw, status: :stalled, ended_reason: reason, stopped?: true}
   end
 
-  defp decide_and_apply_priority(state, pid, legal) do
+  defp stop_as_crash(state, reason) do
+    %{state | outcome: :draw, status: :crashed, ended_reason: reason, stopped?: true}
+  end
+
+  defp decide_and_apply_priority(state, pid, legal, unsure_actions) do
     seat_proj = Projection.for_player(state.engine_state, pid)
     recent = Map.get(state.recent_events_by_player, pid, [])
     ctx = attach_local_determinizer(Map.fetch!(state.decision_ctxs, pid), state.engine_state, pid)
 
     {action, trace, next_ctx} =
       DecisionClient.choose_action(seat_proj, legal, recent, ctx)
+
+    {action, trace} =
+      maybe_override(state.decision_override, :priority, pid, legal, action, trace)
 
     state =
       state
@@ -347,42 +549,130 @@ defmodule PremeAgents.Recorder do
 
     {state, tagged_trace} = tag_decision(state, trace)
     emit_progress(state, tagged_trace)
+    decision_id = tagged_trace && tagged_trace[:id]
+    confirmed? = Attempt.confirmed?(action, legal, %{unsure_actions: unsure_actions})
 
-    case apply_engine_action(state, pid, action) do
-      {:ok, state, frame, logs, events} ->
-        {state, frames, logs, events} =
-          drain_immediate_pay_mana(state, pid, [frame], logs, events)
+    case run_session_action(state, pid, action,
+           source: :policy,
+           decision_ref: decision_id,
+           confirmed_legal?: confirmed?
+         ) do
+      {:ok, state, frame, logs, events, rec} ->
+        state =
+          if confirmed? and match?({:cancelled, _}, rec.outcome) do
+            add_finding(
+              state,
+              :confirmed_legal_action_cancelled,
+              "LegalActions confirmed #{inspect(action)} (not unsure) but Engine returned ActionCancelled",
+              %{player: pid, action: action, attempt_index: rec.attempt_index}
+            )
+          else
+            state
+          end
 
-        commit_beat(state, frames, logs, tagged_trace, events)
+        {state, frames, logs, events, pay_meta} =
+          drain_immediate_pay_mana(state, pid, [frame], logs, events, decision_id)
 
-      {:error, _reason} ->
-        apply_fallback_pass(state, pid, tagged_trace)
+        {final_trace, state} =
+          if pay_meta[:cancelled?] == true do
+            recovery = %{
+              path: :pay_mana_cancel,
+              reason: pay_meta[:reason] || :insufficient_mana,
+              rejections: pay_meta[:rejections] || [],
+              applied_action: pay_meta[:applied_action] || :cancel
+            }
+
+            {attach_execution(
+               tagged_trace,
+               action,
+               recovery.applied_action,
+               confirmed?,
+               recovery
+             ), %{state | substitutions: state.substitutions + 1}}
+          else
+            {attach_execution(tagged_trace, action, action, confirmed?, nil), state}
+          end
+
+        commit_beat(state, frames, logs, final_trace, events)
+
+      {:error, state, reason, rec} ->
+        state =
+          if confirmed? do
+            add_finding(
+              state,
+              :confirmed_legal_action_rejected,
+              "LegalActions confirmed #{inspect(action)} (not unsure) but Engine returned {:error, #{inspect(reason)}}",
+              %{player: pid, action: action, reason: reason, attempt_index: rec.attempt_index}
+            )
+          else
+            state
+          end
+
+        rej = %{attempt_index: rec.attempt_index, attempted: action, reason: reason}
+        apply_fallback_pass(state, pid, tagged_trace, decision_id, action, confirmed?, rej)
+
+      {:crash, state, _reason, _rec} ->
+        stop_as_crash(state, "engine_crash on priority action #{inspect(action)}")
     end
   end
 
-  defp apply_fallback_pass(state, pid, trace) do
-    case apply_engine_action(state, pid, :pass_priority) do
-      {:ok, state, frame, logs, events} ->
-        commit_beat(state, [frame], logs, trace, events)
+  defp apply_fallback_pass(state, pid, trace, decision_id, attempted, confirmed?, rej) do
+    case run_session_action(state, pid, :pass_priority,
+           source: :fallback,
+           decision_ref: decision_id,
+           recovery_of: rej.attempt_index
+         ) do
+      {:ok, state, frame, logs, events, _rec} ->
+        recovery = %{
+          path: :priority_pass_fallback,
+          reason: rej.reason,
+          rejections: [rej],
+          applied_action: :pass_priority
+        }
 
-      {:error, reason} ->
-        stop_as_draw(state, "action error: #{inspect(reason)}")
+        final_trace = attach_execution(trace, attempted, :pass_priority, confirmed?, recovery)
+        state = %{state | substitutions: state.substitutions + 1}
+        commit_beat(state, [frame], logs, final_trace, events)
+
+      {:error, state, reason, _rec} ->
+        recovery = %{
+          path: :terminal_failure,
+          reason: reason,
+          rejections: [rej],
+          applied_action: nil
+        }
+
+        final_trace = attach_execution(trace, attempted, nil, confirmed?, recovery)
+        state = %{state | substitutions: state.substitutions + 1}
+
+        state
+        |> commit_beat([], [], final_trace, [])
+        |> stop_as_draw("action error: #{inspect(reason)}")
+
+      {:crash, state, _reason, _rec} ->
+        stop_as_crash(state, "engine_crash on fallback :pass_priority")
     end
   end
 
-  defp apply_and_commit_auto(state, pid, action) do
-    case apply_engine_action(state, pid, action) do
-      {:ok, state, frame, logs, events} ->
+  defp apply_and_commit_auto(state, pid, action, source) do
+    case run_session_action(state, pid, action, source: source) do
+      {:ok, state, frame, logs, events, _rec} ->
         commit_beat(state, [frame], logs, nil, events)
 
-      {:error, reason} ->
+      {:error, state, reason, _rec} ->
         stop_as_draw(state, "auto error: #{inspect(reason)}")
+
+      {:crash, state, reason, _rec} ->
+        stop_as_crash(state, "auto crash: #{inspect(reason)}")
     end
   end
 
   defp chain_auto_passes(state, pid, frames_acc, logs_acc, events_acc, count) do
-    case apply_engine_action(state, pid, :pass_priority) do
-      {:ok, state, frame, logs, events} ->
+    case run_session_action(state, pid, :pass_priority,
+           source: :auto_pass,
+           confirmed_legal?: true
+         ) do
+      {:ok, state, frame, logs, events, _rec} ->
         all_frames = frames_acc ++ [frame]
         all_logs = logs_acc ++ logs
         all_events = events_acc ++ events
@@ -393,10 +683,15 @@ defmodule PremeAgents.Recorder do
           continue_auto_chain(state, all_frames, all_logs, all_events, count + 1)
         end
 
-      {:error, reason} ->
+      {:error, state, reason, _rec} ->
         state
         |> commit_beat(frames_acc, logs_acc, nil, events_acc)
         |> stop_as_draw("auto-pass failed: #{inspect(reason)}")
+
+      {:crash, state, reason, _rec} ->
+        state
+        |> commit_beat(frames_acc, logs_acc, nil, events_acc)
+        |> stop_as_crash("auto-pass crash: #{inspect(reason)}")
     end
   end
 
@@ -430,43 +725,86 @@ defmodule PremeAgents.Recorder do
   end
 
   defp submit_auto_burst(state, pid, action, frames_acc, logs_acc, events_acc) do
-    case apply_engine_action(state, pid, action) do
-      {:ok, state, frame, logs, events} ->
+    case run_session_action(state, pid, action, source: :auto_prompt) do
+      {:ok, state, frame, logs, events, _rec} ->
         commit_beat(state, frames_acc ++ [frame], logs_acc ++ logs, nil, events_acc ++ events)
 
-      {:error, reason} ->
+      {:error, state, reason, _rec} ->
         state
         |> commit_beat(frames_acc, logs_acc, nil, events_acc)
         |> stop_as_draw("auto-pass failed: #{inspect(reason)}")
+
+      {:crash, state, reason, _rec} ->
+        state
+        |> commit_beat(frames_acc, logs_acc, nil, events_acc)
+        |> stop_as_crash("auto-prompt crash: #{inspect(reason)}")
     end
   end
 
-  defp drain_immediate_pay_mana(state, pid, frames, logs, events) do
+  defp drain_immediate_pay_mana(state, pid, frames, logs, events, decision_id) do
     case active_prompt(state.engine_state, state.projection) do
       {:prompt, ^pid, _seat_proj, %{kind: :pay_mana} = prompt} ->
-        case auto_pay_step(state, pid, prompt, frames, logs, events) do
-          {:ok, next_state, next_frames, next_logs, next_events} ->
-            {next_state, next_frames, next_logs, next_events}
+        case auto_pay_step(state, pid, prompt, frames, logs, events, decision_id) do
+          {:ok, next_state, next_frames, next_logs, next_events, pay_meta} ->
+            {next_state, next_frames, next_logs, next_events, pay_meta}
 
           {:stalled, next_state, reason} ->
-            {stop_as_draw(next_state, reason), frames, logs, events}
+            {stop_as_draw(next_state, reason), frames, logs, events,
+             %{stalled?: true, reason: reason}}
         end
 
       _ ->
-        {state, frames, logs, events}
+        {state, frames, logs, events, %{}}
     end
   end
 
-  defp auto_pay_step(state, pid, prompt, frames, logs, events) do
+  defp auto_pay_step(state, pid, prompt, frames, logs, events, decision_id) do
     exclude_oid = manland_self_animation_oid(state)
 
-    case try_auto_pay(state.engine_state, pid, exclude_oid) do
-      {:ok, next_gs, raw_events} ->
-        {state, frame, step_logs, step_events} = commit_transition(state, next_gs, raw_events)
-        {:ok, state, frames ++ [frame], logs ++ step_logs, events ++ step_events}
+    pay_opts =
+      [source: :auto_pay, decision_ref: decision_id] ++
+        if(is_integer(exclude_oid), do: [manland_exclude_oid: exclude_oid], else: [])
 
-      :error ->
-        maybe_cancel_unpayable_prompt(state, pid, prompt, frames, logs, events)
+    case run_session_action(state, pid, :auto_pay_mana, pay_opts) do
+      {:ok, state, frame, step_logs, step_events, _rec} ->
+        {:ok, state, frames ++ [frame], logs ++ step_logs, events ++ step_events, %{}}
+
+      {:error, state, r1, rec1} ->
+        rej1 = %{attempt_index: rec1.attempt_index, attempted: :auto_pay_mana, reason: r1}
+
+        case run_session_action(state, pid, :auto_pay_all_sources,
+               source: :auto_pay,
+               decision_ref: decision_id
+             ) do
+          {:ok, state, frame, step_logs, step_events, _rec} ->
+            {:ok, state, frames ++ [frame], logs ++ step_logs, events ++ step_events, %{}}
+
+          {:error, state, r2, rec2} ->
+            rej2 = %{
+              attempt_index: rec2.attempt_index,
+              attempted: :auto_pay_all_sources,
+              reason: r2
+            }
+
+            maybe_cancel_unpayable_prompt(
+              state,
+              pid,
+              prompt,
+              frames,
+              logs,
+              events,
+              decision_id,
+              [rej1, rej2]
+            )
+
+          {:crash, state, reason, _rec} ->
+            {:stalled, stop_as_crash(state, "payment_planner_crash: #{inspect(reason)}"),
+             "payment_planner_crash"}
+        end
+
+      {:crash, state, reason, _rec} ->
+        {:stalled, stop_as_crash(state, "payment_planner_crash: #{inspect(reason)}"),
+         "payment_planner_crash"}
     end
   end
 
@@ -483,27 +821,74 @@ defmodule PremeAgents.Recorder do
 
   defp manland_self_animation_oid(_state), do: nil
 
-  defp maybe_cancel_unpayable_prompt(state, pid, prompt, frames, logs, events) do
+  defp maybe_cancel_unpayable_prompt(
+         state,
+         pid,
+         prompt,
+         frames,
+         logs,
+         events,
+         decision_id,
+         pay_rejections
+       ) do
     engine_prompt = Map.get(state.engine_state, :pending_prompt)
     cancellable? = match?(%Prompt{}, engine_prompt) and Prompt.cancellable?(engine_prompt)
 
     if cancellable? do
-      cancel_pay_mana_prompt(state, pid, prompt.id, frames, logs, events)
+      cancel_pay_mana_prompt(
+        state,
+        pid,
+        prompt.id,
+        frames,
+        logs,
+        events,
+        decision_id,
+        pay_rejections
+      )
     else
       {:stalled, state, "unpayable non-cancellable mana prompt"}
     end
   end
 
-  defp cancel_pay_mana_prompt(state, pid, prompt_id, frames, logs, events) do
+  defp cancel_pay_mana_prompt(
+         state,
+         pid,
+         prompt_id,
+         frames,
+         logs,
+         events,
+         decision_id,
+         pay_rejections
+       ) do
     cancelled_action = state.last_decision_action
+    cancel_action = {:respond, prompt_id, :cancel}
 
-    case apply_engine_action(state, pid, {:respond, prompt_id, :cancel}) do
-      {:ok, next_state, frame, step_logs, step_events} ->
+    case run_session_action(state, pid, cancel_action,
+           source: :auto_cancel,
+           decision_ref: decision_id
+         ) do
+      {:ok, next_state, frame, step_logs, step_events, _rec} ->
         next_state = remember_cancelled(next_state, cancelled_action)
-        {:ok, next_state, frames ++ [frame], logs ++ step_logs, events ++ step_events}
 
-      {:error, reason} ->
+        pay_meta = %{
+          cancelled?: true,
+          reason:
+            case pay_rejections do
+              [%{reason: r} | _] -> r
+              _ -> :insufficient_mana
+            end,
+          rejections: pay_rejections,
+          applied_action: cancel_action
+        }
+
+        {:ok, next_state, frames ++ [frame], logs ++ step_logs, events ++ step_events, pay_meta}
+
+      {:error, state, reason, _rec} ->
         {:stalled, state, "cancel pay_mana failed: #{inspect(reason)}"}
+
+      {:crash, state, reason, _rec} ->
+        {:stalled, stop_as_crash(state, "cancel pay_mana crash: #{inspect(reason)}"),
+         "cancel pay_mana crash"}
     end
   end
 
@@ -513,23 +898,8 @@ defmodule PremeAgents.Recorder do
     %{state | cancelled_actions: MapSet.put(state.cancelled_actions, action)}
   end
 
-  defp try_auto_pay(engine_state, pid, exclude_oid \\ nil)
-
-  defp try_auto_pay(engine_state, pid, exclude_oid) when is_integer(exclude_oid) do
-    filter = fn obj, _chars, _ab -> obj.object_id != exclude_oid end
-
-    case try_auto_pay_with_opts(engine_state, pid, source_filter: filter) do
-      {:ok, _, _} = ok -> ok
-      :error -> try_auto_pay_with_opts(engine_state, pid, [])
-    end
-  end
-
-  defp try_auto_pay(engine_state, pid, _exclude_oid) do
-    try_auto_pay_with_opts(engine_state, pid, [])
-  end
-
-  defp try_auto_pay_with_opts(engine_state, pid, extra_opts) do
-    case PaymentPlanner.auto_pay(engine_state, pid, Keyword.put(extra_opts, :sources, :auto)) do
+  defp try_auto_pay(engine_state, pid) do
+    case PaymentPlanner.auto_pay(engine_state, pid, sources: :auto) do
       {:ok, ns, evs} ->
         {:ok, ns, evs}
 
@@ -537,11 +907,7 @@ defmodule PremeAgents.Recorder do
         {:ok, ns, evs}
 
       {:error, _} ->
-        case PaymentPlanner.auto_pay(
-               engine_state,
-               pid,
-               Keyword.put(extra_opts, :sources, :all_sources)
-             ) do
+        case PaymentPlanner.auto_pay(engine_state, pid, sources: :all_sources) do
           {:ok, ns, evs} -> {:ok, ns, evs}
           {:awaiting_input, _np, _npr, ns, evs} -> {:ok, ns, evs}
           _ -> :error
@@ -551,19 +917,80 @@ defmodule PremeAgents.Recorder do
     _ -> :error
   end
 
-  defp apply_engine_action(state, pid, action) do
-    case Engine.handle_action(state.engine_state, pid, action, card_store: state.card_store) do
-      {:ok, next_gs, raw_events} ->
-        {s, f, l, e} = commit_transition(state, next_gs, raw_events)
-        {:ok, s, f, l, e}
+  defp run_session_action(state, pid, action, extra_opts) do
+    opts = Keyword.merge([card_store: state.card_store], extra_opts)
 
-      {:awaiting_input, _np, _npr, next_gs, raw_events} ->
+    {result, rec, next_session} =
+      Session.run(state.session, state.engine_state, pid, action, opts)
+
+    state = %{state | session: next_session, attempts_rev: [rec | state.attempts_rev]}
+
+    case result do
+      {:ok, next_gs, raw_events} ->
+        state = %{state | action_log_rev: [{pid, action} | state.action_log_rev]}
         {s, f, l, e} = commit_transition(state, next_gs, raw_events)
-        {:ok, s, f, l, e}
+        {:ok, s, f, l, e, rec}
 
       {:error, reason} ->
-        {:error, reason}
+        {:error, state, reason, rec}
+
+      {:crash, ex, stack} ->
+        kind = Attempt.crash_kind(action)
+
+        state =
+          add_finding(
+            state,
+            kind,
+            "Crash on #{inspect(action)}: #{Exception.message(ex)}",
+            %{
+              player: pid,
+              action: action,
+              attempt_index: rec.attempt_index,
+              exception: inspect(ex.__struct__),
+              stack: Exception.format_stacktrace(Enum.take(stack, 10))
+            }
+          )
+
+        {:crash, state, {kind, ex}, rec}
     end
+  end
+
+  defp attach_execution(nil, _attempted, _applied, _confirmed?, _recovery), do: nil
+
+  defp attach_execution(trace, attempted, applied, confirmed?, recovery) when is_map(trace) do
+    base =
+      trace
+      |> Map.put(:attempted_action, attempted)
+      |> Map.put(:applied_action, applied)
+      |> Map.put(:substituted?, recovery != nil)
+      |> Map.put(:recovery, recovery)
+
+    if is_boolean(confirmed?), do: Map.put(base, :confirmed_legal?, confirmed?), else: base
+  end
+
+  defp maybe_override(fun, kind, pid, ctx, proposed, trace) when is_function(fun, 4) do
+    applied = fun.(kind, pid, ctx, proposed)
+
+    trace =
+      if trace && applied !== proposed,
+        do: Map.put(trace, :policy_proposal, proposed),
+        else: trace
+
+    {applied, trace}
+  end
+
+  defp maybe_override(_, _, _, _, proposed, trace), do: {proposed, trace}
+
+  defp add_finding(state, kind, detail, meta) do
+    f = %{
+      kind: kind,
+      step: state.steps,
+      turn: Map.get(state.projection, :turn_number, 0),
+      detail: detail,
+      meta: meta
+    }
+
+    %{state | findings_rev: [f | state.findings_rev]}
   end
 
   defp commit_transition(state, next_gs, raw_events) do
@@ -693,6 +1120,9 @@ defmodule PremeAgents.Recorder do
         turn_count: Map.get(state.projection, :turn_number, 0),
         beat_count: state.beat_count,
         decision_count: state.decision_count,
+        substitutions: state.substitutions,
+        findings_count: length(state.findings_rev),
+        scripted?: is_function(state.decision_override, 4),
         duration_seconds: duration_s,
         seat_stats: seat_stats
       },
@@ -715,9 +1145,31 @@ defmodule PremeAgents.Recorder do
     }
   end
 
+  defp build_diagnostics(state, spec, engine_decks, store) do
+    %{
+      seed: spec.seed,
+      turn_order: [@seat1, @seat2],
+      decks: engine_decks,
+      status: state.status,
+      outcome: state.outcome,
+      turns: Map.get(state.projection, :turn_number, 0),
+      steps: state.steps,
+      action_log: Enum.reverse(state.action_log_rev),
+      attempts: Enum.reverse(state.attempts_rev),
+      findings: Enum.reverse(state.findings_rev),
+      audit_flags: [],
+      transcript: [],
+      substitutions: state.substitutions,
+      card_store_digest: CardStore.snapshot_digest(store)
+    }
+  end
+
   defp attach_local_determinizer(%{backend: :local} = ctx, engine_state, viewer_id) do
     Map.put(ctx, :determinize_fn, fn det_seed ->
-      determinize_engine_state(engine_state, viewer_id, det_seed)
+      case Determinize.sample(engine_state, viewer_id, det_seed) do
+        {:ok, sampled} -> sampled
+        {:error, _} -> nil
+      end
     end)
   end
 
@@ -729,65 +1181,6 @@ defmodule PremeAgents.Recorder do
     |> Map.delete(:current_proj)
     |> Map.delete(:current_kind)
     |> Map.delete(:current_items)
-  end
-
-  # Hidden-information-safe determinization for local lookahead/ISMCTS:
-  # Reshuffles opponent's unseen {hand ++ library} back into {hand (same size), library}
-  # and reshuffles viewer's own library, keeping viewer's hand and all public zones intact.
-  defp determinize_engine_state(gs, viewer_id, det_seed) do
-    opp_id = Enum.find(gs.turn_order, &(&1 != viewer_id))
-    rng = :rand.seed_s(:exsss, det_seed)
-
-    opp_hand_key = {:hand, opp_id}
-    opp_lib_key = {:library, opp_id}
-    my_lib_key = {:library, viewer_id}
-
-    opp_hand = Map.get(gs.zones, opp_hand_key, [])
-    opp_lib = Map.get(gs.zones, opp_lib_key, [])
-    opp_hand_n = length(opp_hand)
-
-    {shuffled_opp, rng} = det_shuffle(opp_hand ++ opp_lib, rng)
-    {new_opp_hand, new_opp_lib} = Enum.split(shuffled_opp, opp_hand_n)
-
-    my_lib = Map.get(gs.zones, my_lib_key, [])
-    {new_my_lib, rng} = det_shuffle(my_lib, rng)
-
-    new_zones =
-      gs.zones
-      |> Map.put(opp_hand_key, new_opp_hand)
-      |> Map.put(opp_lib_key, new_opp_lib)
-      |> Map.put(my_lib_key, new_my_lib)
-
-    new_objects =
-      gs.objects
-      |> reassign_zone(new_opp_hand, opp_hand_key)
-      |> reassign_zone(new_opp_lib, opp_lib_key)
-      |> reassign_zone(new_my_lib, my_lib_key)
-
-    %{gs | zones: new_zones, objects: new_objects, rng: rng}
-  end
-
-  defp det_shuffle(list, rng) do
-    {tagged, rng2} =
-      Enum.map_reduce(list, rng, fn x, r ->
-        {u, r2} = :rand.uniform_s(r)
-        {{u, x}, r2}
-      end)
-
-    {tagged |> Enum.sort_by(&elem(&1, 0)) |> Enum.map(&elem(&1, 1)), rng2}
-  end
-
-  defp reassign_zone(objects, oids, zone) do
-    Enum.reduce(oids, objects, fn oid, acc ->
-      case Map.fetch(acc, oid) do
-        {:ok, obj} when is_map(obj) ->
-          updated = if Map.has_key?(obj, :zone), do: %{obj | zone: zone}, else: obj
-          Map.put(acc, oid, updated)
-
-        _ ->
-          acc
-      end
-    end)
   end
 
   defp build_decision_ctx(seat_spec, opp_spec, store, opts, extra_client_opts) do
@@ -858,23 +1251,34 @@ defmodule PremeAgents.Recorder do
   defp cancel_unpayable_hybrid_prompt(state, pid, prompt) do
     cancelled_action = state.last_decision_action
 
-    case apply_engine_action(state, pid, {:respond, prompt.id, :cancel}) do
-      {:ok, next_state, frame, logs, events} ->
+    case run_session_action(state, pid, {:respond, prompt.id, :cancel}, source: :auto_cancel) do
+      {:ok, next_state, frame, logs, events, _rec} ->
         next_state = remember_cancelled(next_state, cancelled_action)
         commit_beat(next_state, [frame], logs, nil, events)
 
-      {:error, reason} ->
+      {:error, state, reason, _rec} ->
         stop_as_draw(state, "cancel hybrid error: #{inspect(reason)}")
+
+      {:crash, state, reason, _rec} ->
+        stop_as_crash(state, "cancel hybrid crash: #{inspect(reason)}")
     end
   end
 
   defp legal_actions_for_seat(state, pid) do
+    {legal, _unsure} = legal_actions_with_unsure(state, pid)
+    legal
+  end
+
+  defp legal_actions_with_unsure(state, pid) do
     {legal, stats} = Engine.legal_actions_with_stats(state.engine_state, pid)
     seat_proj = Projection.for_player(state.engine_state, pid)
 
-    legal
-    |> Enum.reject(&MapSet.member?(state.cancelled_actions, &1))
-    |> PremeAgents.ActionDedup.prune_unpayable_unsure(stats.unsure_actions, seat_proj, pid)
+    filtered =
+      legal
+      |> Enum.reject(&MapSet.member?(state.cancelled_actions, &1))
+      |> PremeAgents.ActionDedup.prune_unpayable_unsure(stats.unsure_actions, seat_proj, pid)
+
+    {filtered, stats.unsure_actions}
   end
 
   defp hybrid_alt_payable?(state, pid, prompt_id, alt) do
@@ -898,15 +1302,18 @@ defmodule PremeAgents.Recorder do
   end
 
   defp apply_hybrid_and_drain(state, pid, prompt, alt) do
-    case apply_engine_action(state, pid, {:respond, prompt.id, alt}) do
-      {:ok, state, frame, logs, events} ->
-        {state, frames, logs, events} =
-          drain_immediate_pay_mana(state, pid, [frame], logs, events)
+    case run_session_action(state, pid, {:respond, prompt.id, alt}, source: :auto_prompt) do
+      {:ok, state, frame, logs, events, _rec} ->
+        {state, frames, logs, events, _pay_meta} =
+          drain_immediate_pay_mana(state, pid, [frame], logs, events, nil)
 
         commit_beat(state, frames, logs, nil, events)
 
-      {:error, reason} ->
+      {:error, state, reason, _rec} ->
         stop_as_draw(state, "auto hybrid error: #{inspect(reason)}")
+
+      {:crash, state, reason, _rec} ->
+        stop_as_crash(state, "auto hybrid crash: #{inspect(reason)}")
     end
   end
 

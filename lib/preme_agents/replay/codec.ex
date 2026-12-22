@@ -137,7 +137,31 @@ defmodule PremeAgents.Replay.Codec do
     :field,
     :observation,
     :questions,
-    :label
+    :label,
+    :scripted?,
+    :policy_proposal,
+    :attempted_action,
+    :applied_action,
+    :substituted?,
+    :rolled_back_by,
+    :findings_count,
+    :substitutions,
+    :confirmed_legal?,
+    :recovery,
+    :path,
+    :reason,
+    :rejections,
+    :applied_source,
+    :attempt_index,
+    :attempted,
+    :prompt_fallback,
+    :priority_pass_fallback,
+    :pay_mana_cancel,
+    :optional_cost_fallback,
+    :terminal_failure,
+    :model,
+    :empty,
+    :cancel
   ]
 
   @doc false

@@ -63,6 +63,36 @@ defmodule PremeAgents.Replay do
   @spec schema_version() :: pos_integer()
   def schema_version, do: @schema_version
 
+  @doc """
+  Marks decisions reversed by a later cancellation with the cancelling attempt index.
+  Use the v4 attempts from this same game. Automatic steps can undo earlier beats
+  even when the cancellation itself has no decision reference.
+  """
+  def mark_rollbacks(replay, attempts) do
+    reversed =
+      for %{outcome: {:cancelled, rollback}, attempt_index: index} <- attempts,
+          id <- [index | rollback.rolled_back_attempts],
+          into: %{},
+          do: {id, index}
+
+    by_decision =
+      for %{attempt_index: id, decision_ref: ref} <- attempts,
+          ref != nil,
+          index = reversed[id],
+          into: %{},
+          do: {ref, index}
+
+    update_in(replay.beats, fn beats ->
+      Enum.map(beats, fn
+        %{decision: %{id: ref} = decision} = beat when is_map_key(by_decision, ref) ->
+          %{beat | decision: Map.put(decision, :rolled_back_by, by_decision[ref])}
+
+        beat ->
+          beat
+      end)
+    end)
+  end
+
   @spec save!(t(), Path.t()) :: {:ok, non_neg_integer()}
   def save!(replay, path) when is_map(replay) and is_binary(path) do
     path |> Path.dirname() |> File.mkdir_p!()
@@ -73,8 +103,12 @@ defmodule PremeAgents.Replay do
 
   @spec load(Path.t()) :: {:ok, t()} | {:error, term()}
   def load(path) when is_binary(path) do
-    with {:ok, raw} <- File.read(path),
-         {:ok, decoded} <- Codec.decode_gzip(raw),
+    with {:ok, raw} <- File.read(path), do: decode(raw)
+  end
+
+  @doc "Decode and validate a replay from the same bytes used for a verification check."
+  def decode(raw) when is_binary(raw) do
+    with {:ok, decoded} <- Codec.decode_gzip(raw),
          :ok <- validate_replay(decoded) do
       {:ok, Map.put(decoded, :file_size_bytes, byte_size(raw))}
     end

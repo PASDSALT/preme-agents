@@ -70,7 +70,7 @@ Hosted requests can cost money. Each model receives only the acting player's leg
 
 ### Play with real cards and your own decks
 
-To run games with real *Magic: The Gathering* cards, prepare [PREME at the pinned revision](https://github.com/PASDSALT/preme/tree/6545078f72023d371acb2dc9779df73dedef97ba) separately by following its local card import instructions (initializing its oracle submodule and running `scripts/data.sh`). Then pass the path to that checkout—which holds `data/` and the expanded `templates/`—via `--preme` or `PREME_ROOT`:
+To run games with real *Magic: The Gathering* cards, prepare [PREME at the pinned revision](https://github.com/PASDSALT/preme/tree/2a308c8467c4affc30fd6fb053c58915cf3e6d30) separately by following its local card import instructions (initializing its oracle submodule and running `scripts/data.sh`). Then pass the path to that checkout—which holds `data/` and the expanded `templates/`—via `--preme` or `PREME_ROOT`:
 
 ```sh
 mix preme.play --preme ../preme --deck1 tmp/first.txt --deck2 tmp/second.yaml \
@@ -126,7 +126,7 @@ PREME Agents is an unofficial, independent project. Wizards of the Coast and Scr
 
 The [MIT License](LICENSE) covers the original code, tests, and documentation in this repository. It grants no rights to third-party card data, artwork, rules, or hosted model services, which remain subject to their own terms.
 
-Mix fetches [preme](https://github.com/PASDSALT/preme) (MIT, pinned at `6545078`), [yaml_elixir](https://hex.pm/packages/yaml_elixir) (MIT), and its transitive dependency [yamerl](https://hex.pm/packages/yamerl) (BSD 2-Clause) separately. Each dependency carries its own license.
+Mix fetches [preme](https://github.com/PASDSALT/preme) (MIT, pinned at `2a308c8`), [yaml_elixir](https://hex.pm/packages/yaml_elixir) (MIT), and its transitive dependency [yamerl](https://hex.pm/packages/yamerl) (BSD 2-Clause) separately. Each dependency carries its own license.
 
 ### Training from recorded choices
 

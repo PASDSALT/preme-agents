@@ -26,4 +26,7 @@ defmodule PremeAgents do
 
   @doc "Return the complete PREME TV replay, including both hands and decision traces."
   defdelegate record(deck1, deck2, opts), to: Recorder
+
+  @doc "Return `{:ok, replay, diagnostics}` including Reproducer v4 attempts, findings, and store digest."
+  defdelegate record_with_diagnostics(deck1, deck2, opts), to: Recorder
 end

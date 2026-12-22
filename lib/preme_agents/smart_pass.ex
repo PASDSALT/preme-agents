@@ -300,7 +300,7 @@ defmodule PremeAgents.SmartPass do
           %{abilities: abs} ->
             Enum.any?(abs, fn ab ->
               Map.get(ab, :id) == ab_id and
-                String.contains?(String.downcase(Map.get(ab, :text, "")), "during your upkeep")
+                String.contains?(String.downcase(ab[:text] || ""), "during your upkeep")
             end)
 
           _ ->
