@@ -6,7 +6,7 @@ defmodule PremeAgents.D3RecordingFieldsTest do
   alias PremeAgents.{DecisionClient, Demo, PremeCompat, Provenance, Replay}
   alias PremeAgents.Decks.Deck
 
-  test "PremeCompat.check/0 passes on preme 62ccc6f" do
+  test "PremeCompat.check/0 passes on preme ae2bb8c" do
     assert :ok = PremeCompat.check()
     assert :ok = PremeCompat.check!()
   end
@@ -14,6 +14,13 @@ defmodule PremeAgents.D3RecordingFieldsTest do
   @tag :tmp_dir
   test "Provenance stamps replay and diagnostics and survives Replay roundtrip", %{tmp_dir: dir} do
     stamp = Provenance.current()
+
+    assert {stamp.preme_rev, stamp.preme_dirty?} ==
+             Provenance.git_state(Provenance.checkout_dir(Preme, "PREME_PATH"))
+
+    assert {stamp.preme_agents_rev, stamp.preme_agents_dirty?} ==
+             Provenance.git_state(Provenance.checkout_dir(PremeAgents, "PREME_AGENTS_PATH"))
+
     assert is_binary(stamp.preme_rev) and byte_size(stamp.preme_rev) == 40
     assert is_boolean(stamp.preme_dirty?)
     assert is_binary(stamp.preme_agents_rev) and byte_size(stamp.preme_agents_rev) == 40
@@ -240,6 +247,71 @@ defmodule PremeAgents.D3RecordingFieldsTest do
       {:req_seen, kind, qs, items?} -> drain_reqs([{kind, qs, items?} | acc])
     after
       0 -> Enum.reverse(acc)
+    end
+  end
+
+  @tag :tmp_dir
+  test "git states track distinct commits and uncommitted files", %{tmp_dir: dir} do
+    revisions =
+      for name <- ["engine", "agents"] do
+        root = Path.join(dir, name)
+        File.mkdir!(root)
+
+        git = fn args ->
+          {out, 0} = System.cmd("git", ["-C", root | args])
+          String.trim(out)
+        end
+
+        git.(["init", "-q", "-b", "main"])
+
+        git.([
+          "-c",
+          "user.name=test",
+          "-c",
+          "user.email=test@example.org",
+          "commit",
+          "--allow-empty",
+          "-m",
+          name
+        ])
+
+        rev = git.(["rev-parse", "HEAD"])
+        assert {^rev, false} = Provenance.git_state(root)
+        File.write!(Path.join(root, "dirty"), "x")
+        assert {^rev, true} = Provenance.git_state(root)
+        rev
+      end
+
+    assert length(Enum.uniq(revisions)) == 2
+  end
+
+  test "permanent abilities do not hide the cast" do
+    for {name, text} <- [
+          {"Kami of Ancient Law", "Destroy target enchantment."},
+          {"Plagued Rusalka", "Target creature gets -1/-1."},
+          {"Tin Street Hooligan", "Destroy target artifact."},
+          {"Mystic Snake", "Counter target spell."},
+          {"Mesmeric Fiend", "Target opponent reveals their hand. Exile a card."}
+        ] do
+      obj = %{
+        object_id: 1,
+        name: name,
+        owner_id: :a,
+        types: [:creature],
+        abilities: [%{text: text}]
+      }
+
+      proj = %{
+        battlefield: [],
+        command: [],
+        stack: [],
+        exile: [],
+        turn_order: [:a, :b],
+        players: %{a: %{hand: [obj], graveyard: []}, b: %{hand: [], graveyard: []}}
+      }
+
+      assert [{:cast_spell, 1}] ==
+               PremeAgents.ActionDedup.prune_redundant_actions([{:cast_spell, 1}], proj)
     end
   end
 end

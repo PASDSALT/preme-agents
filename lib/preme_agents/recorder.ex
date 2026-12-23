@@ -23,7 +23,7 @@ defmodule PremeAgents.Recorder do
   alias PremeAgents.Decks.Deck
   alias PremeAgents.Matchup
   alias PremeAgents.ModelContext
-  alias PremeAgents.Provenance
+  alias PremeAgents.CompiledProvenance
   alias PremeAgents.Replay
   alias PremeAgents.SmartPass
 
@@ -81,6 +81,7 @@ defmodule PremeAgents.Recorder do
   end
 
   defp run(deck1, deck2, opts, recording?) do
+    if recording?, do: CompiledProvenance.verify!()
     store = Keyword.fetch!(opts, :card_store)
     pool = Keyword.fetch!(opts, :pool)
     spec = Matchup.build(deck1, deck2, opts)
@@ -159,7 +160,7 @@ defmodule PremeAgents.Recorder do
       }
 
       finished = loop(runner_state)
-      provenance = if recording?, do: Provenance.current(), else: nil
+      provenance = if recording?, do: CompiledProvenance.verify!(), else: nil
       replay = build_replay(finished, spec, deck1, deck2, opts, provenance)
       diagnostics = build_diagnostics(finished, spec, engine_decks, store, provenance)
       {:ok, Replay.mark_rollbacks(replay, diagnostics.attempts), diagnostics}
@@ -1146,6 +1147,10 @@ defmodule PremeAgents.Recorder do
       event: Keyword.get(opts, :event, deck1.event || deck2.event),
       story: Keyword.get(opts, :story),
       adaptations: Keyword.get(opts, :adaptations, collect_adaptations(deck1, deck2)),
+      decision_options:
+        Map.new(state.decision_ctxs, fn {pid, ctx} ->
+          {pid, Map.take(ctx, [:temperature, :debias_margin, :combat_math?])}
+        end),
       recorded_at: DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601(),
       provenance: provenance,
       mode: spec.mode,

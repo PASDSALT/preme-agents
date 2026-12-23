@@ -25,6 +25,13 @@ defmodule PremeAgents.Provenance do
     }
   end
 
+  @doc false
+  def sources(roots) do
+    for root <- roots, root, path <- Path.wildcard(Path.join(root, "lib/**/*.ex")) do
+      {path, :crypto.hash(:sha256, File.read!(path))}
+    end
+  end
+
   @spec checkout_dir(module(), String.t()) :: String.t() | nil
   def checkout_dir(mod, env_var) do
     from_source(mod) || from_env(env_var)
@@ -84,5 +91,24 @@ defmodule PremeAgents.Provenance do
       parent = Path.dirname(expanded)
       if parent == expanded, do: nil, else: find_git_root(parent)
     end
+  end
+end
+
+defmodule PremeAgents.CompiledProvenance do
+  @moduledoc false
+  alias PremeAgents.Provenance
+
+  @stamp Provenance.current()
+  @roots for {mod, env} <- [{Preme, "PREME_PATH"}, {PremeAgents, "PREME_AGENTS_PATH"}],
+             do: Provenance.checkout_dir(mod, env)
+  @sources Provenance.sources(@roots)
+  def __mix_recompile__?,
+    do: @stamp != Provenance.current() or @sources != Provenance.sources(@roots)
+
+  def verify! do
+    if __mix_recompile__?(),
+      do: raise("recording refused: source or revision changed since compilation")
+
+    @stamp
   end
 end

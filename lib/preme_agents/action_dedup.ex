@@ -678,10 +678,12 @@ defmodule PremeAgents.ActionDedup do
 
   defp check_self_counterspell(_, _proj), do: false
 
+  defp spell?(obj), do: Enum.any?(List.wrap(obj[:types]), &(&1 in [:instant, :sorcery]))
+
   defp pure_counterspell?(obj) do
     abs = Map.get(obj, :abilities, [])
 
-    abs != [] and
+    spell?(obj) and abs != [] and
       Enum.any?(abs, fn ab ->
         down = String.downcase(ab[:text] || "")
         String.contains?(down, "counter target") and String.contains?(down, "spell")
@@ -798,6 +800,9 @@ defmodule PremeAgents.ActionDedup do
         Regex.match?(~r/exile (?:another )?target nonland permanent/, text)
 
     cond do
+      not spell?(obj) and "Aura" not in List.wrap(obj[:subtypes]) ->
+        false
+
       etb_exile_enchantment? ->
         opp_perms = Enum.filter(bf, &(&1.controller_id != ctrl))
         not Enum.any?(opp_perms, &(:land not in Map.get(&1, :types, [])))
@@ -866,7 +871,7 @@ defmodule PremeAgents.ActionDedup do
         (String.contains?(text, "discard") or String.contains?(text, "exile")) and
         not Enum.any?(["damage", "draw", "create ", "search "], &String.contains?(text, &1))
 
-    if pure_hand_discard? do
+    if spell?(obj) and pure_hand_discard? do
       opp_id = Enum.find(Map.get(proj, :turn_order, []), &(&1 != ctrl))
       opp_hand = if opp_id, do: get_in(proj, [:players, opp_id, :hand]), else: nil
 

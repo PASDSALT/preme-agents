@@ -532,6 +532,21 @@ defmodule PremeAgents.DecisionClientTest do
     end
   end
 
+  test "partition records per-card yes probabilities" do
+    proj = sample_proj()
+    [card | _] = proj.players["seat1"].hand
+    cards = for id <- 101..106, do: %{card | object_id: id, name: "Card #{id}"}
+    ctx = reply_ctx(fn qs -> Map.new(qs, fn {k, _} -> {k, %{"noul" => 0.9}} end) end, :single)
+    prompt = %{id: 1, kind: :scry, message: "Scry 6", options: %{cards: cards}}
+    {_, trace, _} = DecisionClient.answer_prompt(proj, prompt, [], ctx)
+    assert length(trace.sub_decisions) == 6
+
+    for sub <- trace.sub_decisions do
+      assert sub.yes_answer
+      assert_in_delta sub.yes_prob, 0.9, 0.0001
+    end
+  end
+
   test "a partial partition reply does not decide the remaining cards" do
     proj = sample_proj()
     [card | _] = proj.players["seat1"].hand

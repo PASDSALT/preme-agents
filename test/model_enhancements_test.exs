@@ -4859,7 +4859,7 @@ defmodule PremeAgents.ModelEnhancementsTest do
     assert ActionDedup.prune_redundant_actions(
              [:pass_priority, {:cast_spell, 1415, %{using: :normal}}],
              p_oring
-           ) == [:pass_priority]
+           ) == [:pass_priority, {:cast_spell, 1415, %{using: :normal}}]
 
     # 4. Bounce target tags: PERMANENTLY DESTROYS TOKEN vs CAUTION re-trigger ETB
     broodmate =

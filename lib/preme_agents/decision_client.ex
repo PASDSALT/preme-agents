@@ -6800,7 +6800,13 @@ defmodule PremeAgents.DecisionClient do
            not (is_map(answers) and valid_answer?(q, answers[key]))
          end) do
       nil ->
-        {:ok, answers, meta, ctx}
+        requests =
+          Enum.map(
+            meta.prompt_requests,
+            &Map.put(&1, :answers, Map.take(answers, Map.keys(questions)))
+          )
+
+        {:ok, answers, %{meta | prompt_requests: requests}, ctx}
 
       {key, _} ->
         reason = {:invalid_answer, key}
