@@ -81,7 +81,7 @@ defmodule PremeAgents.Recorder do
   end
 
   defp run(deck1, deck2, opts, recording?) do
-    if recording?, do: CompiledProvenance.verify!()
+    start_stamp = if recording?, do: CompiledProvenance.verify!()
     store = Keyword.fetch!(opts, :card_store)
     pool = Keyword.fetch!(opts, :pool)
     spec = Matchup.build(deck1, deck2, opts)
@@ -160,7 +160,7 @@ defmodule PremeAgents.Recorder do
       }
 
       finished = loop(runner_state)
-      provenance = if recording?, do: CompiledProvenance.verify!(), else: nil
+      provenance = if recording?, do: CompiledProvenance.verify!(start_stamp), else: nil
       replay = build_replay(finished, spec, deck1, deck2, opts, provenance)
       diagnostics = build_diagnostics(finished, spec, engine_decks, store, provenance)
       {:ok, Replay.mark_rollbacks(replay, diagnostics.attempts), diagnostics}
@@ -1151,6 +1151,21 @@ defmodule PremeAgents.Recorder do
         Map.new(state.decision_ctxs, fn {pid, ctx} ->
           {pid, Map.take(ctx, [:temperature, :debias_margin, :combat_math?])}
         end),
+      unrecorded_options:
+        for(
+          {seat, key} <- [{"seat1", :seat1_client_opts}, {"seat2", :seat2_client_opts}],
+          option <- Keyword.keys(Keyword.get(opts, key, [])),
+          option in [
+            :deck_strategy,
+            :opponent_deck_strategy,
+            :seed,
+            :tactical_hints?,
+            :mulligan_summary?,
+            :tactical_snapshot?,
+            :crackback_hint?
+          ],
+          do: {seat, option}
+        ),
       recorded_at: DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601(),
       provenance: provenance,
       mode: spec.mode,

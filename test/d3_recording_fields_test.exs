@@ -31,6 +31,7 @@ defmodule PremeAgents.D3RecordingFieldsTest do
     {:ok, replay, diag} =
       PremeAgents.record_with_diagnostics(a, b, [seed: 43, max_turns: 2] ++ setup)
 
+    stamp = Map.put(stamp, :build_check, :fixture)
     assert replay.provenance == stamp
     assert diag.provenance == stamp
 
