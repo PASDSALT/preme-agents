@@ -31,6 +31,7 @@ defmodule PremeAgents.D3RecordingFieldsTest do
     {:ok, replay, diag} =
       PremeAgents.record_with_diagnostics(a, b, [seed: 43, max_turns: 2] ++ setup)
 
+    assert replay.unrecorded_options == []
     stamp = Map.put(stamp, :build_check, :fixture)
     assert replay.provenance == stamp
     assert diag.provenance == stamp
@@ -332,6 +333,23 @@ defmodule PremeAgents.D3RecordingFieldsTest do
     end
   end
 
+  test "unsupported seat options retain their names without storing private values" do
+    {a, b, setup} = Demo.setup()
+
+    {:ok, replay} =
+      PremeAgents.record(
+        a,
+        b,
+        [
+          seed: 7,
+          max_turns: 1,
+          seat2_client_opts: [deck_strategy: "custom", tactical_hints?: false]
+        ] ++ setup
+      )
+
+    assert replay.unrecorded_options == [{"seat2", :deck_strategy}, {"seat2", :tactical_hints?}]
+  end
+
   test "priority and prompt object labels do not depend on keyword enumeration" do
     {_, _, setup} = Demo.setup()
     {:ok, card} = CardStore.fetch_by_name(setup[:card_store], "Trial Kite 1")
@@ -354,7 +372,15 @@ defmodule PremeAgents.D3RecordingFieldsTest do
           backend: :local,
           local_scorer: fn req ->
             obj = hd(req.proj.battlefield)
-            send(self(), {:text, Preme.Playtest.StateFormatter.short_obj_label(obj, obj.object_id)})
+
+            text =
+              if req.kind == :attackers do
+                inspect(req.questions)
+              else
+                Preme.Playtest.StateFormatter.short_obj_label(obj, obj.object_id)
+              end
+
+            send(self(), {:text, text})
 
             {:ok,
              Map.new(req.questions, fn {k, q} ->
@@ -372,7 +398,11 @@ defmodule PremeAgents.D3RecordingFieldsTest do
 
       DecisionClient.answer_prompt(
         view,
-        %{id: 1, kind: :confirm_may, options: %{description: "sacrifice a creature"}},
+        %{
+          id: 1,
+          kind: :declare_attackers,
+          options: %{candidates: [hd(view.battlefield).object_id], valid_targets: [{:player, :b}]}
+        },
         [],
         ctx
       )
