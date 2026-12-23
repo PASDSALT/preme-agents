@@ -331,4 +331,57 @@ defmodule PremeAgents.D3RecordingFieldsTest do
       assert proj.players.b.hand == %{count: 4}
     end
   end
+
+  test "priority and prompt observations do not depend on keyword enumeration" do
+    {_, _, setup} = Demo.setup()
+    {:ok, card} = CardStore.fetch_by_name(setup[:card_store], "Trial Kite 1")
+    {:ok, land} = CardStore.fetch_by_name(setup[:card_store], "Tidal Shelf")
+
+    {:ok, state, _} =
+      Preme.Engine.from_setup(%{
+        turn_order: [:a, :b],
+        players: %{a: %{battlefield: [%{card_def: card}], hand: [%{card_def: land}]}, b: %{}},
+        seed: 5
+      })
+
+    proj = Preme.Projection.for_player(state, :a)
+
+    ask = fn keywords ->
+      view = Map.update!(proj, :battlefield, fn [obj] -> [%{obj | keywords: keywords}] end)
+
+      ctx =
+        DecisionClient.new_ctx(
+          backend: :local,
+          local_scorer: fn req ->
+            send(self(), {:text, req.observation})
+
+            {:ok,
+             Map.new(req.questions, fn {k, q} ->
+               {k,
+                if(q["type"] == "noul",
+                  do: %{"noul" => 0.9},
+                  else: %{"probabilities" => Map.new(Map.keys(q["criteria"]), &{&1, 0.5})}
+                )}
+             end)}
+          end
+        )
+
+      DecisionClient.choose_action(view, Preme.Engine.legal_actions(state, :a), [], ctx)
+      assert_received {:text, priority}
+
+      DecisionClient.answer_prompt(
+        view,
+        %{id: 1, kind: :confirm_may, options: %{description: "sacrifice a creature"}},
+        [],
+        ctx
+      )
+
+      assert_received {:text, prompt}
+      {priority, prompt}
+    end
+
+    expected = ask.([:flying, :lifelink])
+    assert expected == ask.([:lifelink, :flying])
+    assert elem(expected, 1) =~ ~r/flying.*lifelink/i
+  end
 end

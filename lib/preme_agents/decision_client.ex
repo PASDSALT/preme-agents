@@ -6736,6 +6736,7 @@ defmodule PremeAgents.DecisionClient do
     }
 
     prompt_req = %{
+      offered_actions: for({key, action, _, _} <- req.items || [], do: {key, action}),
       field: questions |> Map.keys() |> List.first() || "local",
       model: ctx.model,
       observation: input,

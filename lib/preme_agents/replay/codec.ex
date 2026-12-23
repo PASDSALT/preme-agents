@@ -146,6 +146,7 @@ defmodule PremeAgents.Replay.Codec do
     :summoning_sick_ids,
     :provenance,
     :unrecorded_options,
+    :offered_actions,
     :build_check,
     :fixture,
     :verified,
