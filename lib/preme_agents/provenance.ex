@@ -196,7 +196,8 @@ defmodule PremeAgents.CompiledProvenance do
     paths
   end
 
-  defp archive!(dir, mod, variable, rev) do
+  @doc false
+  def archive!(dir, mod, variable, rev) do
     path = Path.join(dir, variable)
     File.mkdir!(path)
     {tar, 0} = System.cmd("git", ["-C", Provenance.checkout_dir(mod, variable), "archive", rev])

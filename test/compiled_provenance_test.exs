@@ -63,28 +63,79 @@ defmodule PremeAgents.CompiledProvenanceTest do
     end
   end
 
-  test "the recorder refuses a stale engine or dependency before the first attempt" do
-    {a, b, setup} = Demo.setup()
-    key = {CompiledProvenance, Provenance.current()}
-    previous = :persistent_term.get(key, nil)
-    Application.delete_env(:preme_agents, :recording_fixtures)
+  @tag :tmp_dir
+  test "the reference archives the requested revision even when HEAD moves", %{tmp_dir: dir} do
+    git = fn args ->
+      {out, 0} =
+        System.cmd(
+          "git",
+          ["-C", dir, "-c", "user.name=Test", "-c", "user.email=test@example.org" | args],
+          stderr_to_stdout: true
+        )
+
+      String.trim(out)
+    end
+
+    git.(["init"])
+
+    [first, _] =
+      for value <- ["first", "second"] do
+        File.write!(Path.join(dir, "version"), value)
+        git.(["add", "version"])
+        git.(["commit", "-m", value])
+        git.(["rev-parse", "HEAD"])
+      end
+
+    old = System.get_env("GIT_DIR")
 
     try do
-      for mod <- [Preme, YamlElixir] do
-        # Replace the cached clean reference with a different executable identity.
-        :persistent_term.put(key, %{mod => <<0>>})
+      System.put_env("GIT_DIR", Path.join(dir, ".git"))
+      archive = CompiledProvenance.archive!(dir, PremeAgents, "PREME_AGENTS_PATH", first)
+      assert File.read!(Path.join(archive, "version")) == "first"
+    after
+      if old, do: System.put_env("GIT_DIR", old), else: System.delete_env("GIT_DIR")
+    end
+  end
 
-        assert_raise RuntimeError, ~r/stale or changed modules/, fn ->
-          PremeAgents.record(
-            a,
-            b,
-            [on_attempt: fn _ -> flunk("game already started") end] ++ setup
+  @tag timeout: 240_000
+  test "a real offline build rejects changed loaded engine and YAML code" do
+    previous = Application.get_env(:preme_agents, :recording_fixtures)
+    Application.delete_env(:preme_agents, :recording_fixtures)
+    old = Code.compiler_options(ignore_module_conflict: true)
+
+    try do
+      stamp = CompiledProvenance.verify!()
+      assert stamp.build_check == :verified
+
+      for mod <- [Preme, YamlElixir] do
+        {^mod, original, file} = :code.get_object_code(mod)
+
+        try do
+          Code.compile_string(
+            "defmodule #{inspect(mod)} do
+ def changed?, do: true
+end",
+            List.to_string(mod.module_info(:compile)[:source])
           )
+
+          assert mod.changed?()
+
+          error =
+            assert_raise RuntimeError, ~r/stale or changed modules/, fn ->
+              CompiledProvenance.verify!()
+            end
+
+          assert error.message =~ inspect(mod)
+        after
+          :code.purge(mod)
+          {:module, ^mod} = :code.load_binary(mod, file, original)
         end
+
+        assert ^stamp = CompiledProvenance.verify!()
       end
     after
-      if previous, do: :persistent_term.put(key, previous), else: :persistent_term.erase(key)
-      Application.put_env(:preme_agents, :recording_fixtures, true)
+      Code.compiler_options(old)
+      Application.put_env(:preme_agents, :recording_fixtures, previous)
     end
   end
 end

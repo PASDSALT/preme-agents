@@ -343,11 +343,15 @@ defmodule PremeAgents.D3RecordingFieldsTest do
         [
           seed: 7,
           max_turns: 1,
-          seat2_client_opts: [deck_strategy: "custom", tactical_hints?: false]
+          seat2_client_opts: [deck_strategy: "custom", seed: 9, tactical_hints?: false]
         ] ++ setup
       )
 
-    assert replay.unrecorded_options == [{"seat2", :deck_strategy}, {"seat2", :tactical_hints?}]
+    assert replay.unrecorded_options == [
+             {"seat2", :deck_strategy},
+             {"seat2", :seed},
+             {"seat2", :tactical_hints?}
+           ]
   end
 
   test "priority and prompt object labels do not depend on keyword enumeration" do
