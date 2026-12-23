@@ -5757,51 +5757,29 @@ defmodule PremeAgents.ModelEnhancementsTest do
 
     assert ModelContext.format_view(base_proj(), %{}, events_fd_same_oid) =~ "seat1 blocked (1)"
 
-    # Raw DeclareBlockers annotation resolves nil blocker refs accurately for both 1x2 and 2x1
-    raw_one = %Preme.Events.DeclareBlockers{player_id: "seat1", blockers: %{96 => [1, 2]}}
-    raw_two = %Preme.Events.DeclareBlockers{player_id: "seat1", blockers: %{96 => [1], 97 => [2]}}
-
-    projected_nil = [
+    # Two distinct face-down blockers (name: nil) -> blocked (2), and face-down attackers (name: nil) format cleanly
+    events_fd_two_oids = [
+      %{
+        type: :declare_attackers,
+        player_id: "seat2",
+        attackers: [
+          %{attacker: %{object_id: 11, name: nil}, target: {:player, "seat1"}},
+          %{attacker: %{object_id: 12, name: nil}, target: {:player, "seat1"}}
+        ]
+      },
       %{
         type: :declare_blockers,
         player_id: "seat1",
         blockers: [
-          %{blocker: nil, attacker: %{object_id: 1, name: "A1"}},
-          %{blocker: nil, attacker: %{object_id: 2, name: "A2"}}
+          %{blocker: %{object_id: 96, name: nil}, attacker: %{object_id: 11, name: nil}},
+          %{blocker: %{object_id: 97, name: nil}, attacker: %{object_id: 12, name: nil}}
         ]
       }
     ]
 
-    annotated_one = ModelContext.annotate_declare_blockers(projected_nil, [raw_one])
-    annotated_two = ModelContext.annotate_declare_blockers(projected_nil, [raw_two])
-    assert ModelContext.format_view(base_proj(), %{}, annotated_one) =~ "seat1 blocked (1)"
-    assert ModelContext.format_view(base_proj(), %{}, annotated_two) =~ "seat1 blocked (2)"
-    # Preserves secrecy: face-down blocker name remains nil
-    assert Enum.all?(hd(annotated_one).blockers, &is_nil(&1.blocker.name))
-
-    # format_view also resolves anonymous nil blocker refs from current proj.combat
-    proj_combat_one =
-      base_proj(%{
-        combat: %{
-          attackers: [
-            %{attacker_id: 1, blocked_by: [96]},
-            %{attacker_id: 2, blocked_by: [96]}
-          ]
-        }
-      })
-
-    proj_combat_two =
-      base_proj(%{
-        combat: %{
-          attackers: [
-            %{attacker_id: 1, blocked_by: [96]},
-            %{attacker_id: 2, blocked_by: [97]}
-          ]
-        }
-      })
-
-    assert ModelContext.format_view(proj_combat_one, %{}, projected_nil) =~ "seat1 blocked (1)"
-    assert ModelContext.format_view(proj_combat_two, %{}, projected_nil) =~ "seat1 blocked (2)"
+    obs_fd = ModelContext.format_view(base_proj(), %{}, events_fd_two_oids)
+    assert obs_fd =~ "seat2 attacked (2)"
+    assert obs_fd =~ "seat1 blocked (2)"
   end
 
   test "dedup distinguishes targets_by_slot, targeted Auras on identical hosts, and stack ability sources" do

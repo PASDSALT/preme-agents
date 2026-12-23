@@ -70,10 +70,10 @@ Hosted requests can cost money. Each model receives only the acting player's leg
 
 ### Play with real cards and your own decks
 
-To run games with real *Magic: The Gathering* cards, prepare [PREME at the pinned revision](https://github.com/PASDSALT/preme/tree/2a308c8467c4affc30fd6fb053c58915cf3e6d30) separately by following its local card import instructions (initializing its oracle submodule and running `scripts/data.sh`). Then pass the path to that checkout—which holds `data/` and the expanded `templates/`—via `--preme` or `PREME_ROOT`:
+To run games with real *Magic: The Gathering* cards, prepare a local PREME checkout at commit `62ccc6f` or later (the GitHub `ref:` pin in `mix.exs` remains at `2a308c8` until `62ccc6f` is published; point `PREME_PATH` at your local `62ccc6f` checkout when compiling and running — `preme-agents` checks at application startup and fails immediately if given an older PREME). Follow PREME's local card import instructions (`scripts/import_patterns.exs` / `scripts/data.sh`), then pass the path to that checkout—which holds `data/` and the expanded `templates/`—via `--preme` or `PREME_ROOT` (and `PREME_PATH` for Mix):
 
 ```sh
-mix preme.play --preme ../preme --deck1 tmp/first.txt --deck2 tmp/second.yaml \
+PREME_PATH=../preme mix preme.play --preme ../preme --deck1 tmp/first.txt --deck2 tmp/second.yaml \
   --seed 81 --record tmp/game.json.gz
 ```
 

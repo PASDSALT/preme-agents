@@ -139,182 +139,6 @@ defmodule PremeAgents.ModelContext do
   end
 
   @doc """
-  Annotates projected `:declare_blockers` events with public battlefield
-  blocker object IDs and exact distinct blocker counts from the corresponding
-  raw `%Preme.Events.DeclareBlockers{}` engine events.
-
-  Face-down creatures on the battlefield have public object IDs in
-  `proj.battlefield`, but `Preme.Projection.filter_events/4` omits their
-  `blocker` ref because face-down permanents have no name. Restoring the
-  public `object_id` (keeping `name: nil`) lets play history distinguish one
-  face-down creature blocking two attackers (`blocked (1)`) from two face-down
-  creatures each blocking one attacker (`blocked (2)`).
-  """
-  @spec annotate_declare_blockers([map()], [term()]) :: [map()]
-  def annotate_declare_blockers(filtered_events, raw_events)
-      when is_list(filtered_events) and is_list(raw_events) do
-    raw_blockers =
-      Enum.filter(raw_events, &match?(%Preme.Events.DeclareBlockers{}, &1))
-
-    if raw_blockers == [] do
-      filtered_events
-    else
-      {annotated_rev, _remaining} =
-        Enum.reduce(filtered_events, {[], raw_blockers}, fn
-          %{type: :declare_blockers, player_id: pid, blockers: blks} = ev,
-          {acc, [%Preme.Events.DeclareBlockers{player_id: pid, blockers: raw_map} | rest]}
-          when is_list(blks) and is_map(raw_map) ->
-            annotated = apply_raw_blockers(ev, blks, raw_map)
-            {[annotated | acc], rest}
-
-          ev, {acc, rem_raw} ->
-            {[ev | acc], rem_raw}
-        end)
-
-      Enum.reverse(annotated_rev)
-    end
-  end
-
-  defp apply_raw_blockers(ev, blks, raw_map) do
-    raw_bids =
-      for {bid, aids} <- Enum.sort_by(raw_map, &elem(&1, 0)),
-          _aid <- aids,
-          do: bid
-
-    updated_blks =
-      if length(raw_bids) == length(blks) do
-        Enum.zip_with(blks, raw_bids, fn entry, bid ->
-          case Map.get(entry, :blocker) do
-            nil -> Map.put(entry, :blocker, %{object_id: bid, name: nil})
-            %{object_id: nil} = b -> Map.put(entry, :blocker, %{b | object_id: bid})
-            _ -> entry
-          end
-        end)
-      else
-        blks
-      end
-
-    ev
-    |> Map.put(:blockers, updated_blks)
-    |> Map.put(:distinct_blockers, map_size(raw_map))
-  end
-
-  @doc """
-  Resolves anonymous `:declare_blockers` entries in the current combat using
-  `combat.attackers[*].blocked_by` when `raw_events` were not available (for
-  example when called through `PremeAgents.Policy` or direct `format_view/3`).
-  """
-  @spec annotate_declare_blockers_from_combat([map()], map() | nil, integer() | nil) :: [map()]
-  def annotate_declare_blockers_from_combat(events, combat, current_turn \\ nil)
-
-  def annotate_declare_blockers_from_combat(events, %{attackers: attackers}, current_turn)
-      when is_list(events) and is_list(attackers) do
-    combat_pairs =
-      for atk <- attackers,
-          aid = Map.get(atk, :attacker_id),
-          is_integer(aid),
-          bid <- Map.get(atk, :blocked_by, []),
-          is_integer(bid),
-          do: {bid, aid}
-
-    if combat_pairs == [] do
-      events
-    else
-      last_idx =
-        events
-        |> Enum.with_index()
-        |> Enum.reduce(nil, fn
-          {%{type: :declare_blockers}, idx}, _ -> idx
-          _, acc -> acc
-        end)
-
-      if is_nil(last_idx) do
-        events
-      else
-        resolve_last_declare_blockers(events, last_idx, combat_pairs, current_turn)
-      end
-    end
-  end
-
-  def annotate_declare_blockers_from_combat(events, _combat, _current_turn), do: events
-
-  defp resolve_last_declare_blockers(events, last_idx, combat_pairs, current_turn) do
-    {ev_turn, _} =
-      events
-      |> Enum.take(last_idx + 1)
-      |> Enum.reduce({nil, 0}, fn
-        %{type: :turn_started, turn_number: t}, {_cur, i} -> {t, i + 1}
-        _, {cur, i} -> {cur, i + 1}
-      end)
-
-    same_turn? = is_nil(current_turn) or is_nil(ev_turn) or ev_turn == current_turn
-
-    if same_turn? do
-      List.update_at(events, last_idx, fn
-        %{type: :declare_blockers, blockers: blks} = ev
-        when is_list(blks) and blks != [] and not is_map_key(ev, :distinct_blockers) ->
-          maybe_annotate_from_combat_pairs(ev, blks, combat_pairs)
-
-        ev ->
-          ev
-      end)
-    else
-      events
-    end
-  end
-
-  defp maybe_annotate_from_combat_pairs(ev, blks, combat_pairs) do
-    has_anon? =
-      Enum.any?(blks, fn entry ->
-        case Map.get(entry, :blocker) do
-          %{object_id: oid} when is_integer(oid) -> false
-          oid when is_integer(oid) -> false
-          _ -> not is_integer(Map.get(entry, :blocker_id))
-        end
-      end)
-
-    ev_aids =
-      blks
-      |> Enum.map(fn entry ->
-        case Map.get(entry, :attacker) do
-          %{object_id: aid} when is_integer(aid) -> aid
-          aid when is_integer(aid) -> aid
-          _ -> nil
-        end
-      end)
-
-    combat_aids = Enum.map(combat_pairs, &elem(&1, 1))
-    combat_pair_set = MapSet.new(combat_pairs)
-
-    known_pairs_match? =
-      Enum.all?(blks, fn entry ->
-        bid =
-          case Map.get(entry, :blocker) do
-            %{object_id: oid} when is_integer(oid) -> oid
-            oid when is_integer(oid) -> oid
-            _ -> Map.get(entry, :blocker_id)
-          end
-
-        aid =
-          case Map.get(entry, :attacker) do
-            %{object_id: id} when is_integer(id) -> id
-            id when is_integer(id) -> id
-            _ -> nil
-          end
-
-        is_nil(bid) or MapSet.member?(combat_pair_set, {bid, aid})
-      end)
-
-    if has_anon? and Enum.all?(ev_aids, &is_integer/1) and
-         Enum.sort(ev_aids) == Enum.sort(combat_aids) and known_pairs_match? do
-      distinct = combat_pairs |> Enum.map(&elem(&1, 0)) |> Enum.uniq() |> length()
-      Map.put(ev, :distinct_blockers, distinct)
-    else
-      ev
-    end
-  end
-
-  @doc """
   Formats the full plain-text observation for `proj` using deck metadata and
   legal notepad state in `ctx`, plus `recent_events` (player-filtered).
   """
@@ -323,13 +147,6 @@ defmodule PremeAgents.ModelContext do
     me = proj.viewer_id
     other_ids = Enum.reject(proj.turn_order, &(&1 == me))
     player_order = if me in proj.turn_order, do: [me | other_ids], else: proj.turn_order
-
-    resolved_recent =
-      annotate_declare_blockers_from_combat(
-        recent_events,
-        Map.get(proj, :combat),
-        Map.get(proj, :turn_number)
-      )
 
     [
       format_matchup_block(proj, ctx, me, List.first(other_ids)),
@@ -344,7 +161,7 @@ defmodule PremeAgents.ModelContext do
       format_graveyards(proj),
       format_exile(Map.get(proj, :exile, []), player_order),
       format_known_opp_hand(Map.get(ctx, :known_opp_hand, [])),
-      format_recent_plays(resolved_recent, ctx)
+      format_recent_plays(recent_events, ctx)
     ]
     |> Enum.reject(&(&1 == ""))
     |> Enum.join("\n\n")
@@ -1660,11 +1477,6 @@ defmodule PremeAgents.ModelContext do
   defp summarize_play(%{type: :declare_attackers, player_id: pid, attackers: atks})
        when is_list(atks) and atks != [] do
     "#{pid} attacked (#{length(atks)})"
-  end
-
-  defp summarize_play(%{type: :declare_blockers, player_id: pid, distinct_blockers: n})
-       when is_integer(n) and n > 0 do
-    "#{pid} blocked (#{n})"
   end
 
   defp summarize_play(%{type: :declare_blockers, player_id: pid, blockers: blks})

@@ -5,7 +5,7 @@ defmodule PremeAgents.Policy do
   decision traces. Never log the context itself, which can contain credentials.
   """
   @behaviour Preme.Playtest.Policy
-  alias PremeAgents.{DecisionClient, ModelContext}
+  alias PremeAgents.DecisionClient
 
   def new_ctx(opts \\ []) do
     opts |> DecisionClient.new_ctx() |> Map.put(:on_trace, opts[:on_trace])
@@ -13,26 +13,12 @@ defmodule PremeAgents.Policy do
 
   @impl true
   def choose_action(view, actions, events, ctx) do
-    resolved =
-      ModelContext.annotate_declare_blockers_from_combat(
-        events,
-        Map.get(view, :combat),
-        Map.get(view, :turn_number)
-      )
-
-    DecisionClient.choose_action(view, actions, resolved, ctx) |> unpack()
+    DecisionClient.choose_action(view, actions, events, ctx) |> unpack()
   end
 
   @impl true
   def answer_prompt(view, prompt, events, ctx) do
-    resolved =
-      ModelContext.annotate_declare_blockers_from_combat(
-        events,
-        Map.get(view, :combat),
-        Map.get(view, :turn_number)
-      )
-
-    DecisionClient.answer_prompt(view, prompt, resolved, ctx) |> unpack()
+    DecisionClient.answer_prompt(view, prompt, events, ctx) |> unpack()
   end
 
   defp unpack({answer, trace, ctx}) do

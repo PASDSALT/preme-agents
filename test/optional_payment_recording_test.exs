@@ -10,7 +10,7 @@ defmodule PremeAgents.OptionalPaymentRecordingTest do
       kind: :replacement,
       event: :enters_battlefield,
       applies_to: :self,
-      replace_with: {:optional_pay_life_or_tapped, 2}
+      replace_with: {:optional, {:pay_life, 2}, [], [:tapped]}
     }
 
     cards =

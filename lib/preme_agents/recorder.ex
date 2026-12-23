@@ -23,6 +23,7 @@ defmodule PremeAgents.Recorder do
   alias PremeAgents.Decks.Deck
   alias PremeAgents.Matchup
   alias PremeAgents.ModelContext
+  alias PremeAgents.Provenance
   alias PremeAgents.Replay
   alias PremeAgents.SmartPass
 
@@ -158,8 +159,9 @@ defmodule PremeAgents.Recorder do
       }
 
       finished = loop(runner_state)
-      replay = build_replay(finished, spec, deck1, deck2, opts)
-      diagnostics = build_diagnostics(finished, spec, engine_decks, store)
+      provenance = if recording?, do: Provenance.current(), else: nil
+      replay = build_replay(finished, spec, deck1, deck2, opts, provenance)
+      diagnostics = build_diagnostics(finished, spec, engine_decks, store, provenance)
       {:ok, Replay.mark_rollbacks(replay, diagnostics.attempts), diagnostics}
     end
   end
@@ -1028,13 +1030,8 @@ defmodule PremeAgents.Recorder do
       event_log: step_logs
     }
 
-    p1_evs =
-      Projection.filter_events(raw_events, before_gs, next_gs, @seat1)
-      |> ModelContext.annotate_declare_blockers(raw_events)
-
-    p2_evs =
-      Projection.filter_events(raw_events, before_gs, next_gs, @seat2)
-      |> ModelContext.annotate_declare_blockers(raw_events)
+    p1_evs = Projection.filter_events(raw_events, before_gs, next_gs, @seat1)
+    p2_evs = Projection.filter_events(raw_events, before_gs, next_gs, @seat2)
 
     unseen_by_player = %{
       @seat1 =>
@@ -1125,7 +1122,7 @@ defmodule PremeAgents.Recorder do
 
   # --- Helpers & Replay Assembly ---
 
-  defp build_replay(state, spec, deck1, deck2, opts) do
+  defp build_replay(state, spec, deck1, deck2, opts, provenance) do
     beats = Enum.reverse(state.beats_rev)
     duration_s = max(div(System.monotonic_time(:millisecond) - state.started_at_ms, 1_000), 1)
 
@@ -1150,6 +1147,7 @@ defmodule PremeAgents.Recorder do
       story: Keyword.get(opts, :story),
       adaptations: Keyword.get(opts, :adaptations, collect_adaptations(deck1, deck2)),
       recorded_at: DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601(),
+      provenance: provenance,
       mode: spec.mode,
       seed: spec.seed,
       seats: state.seats,
@@ -1188,9 +1186,10 @@ defmodule PremeAgents.Recorder do
     }
   end
 
-  defp build_diagnostics(state, spec, engine_decks, store) do
+  defp build_diagnostics(state, spec, engine_decks, store, provenance) do
     %{
       seed: spec.seed,
+      provenance: provenance,
       turn_order: [@seat1, @seat2],
       decks: engine_decks,
       status: state.status,

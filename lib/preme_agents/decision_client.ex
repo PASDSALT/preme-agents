@@ -66,6 +66,10 @@ defmodule PremeAgents.DecisionClient do
           optional(:question_keys) => [String.t()],
           optional(:choice_probabilities) => %{String.t() => float() | nil},
           optional(:chosen_key) => String.t(),
+          optional(:yes_answer) => boolean(),
+          optional(:yes_prob) => float() | nil,
+          optional(:metric) => :probability | :score | :yes_no | :heuristic,
+          optional(:kind) => atom(),
           optional(:fallback?) => boolean(),
           optional(:fallback_reason) => String.t() | nil,
           subject: String.t(),
@@ -87,6 +91,8 @@ defmodule PremeAgents.DecisionClient do
           optional(:question_keys) => [String.t()],
           optional(:choice_probabilities) => %{String.t() => float() | nil},
           optional(:chosen_key) => String.t(),
+          optional(:yes_answer) => boolean(),
+          optional(:yes_prob) => float() | nil,
           optional(:summoning_sick_ids) => [integer()],
           player_id: String.t(),
           player_name: String.t(),
@@ -308,7 +314,7 @@ defmodule PremeAgents.DecisionClient do
       answer_prompt_heuristic(proj, prompt, recent_events, ctx)
     else
       {proj, ctx} = track_public_summoning_sickness(proj, ctx)
-      ctx = Map.merge(ctx, %{current_proj: proj, current_kind: kind})
+      ctx = Map.merge(ctx, %{current_proj: proj, current_kind: kind, current_items: nil})
 
       view_ctx =
         ctx
@@ -3213,7 +3219,7 @@ defmodule PremeAgents.DecisionClient do
               names =
                 killable
                 |> Enum.take(3)
-                |> Enum.map_join(", ", &"#{&1.name} (#{&1.power}/#{&1.toughness})")
+                |> Enum.map_join(", ", &"#{&1.name || "Face-down"} (#{&1.power}/#{&1.toughness})")
 
               " [KILLS opp creature(s): #{names}!]"
 
@@ -3273,7 +3279,7 @@ defmodule PremeAgents.DecisionClient do
             names =
               targets
               |> Enum.take(3)
-              |> Enum.map_join(", ", &"#{&1.name} (#{&1.power}/#{&1.toughness})")
+              |> Enum.map_join(", ", &"#{&1.name || "Face-down"} (#{&1.power}/#{&1.toughness})")
 
             " [KILLS opp: #{names}!]"
           else
@@ -3290,7 +3296,7 @@ defmodule PremeAgents.DecisionClient do
             names =
               targets
               |> Enum.take(3)
-              |> Enum.map_join(", ", &"#{&1.name} (#{&1.power}/#{&1.toughness})")
+              |> Enum.map_join(", ", &"#{&1.name || "Face-down"} (#{&1.power}/#{&1.toughness})")
 
             " [EXILES opp: #{names}!]"
           else
@@ -3818,6 +3824,8 @@ defmodule PremeAgents.DecisionClient do
               end)
 
             case run_single_combat_step(
+                   proj,
+                   spec.kind,
                    step_input,
                    "#{spec.qkey}_#{step_idx}",
                    step_inst,
@@ -4888,6 +4896,8 @@ defmodule PremeAgents.DecisionClient do
               end)
 
             case run_single_combat_step(
+                   proj,
+                   :targets,
                    step_input,
                    "tgt_#{step_idx}",
                    step_inst,
@@ -5075,6 +5085,8 @@ defmodule PremeAgents.DecisionClient do
         end)
 
     run_single_combat_step(
+      proj,
+      :attackers,
       step_input,
       "atk_#{aid}",
       "Should #{api_label} join the attack given the attackers already committed? Attack when profitable or pushing lethal; hold back if opponent can profitably block.",
@@ -5128,7 +5140,7 @@ defmodule PremeAgents.DecisionClient do
       Enum.reduce_while(
         offer.candidates,
         {:ok, %{}, [], [], %{latency_ms: 0, input_tokens: 0, prompt_requests: []}, ctx},
-        &step_sequential_blocker(&1, &2, base_input, by_id, offer)
+        &step_sequential_blocker(&1, &2, proj, base_input, by_id, offer)
       )
 
     case result do
@@ -5165,6 +5177,7 @@ defmodule PremeAgents.DecisionClient do
   defp step_sequential_blocker(
          bid,
          {:ok, acc_map, committed_labels, subs_rev, meta_acc, c},
+         proj,
          base_input,
          by_id,
          offer
@@ -5172,7 +5185,7 @@ defmodule PremeAgents.DecisionClient do
     legal_atks = Preme.Combat.legal_next_assignments(offer, acc_map, bid)
     step_input = append_committed(base_input, "BLOCKS", committed_labels)
 
-    case ask_single_blocker(step_input, bid, legal_atks, by_id, c) do
+    case ask_single_blocker(proj, step_input, bid, legal_atks, by_id, c) do
       {:ok, chosen_atks, sub, call_meta, c2} ->
         {next_map, next_committed} =
           record_blocker_choice(acc_map, committed_labels, bid, chosen_atks, sub.subject, by_id)
@@ -5198,7 +5211,7 @@ defmodule PremeAgents.DecisionClient do
     {Map.put(acc, bid, aids), labels ++ ["#{subject} blocks #{targets}"]}
   end
 
-  defp ask_single_blocker(step_input, bid, legal_atks, by_id, ctx) do
+  defp ask_single_blocker(proj, step_input, bid, legal_atks, by_id, ctx) do
     b_obj = Map.get(by_id, bid)
     b_api = StateFormatter.short_obj_label(b_obj, bid)
     b_pretty = pretty_obj_name(b_obj, bid)
@@ -5215,6 +5228,8 @@ defmodule PremeAgents.DecisionClient do
       end)
 
     run_single_combat_step(
+      proj,
+      :blockers,
       step_input,
       "blk_#{bid}",
       "Should #{b_api} block one of these legal attackers, taking already-committed blocks into account? Prefer profitable blocks, clean trades, coordinated double-blocks, or preventing lethal.",
@@ -5226,6 +5241,8 @@ defmodule PremeAgents.DecisionClient do
   end
 
   defp run_single_combat_step(
+         proj,
+         kind,
          step_input,
          qkey,
          instructions,
@@ -5250,6 +5267,8 @@ defmodule PremeAgents.DecisionClient do
       qkey => %{"type" => "choice", "instructions" => instructions, "criteria" => criteria}
     }
 
+    ctx = Map.merge(ctx, %{current_proj: proj, current_kind: kind, current_items: indexed})
+
     case call_api(step_input, questions, ctx) do
       {:ok, answers, call_meta, c2} ->
         ans = Map.get(answers, qkey, %{})
@@ -5265,6 +5284,8 @@ defmodule PremeAgents.DecisionClient do
         sub = %{
           subject: subject,
           question_key: qkey,
+          kind: kind,
+          metric: :probability,
           chosen_label: (chosen_entry && chosen_entry.label) || default_label,
           top_prob: chosen_entry && chosen_entry.prob,
           choice_probabilities: Map.take(probs, Map.keys(criteria)),
@@ -5350,6 +5371,8 @@ defmodule PremeAgents.DecisionClient do
         trace =
           base_trace(proj, ctx, kind, headline, question, :yes_no, call_meta)
           |> Map.put(:question_key, qkey)
+          |> Map.put(:yes_answer, yes?)
+          |> Map.put(:yes_prob, p_yes)
           |> Map.put(:options, options)
 
         {yes?, trace, ctx}
@@ -5996,6 +6019,8 @@ defmodule PremeAgents.DecisionClient do
          ctx,
          fallback
        ) do
+    ctx = Map.merge(ctx, %{current_proj: proj, current_kind: kind, current_items: nil})
+
     questions =
       Map.new(cards, fn c ->
         {"c_#{card_id(c)}",
@@ -6060,6 +6085,9 @@ defmodule PremeAgents.DecisionClient do
     %{
       subject: name,
       question_key: qkey,
+      metric: :yes_no,
+      yes_answer: keep?,
+      yes_prob: p,
       chosen_label: if(keep?, do: yes_lbl, else: no_lbl),
       top_prob: if(keep?, do: p, else: p_no),
       options: [
@@ -6089,6 +6117,8 @@ defmodule PremeAgents.DecisionClient do
          ctx,
          fallback
        ) do
+    ctx = Map.merge(ctx, %{current_proj: proj, current_kind: kind, current_items: nil})
+
     questions =
       Map.new(cards, fn c ->
         {"c_#{card_id(c)}",
@@ -6135,6 +6165,8 @@ defmodule PremeAgents.DecisionClient do
          ctx,
          fallback
        ) do
+    ctx = Map.merge(ctx, %{current_proj: proj, current_kind: kind, current_items: nil})
+
     questions =
       Map.new(cards, fn c ->
         {"c_#{card_id(c)}",
@@ -6206,6 +6238,8 @@ defmodule PremeAgents.DecisionClient do
   end
 
   defp pick_targets_by_score(proj, input, items, {min_k, max_k}, desc, ctx, fallback) do
+    ctx = Map.merge(ctx, %{current_proj: proj, current_kind: :targets, current_items: nil})
+
     questions =
       items
       |> Enum.with_index()
@@ -6473,6 +6507,8 @@ defmodule PremeAgents.DecisionClient do
 
         sub = %{
           subject: subject || trace.question,
+          kind: Map.get(trace, :kind),
+          metric: Map.get(trace, :metric),
           chosen_label: (chosen && chosen.label) || trace.headline,
           top_prob: chosen && chosen.prob,
           options: options,
@@ -6501,6 +6537,18 @@ defmodule PremeAgents.DecisionClient do
         sub =
           case Map.fetch(trace, :chosen_key) do
             {:ok, key} -> Map.put(sub, :chosen_key, key)
+            :error -> sub
+          end
+
+        sub =
+          case Map.fetch(trace, :yes_answer) do
+            {:ok, ans} when is_boolean(ans) -> Map.put(sub, :yes_answer, ans)
+            _ -> sub
+          end
+
+        sub =
+          case Map.fetch(trace, :yes_prob) do
+            {:ok, prob} -> Map.put(sub, :yes_prob, prob)
             :error -> sub
           end
 

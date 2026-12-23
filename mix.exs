@@ -25,5 +25,10 @@ defmodule PremeAgents.MixProject do
     end
   end
 
-  def application, do: [extra_applications: [:logger, :inets, :ssl, :public_key, :crypto]]
+  def application do
+    [
+      mod: {PremeAgents.Application, []},
+      extra_applications: [:logger, :inets, :ssl, :public_key, :crypto]
+    ]
+  end
 end

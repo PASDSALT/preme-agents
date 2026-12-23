@@ -719,7 +719,13 @@ defmodule PremeAgents.RecordingTruthTest do
             do: ev
 
       assert Enum.any?(proj_blk_events, fn ev ->
-               length(ev.blockers) == 2 and Enum.all?(ev.blockers, &is_nil(&1.blocker))
+               length(ev.blockers) == 2 and
+                 Enum.all?(
+                   ev.blockers,
+                   &match?(%{object_id: oid, name: nil} when is_integer(oid), &1.blocker)
+                 ) and
+                 ev.blockers |> Enum.map(& &1.blocker.object_id) |> Enum.uniq() |> length() ==
+                   expected_count
              end)
 
       seat_steps_by_seq = %{
