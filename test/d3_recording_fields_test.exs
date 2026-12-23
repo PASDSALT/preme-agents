@@ -332,7 +332,7 @@ defmodule PremeAgents.D3RecordingFieldsTest do
     end
   end
 
-  test "priority and prompt observations do not depend on keyword enumeration" do
+  test "priority and prompt object labels do not depend on keyword enumeration" do
     {_, _, setup} = Demo.setup()
     {:ok, card} = CardStore.fetch_by_name(setup[:card_store], "Trial Kite 1")
     {:ok, land} = CardStore.fetch_by_name(setup[:card_store], "Tidal Shelf")
@@ -353,7 +353,8 @@ defmodule PremeAgents.D3RecordingFieldsTest do
         DecisionClient.new_ctx(
           backend: :local,
           local_scorer: fn req ->
-            send(self(), {:text, req.observation})
+            obj = hd(req.proj.battlefield)
+            send(self(), {:text, Preme.Playtest.StateFormatter.short_obj_label(obj, obj.object_id)})
 
             {:ok,
              Map.new(req.questions, fn {k, q} ->
