@@ -3780,8 +3780,7 @@ defmodule PremeAgents.ModelEnhancementsTest do
 
     ctx0 = DecisionClient.new_ctx(backend: :jev, api_key: "test", http_fun: mock_http)
 
-    # 1. Public summoning sickness tracking: Putrid Leech cast on T3 has its Pay 2 life
-    #    self-pump pruned even though proj omits :summoning_sick?, then unlocks on T5.
+    # PREME supplies sickness, including after unseen turn changes.
     leech =
       card(1201, "Putrid Leech",
         controller_id: "seat1",
@@ -3833,7 +3832,7 @@ defmodule PremeAgents.ModelEnhancementsTest do
     {_a1, _, ctx2} = DecisionClient.choose_action(p_t3_a, [:pass_priority], [], ctx1)
 
     # T3 call 2 (Leech just entered on T3 -> marked summoning_sick? -> self-pump pruned!)
-    p_t3_b = %{p_t3_a | battlefield: [leech]}
+    p_t3_b = %{p_t3_a | battlefield: [Map.put(leech, :summoning_sick?, true)]}
 
     {act_t3, _, ctx3} =
       DecisionClient.choose_action(
@@ -3847,7 +3846,7 @@ defmodule PremeAgents.ModelEnhancementsTest do
     refute_received {:v15_req, _}
 
     # T5 (seat1's next turn -> Leech is no longer summoning sick -> self-pump allowed!)
-    p_t5 = %{p_t3_b | turn_number: 5}
+    p_t5 = %{p_t3_b | turn_number: 5, battlefield: [Map.put(leech, :summoning_sick?, false)]}
 
     {_act_t5, _, ctx4} =
       DecisionClient.choose_action(

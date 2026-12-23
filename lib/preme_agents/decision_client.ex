@@ -265,7 +265,7 @@ defmodule PremeAgents.DecisionClient do
   @spec choose_action(map(), [term()], [map()], map()) ::
           {term(), decision_trace() | nil, map()}
   def choose_action(proj, legal_actions, recent_events, ctx) do
-    {proj, ctx} = track_public_summoning_sickness(stable_keywords(proj), ctx)
+    proj = stable_keywords(proj)
     ctx = Map.merge(ctx, %{current_proj: proj, current_kind: :priority})
 
     actionable =
@@ -351,7 +351,7 @@ defmodule PremeAgents.DecisionClient do
     if ctx.backend == :heuristic do
       answer_prompt_heuristic(proj, prompt, recent_events, ctx)
     else
-      {proj, ctx} = track_public_summoning_sickness(stable_keywords(proj), ctx)
+      proj = stable_keywords(proj)
       ctx = Map.merge(ctx, %{current_proj: proj, current_kind: kind, current_items: nil})
 
       view_ctx =
@@ -1100,94 +1100,6 @@ defmodule PremeAgents.DecisionClient do
   end
 
   # --- Specialized Prompt Handlers ---
-
-  # Publicly tracks summoning sickness from observed battlefield transitions so
-  # freshly-entered non-Haste creatures get summoning_sick?: true even when the
-  # public player projection omits internal fields.
-  defp track_public_summoning_sickness(proj, ctx) do
-    turn = Map.get(proj, :turn_number)
-    bf = Map.get(proj, :battlefield)
-
-    if Map.get(ctx, :tactical_hints?, true) and is_integer(turn) and turn > 0 and is_list(bf) do
-      active = Map.get(proj, :active_player_id)
-      viewer = Map.get(proj, :viewer_id)
-      phase = Map.get(proj, :phase)
-
-      last_turns = Map.get(ctx, :ss_last_turn_by_active, %{})
-      seen = Map.get(ctx, :ss_seen, %{})
-      sick = Map.get(ctx, :ss_sick, MapSet.new())
-
-      first_ever? = map_size(last_turns) == 0
-      new_turn_for_active? = Map.get(last_turns, active) != turn
-
-      cur_ids = MapSet.new(bf, & &1.object_id)
-      seen = Map.take(seen, MapSet.to_list(cur_ids))
-      sick = MapSet.intersection(sick, cur_ids)
-
-      {next_seen, next_sick} =
-        if first_ever? do
-          {Map.new(bf, &{&1.object_id, Map.get(&1, :controller_id)}), sick}
-        else
-          Enum.reduce(bf, {seen, sick}, fn obj, {s_acc, k_acc} ->
-            oid = obj.object_id
-            ctrl = Map.get(obj, :controller_id)
-            prev_ctrl = Map.get(s_acc, oid)
-
-            cond do
-              prev_ctrl == ctrl ->
-                k2 =
-                  if new_turn_for_active? and ctrl == active,
-                    do: MapSet.delete(k_acc, oid),
-                    else: k_acc
-
-                {s_acc, k2}
-
-              # Brand-new viewer object already on battlefield at the very first
-              # call of viewer's own turn (e.g. tokens created during opp's turn)
-              # is NOT summoning sick.
-              new_turn_for_active? and ctrl == viewer and active == viewer and
-                  phase in [:beginning, :precombat_main] ->
-                {Map.put(s_acc, oid, ctrl), MapSet.delete(k_acc, oid)}
-
-              true ->
-                {Map.put(s_acc, oid, ctrl), MapSet.put(k_acc, oid)}
-            end
-          end)
-        end
-
-      next_last_turns = if is_nil(active), do: last_turns, else: Map.put(last_turns, active, turn)
-
-      next_ctx =
-        ctx
-        |> Map.put(:ss_last_turn_by_active, next_last_turns)
-        |> Map.put(:ss_seen, next_seen)
-        |> Map.put(:ss_sick, next_sick)
-
-      enriched_bf =
-        Enum.map(bf, fn obj ->
-          types = List.wrap(Map.get(obj, :types, []))
-
-          is_manland? =
-            :land in types and
-              Enum.any?(Map.get(obj, :abilities, []), fn ab ->
-                d = String.downcase(to_string(Map.get(ab, :text, "")))
-                String.contains?(d, "becomes a") and String.contains?(d, "creature")
-              end)
-
-          if (:creature in types or is_manland?) and
-               :haste not in Map.get(obj, :keywords, []) and
-               MapSet.member?(next_sick, obj.object_id) do
-            Map.put(obj, :summoning_sick?, true)
-          else
-            obj
-          end
-        end)
-
-      {Map.put(proj, :battlefield, enriched_bf), next_ctx}
-    else
-      {proj, ctx}
-    end
-  end
 
   defp strictly_upside_may?(desc) when is_binary(desc) do
     down = String.downcase(desc)
