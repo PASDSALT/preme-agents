@@ -62,4 +62,29 @@ defmodule PremeAgents.CompiledProvenanceTest do
       end
     end
   end
+
+  test "the recorder refuses a stale engine or dependency before the first attempt" do
+    {a, b, setup} = Demo.setup()
+    key = {CompiledProvenance, Provenance.current()}
+    previous = :persistent_term.get(key, nil)
+    Application.delete_env(:preme_agents, :recording_fixtures)
+
+    try do
+      for mod <- [Preme, YamlElixir] do
+        # Replace the cached clean reference with a different executable identity.
+        :persistent_term.put(key, %{mod => <<0>>})
+
+        assert_raise RuntimeError, ~r/stale or changed modules/, fn ->
+          PremeAgents.record(
+            a,
+            b,
+            [on_attempt: fn _ -> flunk("game already started") end] ++ setup
+          )
+        end
+      end
+    after
+      if previous, do: :persistent_term.put(key, previous), else: :persistent_term.erase(key)
+      Application.put_env(:preme_agents, :recording_fixtures, true)
+    end
+  end
 end
