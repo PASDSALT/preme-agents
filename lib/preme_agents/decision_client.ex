@@ -224,10 +224,48 @@ defmodule PremeAgents.DecisionClient do
     Map.put(ctx, :known_opp_hand, updated)
   end
 
+  # The engine projects keyword sets as lists. VM atom allocation can change
+  # their order, and StateFormatter embeds that order in option text.
+  @doc false
+  def stable_keywords(proj) do
+    proj = sort_zones(proj, [:battlefield, :stack, :exile, :command, :entering_battlefield])
+
+    case proj do
+      %{players: players} ->
+        %{
+          proj
+          | players:
+              Map.new(players, fn {pid, p} -> {pid, sort_zones(p, [:hand, :graveyard])} end)
+        }
+
+      _ ->
+        proj
+    end
+  end
+
+  defp sort_zones(view, keys) do
+    Enum.reduce(keys, view, fn key, acc ->
+      case Map.get(acc, key) do
+        [_ | _] = cards ->
+          Map.put(
+            acc,
+            key,
+            Enum.map(cards, fn
+              %{keywords: [_, _ | _] = kws} = obj -> %{obj | keywords: Enum.sort(kws)}
+              obj -> obj
+            end)
+          )
+
+        _ ->
+          acc
+      end
+    end)
+  end
+
   @spec choose_action(map(), [term()], [map()], map()) ::
           {term(), decision_trace() | nil, map()}
   def choose_action(proj, legal_actions, recent_events, ctx) do
-    {proj, ctx} = track_public_summoning_sickness(proj, ctx)
+    {proj, ctx} = track_public_summoning_sickness(stable_keywords(proj), ctx)
     ctx = Map.merge(ctx, %{current_proj: proj, current_kind: :priority})
 
     actionable =
@@ -313,7 +351,7 @@ defmodule PremeAgents.DecisionClient do
     if ctx.backend == :heuristic do
       answer_prompt_heuristic(proj, prompt, recent_events, ctx)
     else
-      {proj, ctx} = track_public_summoning_sickness(proj, ctx)
+      {proj, ctx} = track_public_summoning_sickness(stable_keywords(proj), ctx)
       ctx = Map.merge(ctx, %{current_proj: proj, current_kind: kind, current_items: nil})
 
       view_ctx =

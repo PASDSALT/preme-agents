@@ -314,4 +314,20 @@ defmodule PremeAgents.D3RecordingFieldsTest do
                PremeAgents.ActionDedup.prune_redundant_actions([{:cast_spell, 1}], proj)
     end
   end
+
+  test "combat and hand labels are stable across keyword set enumeration orders" do
+    for kws <- [[:lifelink, :prowess], [:prowess, :lifelink]] do
+      obj = %{name: "Seeker of the Way", keywords: kws, power: 4, toughness: 4, object_id: 1}
+
+      proj =
+        DecisionClient.stable_keywords(%{
+          battlefield: [obj],
+          players: %{a: %{hand: [obj]}, b: %{hand: %{count: 4}}}
+        })
+
+      assert hd(proj.battlefield).keywords == [:lifelink, :prowess]
+      assert proj.players.a.hand == proj.battlefield
+      assert proj.players.b.hand == %{count: 4}
+    end
+  end
 end
