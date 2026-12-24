@@ -228,14 +228,24 @@ defmodule PremeAgents.DecisionClient do
   # their order, and StateFormatter embeds that order in option text.
   @doc false
   def stable_keywords(proj) do
-    proj = sort_zones(proj, [:battlefield, :stack, :exile, :command, :entering_battlefield])
+    proj =
+      proj
+      |> sort_zones([:battlefield, :stack, :exile, :command, :entering_battlefield])
+      |> sort_prompt_keywords()
 
     case proj do
       %{players: players} ->
         %{
           proj
           | players:
-              Map.new(players, fn {pid, p} -> {pid, sort_zones(p, [:hand, :graveyard])} end)
+              Map.new(players, fn {pid, p} ->
+                p =
+                  p
+                  |> sort_zones([:hand, :graveyard])
+                  |> sort_library_top_keywords()
+
+                {pid, p}
+              end)
         }
 
       _ ->
@@ -243,18 +253,52 @@ defmodule PremeAgents.DecisionClient do
     end
   end
 
+  defp sort_library_top_keywords(%{library: %{top: %{} = top} = lib} = player) do
+    %{player | library: %{lib | top: sort_card_keywords(top)}}
+  end
+
+  defp sort_library_top_keywords(player), do: player
+
+  defp sort_prompt_keywords(%{pending_prompt: %{} = prompt} = proj) do
+    %{proj | pending_prompt: sort_single_prompt_keywords(prompt)}
+  end
+
+  defp sort_prompt_keywords(proj), do: proj
+
+  defp sort_single_prompt_keywords(prompt) when is_map(prompt) do
+    prompt = sort_zones(prompt, [:revealed_cards])
+
+    case prompt do
+      %{options: %{} = opts} ->
+        %{
+          prompt
+          | options:
+              sort_zones(opts, [
+                :cards,
+                :candidates,
+                :library,
+                :face_up,
+                :revealed_hand,
+                :looked_hand,
+                :hand
+              ])
+        }
+
+      _ ->
+        prompt
+    end
+  end
+
+  defp sort_card_keywords(%{keywords: [_, _ | _] = kws} = obj),
+    do: %{obj | keywords: Enum.sort(kws)}
+
+  defp sort_card_keywords(obj), do: obj
+
   defp sort_zones(view, keys) do
     Enum.reduce(keys, view, fn key, acc ->
       case Map.get(acc, key) do
         [_ | _] = cards ->
-          Map.put(
-            acc,
-            key,
-            Enum.map(cards, fn
-              %{keywords: [_, _ | _] = kws} = obj -> %{obj | keywords: Enum.sort(kws)}
-              obj -> obj
-            end)
-          )
+          Map.put(acc, key, Enum.map(cards, &sort_card_keywords/1))
 
         _ ->
           acc
@@ -347,11 +391,13 @@ defmodule PremeAgents.DecisionClient do
 
   @spec answer_prompt(map(), map(), [map()], map()) ::
           {term(), decision_trace() | nil, map()}
-  def answer_prompt(proj, %{kind: kind, options: opts} = prompt, recent_events, ctx) do
+  def answer_prompt(proj, %{kind: kind} = prompt, recent_events, ctx) do
     if ctx.backend == :heuristic do
       answer_prompt_heuristic(proj, prompt, recent_events, ctx)
     else
       proj = stable_keywords(proj)
+      prompt = sort_single_prompt_keywords(prompt)
+      opts = prompt[:options] || %{}
       ctx = Map.merge(ctx, %{current_proj: proj, current_kind: kind, current_items: nil})
 
       view_ctx =
@@ -360,14 +406,15 @@ defmodule PremeAgents.DecisionClient do
         |> Map.put(:include_opp_unseen?, kind in @opp_unseen_relevant_prompts)
 
       input =
-        ModelContext.format_view(proj, view_ctx, recent_events) <>
-          "\n\nPENDING PROMPT (#{kind}): #{Map.get(prompt, :message, "")}"
+        (ModelContext.format_view(proj, view_ctx, recent_events) <>
+           "\n\nPENDING PROMPT (#{kind}): #{Map.get(prompt, :message, "")}")
+        |> append_earlier_choices(Map.get(opts, :earlier_choices), proj)
 
       fallback = fn c ->
         heuristic_prompt(proj, prompt, recent_events, bump_fallback(c))
       end
 
-      dispatch_prompt(kind, proj, prompt, opts || %{}, input, ctx, fallback)
+      dispatch_prompt(kind, proj, prompt, opts, input, ctx, fallback)
     end
   end
 
@@ -468,8 +515,7 @@ defmodule PremeAgents.DecisionClient do
      build_fallback_trace(proj, ctx, :blockers, "Declare blockers", "Missing combat offer"), ctx}
   end
 
-  defp dispatch_prompt(kind, proj, _prompt, opts, input, ctx, fallback)
-       when kind in [:choose_targets, :choose_new_targets] do
+  defp dispatch_prompt(:choose_targets, proj, _prompt, opts, input, ctx, fallback) do
     answer_choose_targets(proj, input, opts, ctx, fallback)
   end
 
@@ -3973,6 +4019,55 @@ defmodule PremeAgents.DecisionClient do
         answer_partition(qspec, many, ctx, fallback)
     end
   end
+
+  defp append_earlier_choices(input, choices, _proj)
+       when not is_list(choices) or choices == [],
+       do: input
+
+  defp append_earlier_choices(input, choices, proj) do
+    lines =
+      Enum.map_join(choices, "\n  ", fn
+        %{player_id: pid, choice: choice} ->
+          "#{pid}: #{format_earlier_choice(choice, proj)}"
+
+        other ->
+          inspect(other)
+      end)
+
+    input <> "\n\nEARLIER PUBLIC CHOICES:\n  " <> lines
+  end
+
+  defp format_earlier_choice(true, _proj), do: "yes"
+  defp format_earlier_choice(false, _proj), do: "no"
+  defp format_earlier_choice([], _proj), do: "none"
+
+  defp format_earlier_choice(oids, proj) when is_list(oids) do
+    Enum.map_join(oids, ", ", &pretty_card(&1, proj))
+  end
+
+  defp format_earlier_choice(%{object_id: oid, position: pos}, proj) do
+    "#{pretty_card(oid, proj)} -> #{pos}"
+  end
+
+  defp format_earlier_choice(%{victim_id: v_pid, object_id: oid}, proj) do
+    "#{pretty_card(oid, proj)} from #{v_pid}'s hand"
+  end
+
+  defp format_earlier_choice(%{option: opt, objects: oids}, proj) when is_list(oids) do
+    "#{opt} (#{Enum.map_join(oids, ", ", &pretty_card(&1, proj))})"
+  end
+
+  defp format_earlier_choice(%{option: opt}, _proj), do: to_string(opt)
+
+  defp format_earlier_choice(map, _proj) when is_map(map) and map_size(map) == 0, do: "none"
+
+  defp format_earlier_choice(map, proj) when is_map(map) do
+    map
+    |> Enum.sort_by(fn {k, _} -> to_string(k) end)
+    |> Enum.map_join(", ", fn {k, v} -> "#{k}=#{pretty_card(v, proj)}" end)
+  end
+
+  defp format_earlier_choice(other, _proj), do: inspect(other)
 
   defp append_revealed_hand(input, hand, _proj) when not is_list(hand) or hand == [], do: input
 
