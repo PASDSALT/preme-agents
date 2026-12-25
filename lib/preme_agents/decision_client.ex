@@ -121,14 +121,16 @@ defmodule PremeAgents.DecisionClient do
     temperature: 0.0,
     debias_margin: 0.0,
     combat_math?: true,
-    anti_vote_split?: true
+    anti_vote_split?: true,
+    optional_x_sources: :auto
   }
 
   @recorded_option_keys [
     :temperature,
     :debias_margin,
     :combat_math?,
-    :anti_vote_split?
+    :anti_vote_split?,
+    :optional_x_sources
   ]
 
   @unrecorded_option_keys [
@@ -203,6 +205,7 @@ defmodule PremeAgents.DecisionClient do
       crackback_hint?: Keyword.get(opts, :crackback_hint?, false),
       tactical_snapshot?: Keyword.get(opts, :tactical_snapshot?, false),
       debias_margin: Keyword.get(opts, :debias_margin, 0.0),
+      optional_x_sources: Keyword.get(opts, :optional_x_sources, :auto),
       shared_choice_mode: Keyword.get(opts, :shared_choice_mode, :single),
       strategy_guide: Keyword.get(opts, :strategy_guide),
       stats: %{
@@ -511,24 +514,34 @@ defmodule PremeAgents.DecisionClient do
   end
 
   def fallback_prompt_candidates(proj, prompt, rejected_answer) do
-    {heur_ans, _} = heuristic_prompt(proj, prompt, [], %{})
+    if PaymentBounds.optional_x_prompt?(prompt) and
+         match?(
+           {tag, _} when tag in [:attempt, :respond_fail_closed],
+           PaymentBounds.classify_optional_x_answer(prompt, rejected_answer)
+         ) do
+      # Never turn a rejected explicit optional-X payment into a decline,
+      # smaller X, or wider source policy.
+      []
+    else
+      {heur_ans, _} = heuristic_prompt(proj, prompt, [], %{})
 
-    extras =
-      case prompt.kind do
-        :choose_cast_from_exile -> [{heur_ans, :heuristic}, {:done, :empty}]
-        :choose_squad -> [{heur_ans, :heuristic}, {0, :empty}]
-        :pay_optional_cost -> [{heur_ans, :heuristic}, {false, :empty}]
-        :confirm_may -> [{heur_ans, :heuristic}, {false, :empty}]
-        :declare_blockers -> [{heur_ans, :heuristic}, {%{}, :empty}]
-        :declare_attackers -> [{heur_ans, :heuristic}, {%{}, :empty}]
-        _ -> [{heur_ans, :heuristic}]
-      end
+      extras =
+        case prompt.kind do
+          :choose_cast_from_exile -> [{heur_ans, :heuristic}, {:done, :empty}]
+          :choose_squad -> [{heur_ans, :heuristic}, {0, :empty}]
+          :pay_optional_cost -> [{heur_ans, :heuristic}, {false, :empty}]
+          :confirm_may -> [{heur_ans, :heuristic}, {false, :empty}]
+          :declare_blockers -> [{heur_ans, :heuristic}, {%{}, :empty}]
+          :declare_attackers -> [{heur_ans, :heuristic}, {%{}, :empty}]
+          _ -> [{heur_ans, :heuristic}]
+        end
 
-    cancel_opt = if Map.get(prompt, :cancellable?, false), do: [{:cancel, :cancel}], else: []
+      cancel_opt = if Map.get(prompt, :cancellable?, false), do: [{:cancel, :cancel}], else: []
 
-    (extras ++ cancel_opt)
-    |> Enum.uniq_by(&elem(&1, 0))
-    |> Enum.reject(fn {ans, _src} -> ans == rejected_answer end)
+      (extras ++ cancel_opt)
+      |> Enum.uniq_by(&elem(&1, 0))
+      |> Enum.reject(fn {ans, _src} -> ans == rejected_answer end)
+    end
   end
 
   # --- Prompt Dispatch ---
@@ -737,179 +750,23 @@ defmodule PremeAgents.DecisionClient do
     end
   end
 
-  # Cycling Decree of Justice offers an optional X payment after the cycling cost.
-  defp dispatch_prompt(
-         :pay_optional_cost,
-         proj,
-         %{payment_bounds: %{kind: :pay_optional_x} = bounds} = prompt,
-         %{has_x?: true},
-         input,
-         ctx,
-         fallback
-       ) do
-    avail = ActionDedup.estimated_available_mana(proj, proj.viewer_id)
-
-    cond do
-      bounds.definitely_unpayable? ->
-        {false, nil, ctx}
-
-      bounds.auto_reachable_values == [] and bounds.auto_unknown_values == [] ->
-        # Automatic :auto_pay_x cannot execute any X >= 1 under :auto policy,
-        # while manual_only_values / all_unknown_values / unexamined values
-        # remain unresolved — record a distinct limited-search fallback rather
-        # than silently claiming decline was proven unique.
-        question = Map.get(prompt, :message) || "Pay X?"
-
-        reason =
-          cond do
-            bounds.manual_only_values != [] ->
-              "limited_search_auto_policy_unavailable: no X >= 1 verified under :auto; manual/:all_sources values #{inspect(bounds.manual_only_values)} remain"
-
-            bounds.all_has_unknown? ->
-              "limited_search_auto_policy_unavailable: no X >= 1 verified under :auto; unresolved :all_sources values remain (#{Enum.map_join(bounds.unknown_reasons, ", ", &inspect/1)})"
-
-            true ->
-              "limited_search_incomplete_window: probed 1..#{bounds.probed_max} found no executable :auto X value; unexamined values remain above #{bounds.probed_max}"
-          end
-
-        limited_search_fallback_trace(
-          proj,
-          :pay_optional_cost,
-          "optional_x",
-          question,
-          false,
-          "Decline payment (limited search / :auto policy)",
-          reason,
-          ctx
-        )
-
-      true ->
-        unknown_offered =
-          conservative_unknown_values(
-            bounds.auto_unknown_values,
-            bounds.auto_reachable_values,
-            avail,
-            1
-          )
-
-        offered =
-          (Enum.map(bounds.auto_reachable_values, &{&1, :reachable}) ++
-             Enum.map(unknown_offered, &{&1, :unknown}))
-          |> Enum.sort_by(&elem(&1, 0))
-
-        payments =
-          Enum.map(offered, fn
-            {x, :reachable} ->
-              {{:auto_pay_x, x, :auto}, "Pay X = #{x}", "Pay X = #{x}"}
-
-            {x, :unknown} ->
-              {{:auto_pay_x, x, :auto}, "Pay X = #{x} (unverified)", "Pay X = #{x} (unverified)"}
-          end)
-
-        items = payments ++ [{false, "Decline payment", "Decline payment"}]
-
-        qspec = %{
-          proj: proj,
-          input: input,
-          qkey: "optional_x",
-          kind: :pay_optional_cost,
-          question: Map.get(prompt, :message) || "Pay X?",
-          instructions: optional_x_bounds_instructions(bounds, unknown_offered, avail)
-        }
-
-        ask_choice(qspec, items, ctx, fallback)
-    end
-  end
-
-  defp dispatch_prompt(:pay_optional_cost, proj, prompt, %{has_x?: true}, input, ctx, fallback) do
-    avail = ActionDedup.estimated_available_mana(proj, proj.viewer_id)
-    max_x = min(avail, 12)
-
-    if max_x <= 0 do
-      {false, nil, ctx}
-    else
-      payments =
-        for x <- 1..max_x, do: {{:auto_pay_x, x, :auto}, "Pay X = #{x}", "Pay X = #{x}"}
-
-      items = payments ++ [{false, "Decline payment", "Decline payment"}]
-
-      qspec = %{
-        proj: proj,
-        input: input,
-        qkey: "optional_x",
-        kind: :pay_optional_cost,
-        question: Map.get(prompt, :message) || "Pay X?",
-        instructions:
-          "Choose how much X to pay or decline payment (projection estimate: ~#{avail} mana; menu capped at X = #{max_x}, estimate only — not an engine-verified maximum)."
-      }
-
-      ask_choice(qspec, items, ctx, fallback)
-    end
-  end
-
+  # Resolution-time optional-amount ({X}) payments are distinguished via
+  # P13's projected `{:optional_amount, spec}` descriptor, keeping P12
+  # announcement choices (`:choose_x`/`:choose_squad`) and fixed optional
+  # costs (`{:boolean, _}`) strictly separate.
   defp dispatch_prompt(:pay_optional_cost, proj, prompt, opts, input, ctx, fallback) do
-    bounds = Map.get(prompt, :payment_bounds)
+    case PaymentBounds.optional_amount_spec(prompt) do
+      {:ok, spec} ->
+        case Map.get(prompt, :payment_bounds) do
+          %{kind: :pay_optional_x} = bounds ->
+            answer_bounded_optional_x_model(proj, prompt, spec, bounds, input, ctx, fallback)
 
-    if is_map(bounds) and bounds[:definitely_unpayable?] == true do
-      {false, nil, ctx}
-    else
-      cost = Map.get(opts, :cost_text, "optional cost")
-      pay_lbl = format_pay_label(cost)
-      msg = Map.get(prompt, :message) || "#{pay_lbl}?"
-      tactical? = Map.get(ctx, :tactical_hints?, true)
-      bounds_note = optional_cost_bounds_note(bounds)
+          _ ->
+            answer_unenriched_optional_x_model(proj, prompt, spec, input, ctx, fallback)
+        end
 
-      case if(tactical?, do: check_optional_cost_context(proj, cost), else: {:ask, ""}) do
-        {:shockland_choice, mode, note} ->
-          {pay_api, decline_api} =
-            case mode do
-              :decline ->
-                {"#{pay_lbl} (enter UNTAPPED — CAUTION: #{note})",
-                 "Decline (enter TAPPED — SAVE 2 LIFE! [RECOMMENDED — no spell in hand needs this mana])"}
-
-              :pay ->
-                {"#{pay_lbl} (enter UNTAPPED — #{note})",
-                 "Decline (enter TAPPED — saves 2 life, delays mana by 1 turn)"}
-
-              :neutral ->
-                {"#{pay_lbl} (enter UNTAPPED so you can use this mana right now)",
-                 "Decline (enter TAPPED — save 2 life)"}
-            end
-
-          items = [{true, pay_api, pay_lbl}, {false, decline_api, "Decline"}]
-
-          qspec = %{
-            proj: proj,
-            input: input,
-            qkey: "pay_opt",
-            kind: :pay_optional_cost,
-            question: "#{pay_lbl}?",
-            instructions:
-              "As #{proj.viewer_id}, should you pay 2 life for #{msg} to enter untapped, or decline to enter tapped and save 2 life?#{bounds_note}"
-          }
-
-          ask_choice(qspec, items, ctx, fallback)
-
-        {:ask, extra_ctx} ->
-          pay_label =
-            if is_map(bounds) and bounds[:has_unknown?] == true,
-              do: "#{pay_lbl} (payment unverified)",
-              else: pay_lbl
-
-          qspec = %{
-            proj: proj,
-            input: input,
-            qkey: "pay_opt",
-            kind: :pay_optional_cost,
-            question: "#{pay_lbl}?",
-            instructions:
-              "As #{proj.viewer_id}, should you #{String.downcase(pay_lbl)}? Context: #{msg}.#{extra_ctx}#{bounds_note} " <>
-                "Pay 2 life for a shockland when untapped mana lets you cast a spell on curve; pay mana tax (like Mana Leak/Force Spike) to keep an important spell from being countered.",
-            labels: {pay_label, "Decline"}
-          }
-
-          ask_noul(qspec, ctx, fallback)
-      end
+      :error ->
+        dispatch_fixed_optional_cost(proj, prompt, opts, input, ctx, fallback)
     end
   end
 
@@ -1444,6 +1301,72 @@ defmodule PremeAgents.DecisionClient do
     fallback_with_trace(proj, kind, desc, ctx, fallback)
   end
 
+  defp dispatch_fixed_optional_cost(proj, prompt, opts, input, ctx, fallback) do
+    bounds = Map.get(prompt, :payment_bounds)
+
+    if is_map(bounds) and bounds[:definitely_unpayable?] == true do
+      {false, nil, ctx}
+    else
+      cost = Map.get(opts, :cost_text, "optional cost")
+      pay_lbl = format_pay_label(cost)
+      msg = Map.get(prompt, :message) || "#{pay_lbl}?"
+      tactical? = Map.get(ctx, :tactical_hints?, true)
+      bounds_note = optional_cost_bounds_note(bounds)
+
+      case if(tactical?, do: check_optional_cost_context(proj, cost), else: {:ask, ""}) do
+        {:shockland_choice, mode, note} ->
+          {pay_api, decline_api} =
+            case mode do
+              :decline ->
+                {"#{pay_lbl} (enter UNTAPPED — CAUTION: #{note})",
+                 "Decline (enter TAPPED — SAVE 2 LIFE! [RECOMMENDED — no spell in hand needs this mana])"}
+
+              :pay ->
+                {"#{pay_lbl} (enter UNTAPPED — #{note})",
+                 "Decline (enter TAPPED — saves 2 life, delays mana by 1 turn)"}
+
+              :neutral ->
+                {"#{pay_lbl} (enter UNTAPPED so you can use this mana right now)",
+                 "Decline (enter TAPPED — save 2 life)"}
+            end
+
+          items = [{true, pay_api, pay_lbl}, {false, decline_api, "Decline"}]
+
+          qspec = %{
+            proj: proj,
+            input: input,
+            qkey: "pay_opt",
+            kind: :pay_optional_cost,
+            question: "#{pay_lbl}?",
+            instructions:
+              "As #{proj.viewer_id}, should you pay 2 life for #{msg} to enter untapped, or decline to enter tapped and save 2 life?#{bounds_note}"
+          }
+
+          ask_choice(qspec, items, ctx, fallback)
+
+        {:ask, extra_ctx} ->
+          pay_label =
+            if is_map(bounds) and bounds[:has_unknown?] == true,
+              do: "#{pay_lbl} (payment unverified)",
+              else: pay_lbl
+
+          qspec = %{
+            proj: proj,
+            input: input,
+            qkey: "pay_opt",
+            kind: :pay_optional_cost,
+            question: "#{pay_lbl}?",
+            instructions:
+              "As #{proj.viewer_id}, should you #{String.downcase(pay_lbl)}? Context: #{msg}.#{extra_ctx}#{bounds_note} " <>
+                "Pay 2 life for a shockland when untapped mana lets you cast a spell on curve; pay mana tax (like Mana Leak/Force Spike) to keep an important spell from being countered.",
+            labels: {pay_label, "Decline"}
+          }
+
+          ask_noul(qspec, ctx, fallback)
+      end
+    end
+  end
+
   defp mana_combinations_with_replacement([], _n, _limit), do: []
 
   defp mana_combinations_with_replacement(_allowed, n, _limit) when not is_integer(n) or n <= 0,
@@ -1966,51 +1889,583 @@ defmodule PremeAgents.DecisionClient do
     "Choose how many times to pay the squad cost. #{proven_part}#{unknown_part}#{below_part}#{cap_part}"
   end
 
-  defp optional_x_bounds_instructions(bounds, unknown_offered, avail) do
+  # --- Optional-Amount ({X}) Planning & Attribution ---
+
+  @valid_optional_x_policies [:auto, :lands_only, :all_sources]
+
+  defp optional_x_plan(proj, prompt, spec, %{kind: :pay_optional_x} = bounds, ctx) do
+    decline_val = Map.get(spec, :default_decline, false)
+    permitted_policy = Map.get(ctx, :optional_x_sources, :auto)
+    question = Map.get(prompt, :message) || "Pay X?"
+    avail = ActionDedup.estimated_available_mana(proj, proj.viewer_id)
+    attempt_action = Map.get(spec, :attempt_action)
+    window_min = Map.get(bounds, :window_min, Map.get(bounds, :min, 0)) || 0
+    out_of_window? = Map.get(bounds, :out_of_window?, false) == true
+    excluded_oid = Map.get(bounds, :manland_exclude_oid)
+
+    base_meta = %{
+      permitted_policy: permitted_policy,
+      manland_exclude_oid: excluded_oid,
+      verified_values: [],
+      unknown_values: [],
+      excluded_values: Map.get(bounds, :manual_only_values, []),
+      out_of_window?: out_of_window?
+    }
+
+    cond do
+      permitted_policy not in @valid_optional_x_policies ->
+        reason =
+          "invalid_optional_x_source_policy: #{inspect(permitted_policy)} is not supported (expected :auto, :lands_only, or :all_sources)"
+
+        %{
+          question: question,
+          decline_val: decline_val,
+          meta: base_meta,
+          outcome:
+            {:policy_decline, decline_val, "Decline payment (invalid source policy)", reason}
+        }
+
+      not is_nil(Map.get(bounds, :error)) ->
+        reason = "optional_x_bounds_error: #{inspect(bounds.error)}"
+
+        %{
+          question: question,
+          decline_val: decline_val,
+          meta: base_meta,
+          outcome: {:policy_decline, decline_val, "Decline payment (bounds query error)", reason}
+        }
+
+      match?({:ok, _}, PaymentBounds.forced_answer(prompt)) ->
+        {:ok, forced} = PaymentBounds.forced_answer(prompt)
+
+        %{
+          question: question,
+          decline_val: decline_val,
+          meta: base_meta,
+          outcome: {:forced, forced}
+        }
+
+      permitted_policy == :lands_only and is_nil(Map.get(bounds, :lands_only_verdicts)) ->
+        reason =
+          "optional_x_policy_unprobed: :lands_only feasibility was not probed; refusing to widen to :auto or :all_sources"
+
+        %{
+          question: question,
+          decline_val: decline_val,
+          meta: base_meta,
+          outcome:
+            {:policy_decline, decline_val, "Decline payment (:lands_only bounds unavailable)",
+             reason}
+        }
+
+      true ->
+        {verified_entries, unknown_entries, excluded_vals, excluded_unknown_vals} =
+          select_optional_x_entries(bounds, permitted_policy, avail, window_min)
+
+        offered_entries = Enum.sort_by(verified_entries ++ unknown_entries, &elem(&1, 0))
+        verified_vals = Enum.map(verified_entries, &elem(&1, 0)) |> Enum.sort()
+        unknown_vals = Enum.map(unknown_entries, &elem(&1, 0)) |> Enum.sort()
+
+        meta = %{
+          permitted_policy: permitted_policy,
+          manland_exclude_oid: excluded_oid,
+          verified_values: verified_vals,
+          unknown_values: unknown_vals,
+          excluded_values: excluded_vals,
+          out_of_window?: out_of_window?
+        }
+
+        if offered_entries == [] do
+          reason =
+            optional_x_policy_decline_reason(
+              bounds,
+              permitted_policy,
+              excluded_vals,
+              excluded_unknown_vals
+            )
+
+          %{
+            question: question,
+            decline_val: decline_val,
+            meta: meta,
+            outcome:
+              {:policy_decline, decline_val,
+               "Decline payment (limited search / #{inspect(permitted_policy)} policy)", reason}
+          }
+        else
+          payments =
+            Enum.map(offered_entries, &format_optional_x_item(&1, attempt_action))
+
+          items = payments ++ [{decline_val, "Decline payment", "Decline payment"}]
+
+          %{
+            question: question,
+            decline_val: decline_val,
+            meta: meta,
+            verified_entries: verified_entries,
+            unknown_entries: unknown_entries,
+            excluded_vals: excluded_vals,
+            avail: avail,
+            outcome: {:choose, items}
+          }
+        end
+    end
+  end
+
+  defp optional_x_plan(proj, prompt, spec, _unenriched_bounds, ctx) do
+    decline_val = Map.get(spec, :default_decline, false)
+    permitted_policy = Map.get(ctx, :optional_x_sources, :auto)
+    question = Map.get(prompt, :message) || "Pay X?"
+    avail = ActionDedup.estimated_available_mana(proj, proj.viewer_id)
+    attempt_action = Map.get(spec, :attempt_action)
+    raw_min = Map.get(spec, :min, 0) || 0
+    zero_distinct? = Map.get(spec, :zero_distinct_from_decline?, true) == true
+    min_x = if raw_min == 0 and not zero_distinct?, do: 1, else: raw_min
+    hard_max = Map.get(spec, :max)
+    mana_cost = Map.get(spec, :mana_cost) || %{X: 1}
+    fixed_zero_mv = ManaCost.mana_value(ManaCost.substitute_x(mana_cost, 0))
+    non_mana_payable? = Map.get(spec, :non_mana_payable?, true) != false
+
+    base_meta = %{
+      permitted_policy: permitted_policy,
+      manland_exclude_oid: nil,
+      verified_values: [],
+      unknown_values: [],
+      excluded_values: [],
+      out_of_window?: true
+    }
+
+    cond do
+      permitted_policy not in @valid_optional_x_policies ->
+        reason =
+          "invalid_optional_x_source_policy: #{inspect(permitted_policy)} is not supported (expected :auto, :lands_only, or :all_sources)"
+
+        %{
+          question: question,
+          decline_val: decline_val,
+          meta: base_meta,
+          outcome:
+            {:policy_decline, decline_val, "Decline payment (invalid source policy)", reason}
+        }
+
+      not non_mana_payable? ->
+        reason =
+          "unenriched_non_mana_unpayable: projected optional_amount reports non_mana_payable?: false"
+
+        %{
+          question: question,
+          decline_val: decline_val,
+          meta: base_meta,
+          outcome:
+            {:policy_decline, decline_val, "Decline payment (non-mana cost unpayable)", reason}
+        }
+
+      true ->
+        est_max_x =
+          if avail < fixed_zero_mv do
+            min_x - 1
+          else
+            upper = avail - fixed_zero_mv
+
+            case hard_max do
+              m when is_integer(m) -> min(m, min(upper, min_x + 12))
+              _ -> min(upper, min_x + 12)
+            end
+          end
+
+        values =
+          if est_max_x >= min_x,
+            do: Enum.to_list(min_x..est_max_x),
+            else: []
+
+        meta = %{base_meta | unknown_values: values}
+
+        if values == [] do
+          reason =
+            "unenriched_estimate_no_payable_x: projection estimate (~#{avail} mana) cannot cover fixed cost #{fixed_zero_mv} at min X=#{min_x}; unenriched prompt cannot prove impossibility"
+
+          %{
+            question: question,
+            decline_val: decline_val,
+            meta: meta,
+            outcome:
+              {:policy_decline, decline_val, "Decline payment (unenriched estimate)", reason}
+          }
+        else
+          payments =
+            Enum.map(values, fn x ->
+              eff_policy =
+                if x == 0 and fixed_zero_mv == 0 and permitted_policy == :all_sources,
+                  do: :auto,
+                  else: permitted_policy
+
+              format_optional_x_item({x, eff_policy, :verified}, attempt_action)
+            end)
+
+          items = payments ++ [{decline_val, "Decline payment", "Decline payment"}]
+
+          %{
+            question: question,
+            decline_val: decline_val,
+            meta: meta,
+            avail: avail,
+            max_x: est_max_x,
+            outcome: {:choose, items}
+          }
+        end
+    end
+  end
+
+  defp select_optional_x_entries(bounds, :auto, avail, window_min) do
+    verified = Enum.map(bounds.auto_reachable_values, &{&1, :auto, :verified})
+
+    unk_vals =
+      conservative_unknown_values(
+        bounds.auto_unknown_values,
+        bounds.auto_reachable_values,
+        avail,
+        window_min
+      )
+
+    unknown = Enum.map(unk_vals, &{&1, :auto, :unknown})
+    excluded = bounds.manual_only_values
+
+    excluded_unk =
+      (bounds.all_unknown_values -- bounds.auto_reachable_values) -- bounds.auto_unknown_values
+
+    {verified, unknown, excluded, excluded_unk}
+  end
+
+  defp select_optional_x_entries(bounds, :lands_only, avail, window_min) do
+    lo_reach = bounds.lands_only_reachable_values || []
+    lo_unk = bounds.lands_only_unknown_values || []
+    verified = Enum.map(lo_reach, &{&1, :lands_only, :verified})
+    unk_vals = conservative_unknown_values(lo_unk, lo_reach, avail, window_min)
+    unknown = Enum.map(unk_vals, &{&1, :lands_only, :unknown})
+    excluded = bounds.all_reachable_values -- lo_reach
+    excluded_unk = (bounds.all_unknown_values -- lo_reach) -- lo_unk
+    {verified, unknown, excluded, excluded_unk}
+  end
+
+  defp select_optional_x_entries(bounds, :all_sources, avail, window_min) do
+    safe_verified = Enum.map(bounds.auto_reachable_values, &{&1, :auto, :verified})
+    opt_in_verified = Enum.map(bounds.manual_only_values, &{&1, :all_sources, :verified})
+    verified = Enum.sort_by(safe_verified ++ opt_in_verified, &elem(&1, 0))
+    all_verified_vals = Enum.map(verified, &elem(&1, 0))
+
+    auto_unk_rem = bounds.auto_unknown_values -- all_verified_vals
+    all_unk_only = (bounds.all_unknown_values -- all_verified_vals) -- auto_unk_rem
+    unk_pool = Enum.sort(auto_unk_rem ++ all_unk_only)
+
+    unk_vals =
+      conservative_unknown_values(unk_pool, all_verified_vals, avail, window_min)
+
+    unknown =
+      Enum.map(unk_vals, fn x ->
+        if x in auto_unk_rem, do: {x, :auto, :unknown}, else: {x, :all_sources, :unknown}
+      end)
+
+    {verified, unknown, [], []}
+  end
+
+  defp build_optional_x_action(x, policy, :auto_pay_optional_x),
+    do: {:auto_pay_optional_x, x, policy}
+
+  defp build_optional_x_action(x, :all_sources, _attempt_action),
+    do: {:auto_pay_optional_x, x, :all_sources}
+
+  defp build_optional_x_action(x, policy, _attempt_action),
+    do: {:auto_pay_x, x, policy}
+
+  defp format_optional_x_item({x, :auto, :verified}, attempt_action) do
+    {build_optional_x_action(x, :auto, attempt_action), "Pay X = #{x}", "Pay X = #{x}"}
+  end
+
+  defp format_optional_x_item({x, :lands_only, :verified}, attempt_action) do
+    lbl = "Pay X = #{x} (lands only)"
+    {build_optional_x_action(x, :lands_only, attempt_action), lbl, lbl}
+  end
+
+  defp format_optional_x_item({x, :all_sources, :verified}, attempt_action) do
+    lbl = "Pay X = #{x} (all sources / side effects)"
+    {build_optional_x_action(x, :all_sources, attempt_action), lbl, lbl}
+  end
+
+  defp format_optional_x_item({x, :auto, :unknown}, attempt_action) do
+    lbl = "Pay X = #{x} (unverified)"
+    {build_optional_x_action(x, :auto, attempt_action), lbl, lbl}
+  end
+
+  defp format_optional_x_item({x, :lands_only, :unknown}, attempt_action) do
+    lbl = "Pay X = #{x} (unverified, lands only)"
+    {build_optional_x_action(x, :lands_only, attempt_action), lbl, lbl}
+  end
+
+  defp format_optional_x_item({x, :all_sources, :unknown}, attempt_action) do
+    lbl = "Pay X = #{x} (unverified, all sources)"
+    {build_optional_x_action(x, :all_sources, attempt_action), lbl, lbl}
+  end
+
+  defp optional_x_policy_decline_reason(bounds, policy, excluded_vals, excluded_unknown_vals) do
+    cond do
+      excluded_vals != [] ->
+        "limited_search_auto_policy_unavailable: no X verified under #{inspect(policy)}; excluded :all_sources values #{inspect(excluded_vals)} require explicit opt-in"
+
+      excluded_unknown_vals != [] or bounds.all_has_unknown? ->
+        reasons = Enum.map_join(bounds.unknown_reasons, ", ", &inspect/1)
+
+        "limited_search_auto_policy_unavailable: no X verified under #{inspect(policy)}; unresolved :all_sources values remain (#{reasons})"
+
+      true ->
+        "limited_search_incomplete_window: probed #{bounds.window_min}..#{bounds.probed_max} found no executable #{inspect(policy)} X value; out-of-window values remain"
+    end
+  end
+
+  defp answer_bounded_optional_x_model(proj, prompt, spec, bounds, input, ctx, fallback) do
+    plan = optional_x_plan(proj, prompt, spec, bounds, ctx)
+
+    case plan.outcome do
+      {:forced, val} ->
+        {val, nil, ctx}
+
+      {:policy_decline, ans, label, reason} ->
+        {ans, trace, ctx2} =
+          limited_search_fallback_trace(
+            proj,
+            :pay_optional_cost,
+            "optional_x",
+            plan.question,
+            ans,
+            label,
+            reason,
+            ctx
+          )
+
+        {ans, annotate_optional_x_trace(trace, ans, plan.meta), ctx2}
+
+      {:choose, items} ->
+        qspec = %{
+          proj: proj,
+          input: input,
+          qkey: "optional_x",
+          kind: :pay_optional_cost,
+          question: plan.question,
+          instructions: optional_x_bounds_instructions(bounds, plan)
+        }
+
+        {ans, trace, ctx2} = ask_choice(qspec, items, ctx, fallback)
+        {ans, annotate_optional_x_trace(trace, ans, plan.meta), ctx2}
+    end
+  end
+
+  defp answer_unenriched_optional_x_model(proj, prompt, spec, input, ctx, fallback) do
+    plan = optional_x_plan(proj, prompt, spec, nil, ctx)
+
+    case plan.outcome do
+      {:policy_decline, ans, label, reason} ->
+        {ans, trace, ctx2} =
+          limited_search_fallback_trace(
+            proj,
+            :pay_optional_cost,
+            "optional_x",
+            plan.question,
+            ans,
+            label,
+            reason,
+            ctx
+          )
+
+        {ans, annotate_optional_x_trace(trace, ans, plan.meta), ctx2}
+
+      {:choose, items} ->
+        policy_note =
+          if plan.meta.permitted_policy == :all_sources,
+            do: " Source policy: :all_sources (explicit opt-in).",
+            else: " Source policy: #{inspect(plan.meta.permitted_policy)}."
+
+        qspec = %{
+          proj: proj,
+          input: input,
+          qkey: "optional_x",
+          kind: :pay_optional_cost,
+          question: plan.question,
+          instructions:
+            "Choose how much X to pay or decline payment (projection estimate: ~#{plan.avail} mana; menu capped at X = #{plan.max_x}, estimate only — not an engine-verified maximum).#{policy_note}"
+        }
+
+        {ans, trace, ctx2} = ask_choice(qspec, items, ctx, fallback)
+        {ans, annotate_optional_x_trace(trace, ans, plan.meta), ctx2}
+    end
+  end
+
+  defp answer_optional_x_heuristic(proj, prompt, spec, ctx) do
+    plan = optional_x_plan(proj, prompt, spec, Map.get(prompt, :payment_bounds), ctx)
+
+    case plan.outcome do
+      {:forced, val} ->
+        {val, nil, ctx}
+
+      {:policy_decline, ans, label, reason} ->
+        {ans, trace, ctx2} =
+          limited_search_fallback_trace(
+            proj,
+            :pay_optional_cost,
+            "optional_x",
+            plan.question,
+            ans,
+            label,
+            reason,
+            ctx
+          )
+
+        {ans, annotate_optional_x_trace(trace, ans, plan.meta), ctx2}
+
+      {:choose, items} ->
+        chosen = plan.decline_val
+
+        trace =
+          build_heuristic_choice_trace(
+            proj,
+            :pay_optional_cost,
+            plan.question,
+            items,
+            chosen,
+            ctx
+          )
+          |> Map.put(:question_key, "optional_x")
+          |> annotate_optional_x_trace(chosen, plan.meta)
+
+        {chosen, trace, ctx}
+    end
+  end
+
+  @doc false
+  def optional_x_decision_summary(answer, meta) when is_map(meta) do
+    permitted = Map.get(meta, :permitted_policy, :auto)
+
+    {kind, amount, source_policy} =
+      case answer do
+        {:auto_pay_optional_x, x, pol} when is_integer(x) and x >= 0 and is_atom(pol) ->
+          {:pay, x, pol}
+
+        {:auto_pay_x, x, pol} when is_integer(x) and x >= 0 and is_atom(pol) ->
+          {:pay, x, pol}
+
+        {:pay_x, x, _alloc} when is_integer(x) and x >= 0 ->
+          {:pay, x, :pool}
+
+        ans when ans in [false, :decline] ->
+          {:decline, nil, nil}
+
+        {:respond, _pid, {:auto_pay_x, x, pol}} when is_integer(x) and x >= 0 and is_atom(pol) ->
+          {:pay, x, pol}
+
+        {:respond, _pid, {:pay_x, x, _alloc}} when is_integer(x) and x >= 0 ->
+          {:pay, x, :pool}
+
+        {:respond, _pid, ans} when ans in [false, :decline] ->
+          {:decline, nil, nil}
+
+        _ ->
+          {:malformed, nil, nil}
+      end
+
+    %{
+      kind: kind,
+      amount: amount,
+      source_policy: source_policy,
+      permitted_policy: permitted,
+      explicit_opt_in?: source_policy == :all_sources,
+      manland_exclude_oid: Map.get(meta, :manland_exclude_oid),
+      verified_values: Map.get(meta, :verified_values, []),
+      unknown_values: Map.get(meta, :unknown_values, []),
+      excluded_values: Map.get(meta, :excluded_values, []),
+      out_of_window?: Map.get(meta, :out_of_window?, false)
+    }
+  end
+
+  defp annotate_optional_x_trace(nil, _answer, _meta), do: nil
+
+  defp annotate_optional_x_trace(trace, answer, meta) when is_map(trace) and is_map(meta) do
+    trace
+    |> Map.put(:optional_x_policy, meta.permitted_policy)
+    |> Map.put(:optional_x_decision, optional_x_decision_summary(answer, meta))
+  end
+
+  defp optional_x_bounds_instructions(bounds, plan) do
+    permitted = plan.meta.permitted_policy
+    verified_vals = plan.meta.verified_values
+    unknown_vals = plan.meta.unknown_values
+    excluded_vals = plan.meta.excluded_values
+    window_str = "#{bounds.window_min}..#{bounds.probed_max}"
+
     proven_part =
-      case bounds.auto_reachable_values do
+      case verified_vals do
         [] ->
-          "No X >= 1 was engine-verified under automatic (:auto) payment."
+          "No X value was engine-verified under #{inspect(permitted)} in #{window_str}."
 
         vals ->
-          "Engine-verified automatic (:auto) payment covers X = #{Enum.join(vals, ", ")}."
+          if permitted == :all_sources and bounds.manual_only_values != [] do
+            safe_part =
+              case bounds.auto_reachable_values do
+                [] -> "No safe :auto values"
+                svals -> "Safe :auto covers X = #{Enum.join(svals, ", ")}"
+              end
+
+            "#{safe_part}; explicit :all_sources opt-in unlocks X = #{Enum.join(bounds.manual_only_values, ", ")} (side-effecting sources)."
+          else
+            "Engine-verified #{inspect(permitted)} payment covers X = #{Enum.join(vals, ", ")}."
+          end
+      end
+
+    zero_part =
+      if Map.get(bounds, :zero_allowed?, false) do
+        " Paying X = 0 is distinct from declining."
+      else
+        ""
       end
 
     unknown_part =
-      if bounds.auto_has_unknown? do
+      if unknown_vals != [] do
         reasons = Enum.map_join(bounds.unknown_reasons, ", ", &inspect/1)
-        offered_str = Enum.join(unknown_offered, ", ")
+        offered_str = Enum.join(unknown_vals, ", ")
 
         " Unverified conservative options (#{offered_str}) remain unresolved (#{reasons}); no exact maximum is claimed."
       else
         ""
       end
 
-    manual_part =
-      case bounds.manual_only_values do
+    excluded_part =
+      case excluded_vals do
         [] ->
           ""
 
         vals ->
-          " Higher X values (#{Enum.join(vals, ", ")}) are feasible only under :all_sources / manual activation (such as life-paying or side-effect mana sources) and cannot be executed via :auto_pay_x."
+          " Excluded by #{inspect(permitted)} policy: X = #{Enum.join(vals, ", ")} are feasible only under :all_sources (such as life-paying or side-effect mana sources) and require explicit opt-in."
       end
 
     cap_part =
       cond do
-        bounds.exact_max? and is_integer(bounds.auto_max_proven) ->
-          " Exact maximum automatic X is #{bounds.auto_max_proven}."
+        bounds.exact_max? and is_integer(bounds.max_proven_value) ->
+          " Exact maximum X is #{bounds.max_proven_value}."
+
+        bounds.unexamined_below? and bounds.unexamined_above? ->
+          " Probed #{window_str} (menu limit #{bounds.menu_limit}); out-of-window values remain below #{bounds.window_min} and above #{bounds.probed_max}."
+
+        bounds.unexamined_below? ->
+          " Probed #{window_str}; out-of-window values remain below #{bounds.window_min}."
 
         bounds.truncated? ->
-          " Menu truncated at limit #{bounds.menu_limit} (probed 1..#{bounds.probed_max}; higher values remain unexamined, estimate ~#{avail} mana)."
+          " Menu truncated at limit #{bounds.menu_limit} (probed #{window_str}; out-of-window values remain above #{bounds.probed_max}, estimate ~#{plan.avail} mana)."
 
         bounds.unexamined_above? ->
-          " Probed 1..#{bounds.probed_max} (menu limit #{bounds.menu_limit}); higher values remain unexamined."
+          " Probed #{window_str} (menu limit #{bounds.menu_limit}); out-of-window values remain above #{bounds.probed_max}."
 
         true ->
           ""
       end
 
-    "Choose how much X to pay or decline payment. #{proven_part}#{unknown_part}#{manual_part}#{cap_part}"
+    "Choose how much X to pay or decline payment. #{proven_part}#{zero_part}#{unknown_part}#{excluded_part}#{cap_part}"
   end
 
   defp empty_numeric_fallback(proj, prompt, bounds, kind, tag, min_val) do
@@ -7449,6 +7904,13 @@ defmodule PremeAgents.DecisionClient do
     {bounded_heuristic_fallback_answer(kind, proj, prompt, bounds), ctx}
   end
 
+  defp heuristic_prompt(proj, %{kind: :pay_optional_cost} = prompt, events, ctx) do
+    case PaymentBounds.optional_amount_spec(prompt) do
+      {:ok, spec} -> {Map.get(spec, :default_decline, false), ctx}
+      :error -> Heuristic.answer_prompt(proj, prompt, events, ctx)
+    end
+  end
+
   defp heuristic_prompt(proj, prompt, events, ctx) do
     {answer, ctx} = Heuristic.answer_prompt(proj, prompt, events, ctx)
 
@@ -7471,7 +7933,21 @@ defmodule PremeAgents.DecisionClient do
     answer_bounded_numeric_heuristic(kind, proj, prompt, bounds, ctx)
   end
 
+  defp answer_prompt_heuristic(proj, %{kind: :pay_optional_cost} = prompt, recent_events, ctx) do
+    case PaymentBounds.optional_amount_spec(prompt) do
+      {:ok, spec} ->
+        answer_optional_x_heuristic(proj, prompt, spec, ctx)
+
+      :error ->
+        answer_default_heuristic(proj, :pay_optional_cost, prompt, recent_events, ctx)
+    end
+  end
+
   defp answer_prompt_heuristic(proj, %{kind: kind} = prompt, recent_events, ctx) do
+    answer_default_heuristic(proj, kind, prompt, recent_events, ctx)
+  end
+
+  defp answer_default_heuristic(proj, kind, prompt, recent_events, ctx) do
     t0 = System.monotonic_time(:millisecond)
     {ans, next_ctx} = heuristic_prompt(proj, prompt, recent_events, ctx)
     dt = max(System.monotonic_time(:millisecond) - t0, 1)
@@ -8430,6 +8906,39 @@ defmodule PremeAgents.DecisionClient do
     do: format_squad_label(n, false)
 
   defp format_prompt_answer_headline(:choose_squad, :cancel, _proj), do: "Cancel"
+
+  defp format_prompt_answer_headline(:pay_optional_cost, {:auto_pay_optional_x, x, :auto}, _proj)
+       when is_integer(x),
+       do: "Pay X = #{x}"
+
+  defp format_prompt_answer_headline(
+         :pay_optional_cost,
+         {:auto_pay_optional_x, x, :all_sources},
+         _proj
+       )
+       when is_integer(x),
+       do: "Pay X = #{x} (all sources / side effects)"
+
+  defp format_prompt_answer_headline(
+         :pay_optional_cost,
+         {:auto_pay_optional_x, x, :lands_only},
+         _proj
+       )
+       when is_integer(x),
+       do: "Pay X = #{x} (lands only)"
+
+  defp format_prompt_answer_headline(:pay_optional_cost, {:auto_pay_x, x, :auto}, _proj)
+       when is_integer(x),
+       do: "Pay X = #{x}"
+
+  defp format_prompt_answer_headline(:pay_optional_cost, {:auto_pay_x, x, pol}, _proj)
+       when is_integer(x),
+       do: "Pay X = #{x} (#{pol})"
+
+  defp format_prompt_answer_headline(:pay_optional_cost, ans, _proj)
+       when ans in [false, :decline],
+       do: "Decline payment"
+
   defp format_prompt_answer_headline(_kind, true, _proj), do: "Yes"
   defp format_prompt_answer_headline(_kind, false, _proj), do: "No"
   defp format_prompt_answer_headline(kind, _ans, _proj), do: format_kind(kind)

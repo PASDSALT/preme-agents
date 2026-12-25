@@ -117,6 +117,7 @@ defmodule PremeAgents.Recorder do
         max_turns: Keyword.get(opts, :max_turns, @default_max_turns),
         max_steps: Keyword.get(opts, :max_steps, @default_max_steps),
         smart_pass?: Keyword.get(opts, :smart_pass?, true),
+        manland_exclude_oid: Keyword.get(opts, :manland_exclude_oid),
         seats: seats,
         decision_ctxs: %{
           @seat1 =>
@@ -253,37 +254,28 @@ defmodule PremeAgents.Recorder do
   end
 
   defp handle_prompt(state, pid, seat_proj, prompt) do
-    case SmartPass.forced_prompt_answer(prompt) do
-      {:ok, ans} ->
-        apply_and_commit_auto(state, pid, {:respond, prompt.id, ans}, :auto_prompt)
+    seat_ctx = Map.fetch!(state.decision_ctxs, pid)
+    exclude_oid = active_manland_exclude_oid(state, pid)
 
-      :none ->
-        prompt =
-          PaymentBounds.enrich_prompt(state.engine_state, pid, prompt,
-            card_store: state.card_store
-          )
+    prep_opts =
+      [
+        card_store: state.card_store,
+        optional_x_sources: Map.get(seat_ctx, :optional_x_sources, :auto),
+        smart_pass?: state.smart_pass?
+      ] ++ if(is_integer(exclude_oid), do: [manland_exclude_oid: exclude_oid], else: [])
 
-        case PaymentBounds.forced_answer(prompt) do
-          {:ok, :cancel} ->
-            cancel_unpayable_prompt(state, pid, prompt)
+    case PaymentBounds.prepare_prompt(state.engine_state, pid, prompt, prep_opts) do
+      %{disposition: :engine_forced, forced_answer: {:ok, :cancel}, prompt: prepared} ->
+        cancel_unpayable_prompt(state, pid, prepared)
 
-          {:ok, ans} ->
-            apply_and_commit_auto(state, pid, {:respond, prompt.id, ans}, :auto_prompt)
+      %{disposition: :engine_forced, forced_answer: {:ok, ans}, prompt: prepared} ->
+        apply_and_commit_auto(state, pid, {:respond, prepared.id, ans}, :auto_prompt)
 
-          :none ->
-            shortcut =
-              if state.smart_pass?,
-                do: SmartPass.strategic_shortcut_answer(prompt),
-                else: :none
+      %{disposition: :strategic_shortcut, forced_answer: {:ok, ans}, prompt: prepared} ->
+        apply_and_commit_auto(state, pid, {:respond, prepared.id, ans}, :auto_prompt)
 
-            case shortcut do
-              {:ok, ans} ->
-                apply_and_commit_auto(state, pid, {:respond, prompt.id, ans}, :auto_prompt)
-
-              :none ->
-                dispatch_model_prompt(state, pid, seat_proj, prompt)
-            end
-        end
+      %{disposition: :decide, prompt: prepared} ->
+        dispatch_model_prompt(state, pid, seat_proj, prepared)
     end
   end
 
@@ -339,53 +331,178 @@ defmodule PremeAgents.Recorder do
     decision_id = tagged_trace && tagged_trace[:id]
     attempted = {:respond, prompt.id, answer}
 
-    # Some optional costs (such as paying life as a land enters) take a
-    # direct answer. A failed mana probe would mislabel it as a substitution.
-    if prompt.kind == :pay_optional_cost and answer == true and
-         Preme.Prompt.PaymentSpec.from_state(state.engine_state, pid, []) !=
-           {:error, :no_pending_payment} do
-      handle_pay_optional_cost(
-        state,
-        pid,
-        seat_proj,
-        prompt,
-        tagged_trace,
-        decision_id,
-        attempted
-      )
-    else
-      if MapSet.member?(state.cancelled_actions, {:prompt_answer, prompt.id, answer}) do
-        fallbacks =
-          DecisionClient.fallback_prompt_candidates(seat_proj, prompt, answer)
-          |> reject_cancelled_prompt_answers(prompt.id, state.cancelled_actions)
+    case PaymentBounds.classify_optional_x_answer(prompt, answer) do
+      {:attempt, action} ->
+        handle_explicit_optional_x(state, pid, prompt, action, tagged_trace, decision_id, true)
 
-        try_prompt_candidates(
-          state,
-          pid,
-          seat_proj,
-          prompt,
-          fallbacks,
-          tagged_trace,
-          decision_id,
-          attempted,
-          [],
-          true
-        )
-      else
-        try_prompt_candidates(
-          state,
-          pid,
-          seat_proj,
-          prompt,
-          [{answer, :model}],
-          tagged_trace,
-          decision_id,
-          attempted,
-          [],
-          false
-        )
-      end
+      {:respond_fail_closed, action} ->
+        handle_explicit_optional_x(state, pid, prompt, action, tagged_trace, decision_id, false)
+
+      {:decline, action} ->
+        handle_optional_x_decline(state, pid, prompt, action, tagged_trace, decision_id)
+
+      :standard ->
+        # Some optional costs (such as paying life as a land enters) take a
+        # direct answer. A failed mana probe would mislabel it as a substitution.
+        if prompt.kind == :pay_optional_cost and answer == true and
+             Preme.Prompt.PaymentSpec.from_state(state.engine_state, pid, []) !=
+               {:error, :no_pending_payment} do
+          handle_pay_optional_cost(
+            state,
+            pid,
+            seat_proj,
+            prompt,
+            tagged_trace,
+            decision_id,
+            attempted
+          )
+        else
+          if MapSet.member?(state.cancelled_actions, {:prompt_answer, prompt.id, answer}) do
+            fallbacks =
+              DecisionClient.fallback_prompt_candidates(seat_proj, prompt, answer)
+              |> reject_cancelled_prompt_answers(prompt.id, state.cancelled_actions)
+
+            try_prompt_candidates(
+              state,
+              pid,
+              seat_proj,
+              prompt,
+              fallbacks,
+              tagged_trace,
+              decision_id,
+              attempted,
+              [],
+              true
+            )
+          else
+            try_prompt_candidates(
+              state,
+              pid,
+              seat_proj,
+              prompt,
+              [{answer, :model}],
+              tagged_trace,
+              decision_id,
+              attempted,
+              [],
+              false
+            )
+          end
+        end
     end
+  end
+
+  defp handle_explicit_optional_x(
+         state,
+         pid,
+         prompt,
+         action,
+         trace,
+         decision_id,
+         include_exclude_oid?
+       ) do
+    exclude_oid = if include_exclude_oid?, do: active_manland_exclude_oid(state, pid), else: nil
+
+    action_opts =
+      [source: :policy, decision_ref: decision_id] ++
+        if(is_integer(exclude_oid), do: [manland_exclude_oid: exclude_oid], else: [])
+
+    trace = refresh_optional_x_trace(trace, action, state, pid, prompt, exclude_oid)
+
+    case run_session_action(state, pid, action, action_opts) do
+      {:ok, next_state, frame, logs, events, _rec} ->
+        final_trace = attach_execution(trace, action, action, nil, nil)
+        commit_beat(next_state, [frame], logs, final_trace, events)
+
+      {:error, next_state, reason, rec} ->
+        rej = %{
+          attempt_index: rec.attempt_index,
+          attempted: action,
+          reason: reason,
+          candidate_source: :model
+        }
+
+        recovery = %{
+          path: :optional_x_payment_rejected,
+          reason: reason,
+          rejections: [rej],
+          applied_action: nil
+        }
+
+        final_trace = attach_execution(trace, action, nil, nil, recovery)
+        next_state = %{next_state | substitutions: next_state.substitutions + 1}
+
+        next_state
+        |> commit_beat([], [], final_trace, [])
+        |> stop_as_draw("optional_x_payment_rejected (#{inspect(action)}): #{inspect(reason)}")
+
+      {:crash, next_state, _reason, _rec} ->
+        stop_as_crash(next_state, "payment_planner_crash on optional_x payment")
+    end
+  end
+
+  defp handle_optional_x_decline(state, pid, prompt, action, trace, decision_id) do
+    exclude_oid = active_manland_exclude_oid(state, pid)
+    trace = refresh_optional_x_trace(trace, action, state, pid, prompt, exclude_oid)
+
+    case run_session_action(state, pid, action, source: :policy, decision_ref: decision_id) do
+      {:ok, next_state, frame, logs, events, _rec} ->
+        final_trace = attach_execution(trace, action, action, nil, nil)
+        commit_beat(next_state, [frame], logs, final_trace, events)
+
+      {:error, next_state, reason, rec} ->
+        rej = %{
+          attempt_index: rec.attempt_index,
+          attempted: action,
+          reason: reason,
+          candidate_source: :model
+        }
+
+        recovery = %{
+          path: :optional_x_payment_rejected,
+          reason: reason,
+          rejections: [rej],
+          applied_action: nil
+        }
+
+        final_trace = attach_execution(trace, action, nil, nil, recovery)
+        next_state = %{next_state | substitutions: next_state.substitutions + 1}
+
+        next_state
+        |> commit_beat([], [], final_trace, [])
+        |> stop_as_draw("optional_x_decline_rejected (#{inspect(action)}): #{inspect(reason)}")
+
+      {:crash, next_state, _reason, _rec} ->
+        stop_as_crash(next_state, "engine_crash declining optional_x prompt")
+    end
+  end
+
+  defp refresh_optional_x_trace(nil, _action, _state, _pid, _prompt, _exclude_oid), do: nil
+
+  defp refresh_optional_x_trace(trace, action, state, pid, prompt, exclude_oid)
+       when is_map(trace) do
+    seat_ctx = Map.fetch!(state.decision_ctxs, pid)
+    permitted = Map.get(seat_ctx, :optional_x_sources, :auto)
+    existing = Map.get(trace, :optional_x_decision) || %{}
+    bounds = Map.get(prompt, :payment_bounds)
+
+    meta = %{
+      permitted_policy: Map.get(existing, :permitted_policy, permitted),
+      manland_exclude_oid:
+        if(is_integer(exclude_oid),
+          do: exclude_oid,
+          else:
+            Map.get(existing, :manland_exclude_oid) || (bounds && bounds[:manland_exclude_oid])
+        ),
+      verified_values: Map.get(existing, :verified_values, []),
+      unknown_values: Map.get(existing, :unknown_values, []),
+      excluded_values: Map.get(existing, :excluded_values, []),
+      out_of_window?: Map.get(existing, :out_of_window?, false)
+    }
+
+    trace
+    |> Map.put(:optional_x_policy, meta.permitted_policy)
+    |> Map.put(:optional_x_decision, DecisionClient.optional_x_decision_summary(action, meta))
   end
 
   defp handle_pay_optional_cost(state, pid, seat_proj, prompt, trace, decision_id, attempted) do
@@ -861,7 +978,7 @@ defmodule PremeAgents.Recorder do
   end
 
   defp auto_pay_step(state, pid, prompt, frames, logs, events, decision_id) do
-    exclude_oid = manland_self_animation_oid(state, pid)
+    exclude_oid = active_manland_exclude_oid(state, pid)
 
     pay_opts =
       [source: :auto_pay, decision_ref: decision_id] ++
@@ -909,6 +1026,9 @@ defmodule PremeAgents.Recorder do
          "payment_planner_crash", []}
     end
   end
+
+  defp active_manland_exclude_oid(%{manland_exclude_oid: oid}, _pid) when is_integer(oid), do: oid
+  defp active_manland_exclude_oid(state, pid), do: manland_self_animation_oid(state, pid)
 
   defp manland_self_animation_oid(
          %{
@@ -1346,6 +1466,7 @@ defmodule PremeAgents.Recorder do
       debias_margin: Keyword.get(opts, :debias_margin, 0.0),
       combat_math?: Keyword.get(opts, :combat_math?, true),
       anti_vote_split?: Keyword.get(opts, :anti_vote_split?, true),
+      optional_x_sources: Keyword.get(opts, :optional_x_sources, :auto),
       pacer_pid: pacer_pid,
       http_fun: Keyword.get(opts, :http_fun)
     ]
