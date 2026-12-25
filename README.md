@@ -70,7 +70,7 @@ Hosted requests can cost money. Each model receives only the acting player's leg
 
 ### Play with real cards and your own decks
 
-To run `preme-agents` against PREME P9 (`0066cfe` or later) and real *Magic: The Gathering* cards, prepare a local PREME checkout at commit `0066cfe` or later. The GitHub `ref:` pin in `mix.exs` / `mix.lock` remains at the latest fetchable public commit (`2a308c8`) until PREME P9 is published on GitHub; point `PREME_PATH` at your local P9 checkout when compiling, testing, and running (`PremeAgents.PremeCompat.check!/0` runs at application startup and fails immediately if given an older PREME lacking `Projection.mana_summary/2`, `LegalActions.reachability/3`, `PaymentPlanner.feasibility/3`, projected repeatable-mode `Prompt.Choices.trivial_answer/1`, or P9 `StateFormatter.describe_legal_action/2`). Follow PREME's local card import instructions (`scripts/import_patterns.exs` / `scripts/data.sh`), then pass the path to that checkout—which holds `data/` and the expanded `templates/`—via `--preme` or `PREME_ROOT` (and `PREME_PATH` for Mix):
+To run `preme-agents` against PREME P12 (`72b3418` or later) and real *Magic: The Gathering* cards, prepare a local PREME checkout at commit `72b3418` or later. The GitHub `ref:` pin in `mix.exs` / `mix.lock` remains at the fetchable public commit (`2a308c8`) until PREME P12 (`72b3418`, ahead of published tip `399621a`) is published on GitHub; point `PREME_PATH` at your local P12 checkout when compiling, testing, and running (`PremeAgents.PremeCompat.check!/0` runs at application startup and fails immediately if given an older PREME lacking `Projection.mana_summary/2`, `LegalActions.reachability/3`, `LegalActions.choice_bounds/3`, `PaymentPlanner.feasibility/3`, projected repeatable-mode `Prompt.Choices.trivial_answer/1`, or P9 `StateFormatter.describe_legal_action/2`). Follow PREME's local card import instructions (`scripts/import_patterns.exs` / `scripts/data.sh`), then pass the path to that checkout—which holds `data/` and the expanded `templates/`—via `--preme` or `PREME_ROOT` (and `PREME_PATH` for Mix):
 
 ```sh
 PREME_PATH=../preme mix preme.play --preme ../preme --deck1 tmp/first.txt --deck2 tmp/second.yaml \
@@ -137,7 +137,7 @@ PREME Agents is an unofficial, independent project. Wizards of the Coast and Scr
 
 The [MIT License](LICENSE) covers the original code, tests, and documentation in this repository. It grants no rights to third-party card data, artwork, rules, or hosted model services, which remain subject to their own terms.
 
-Mix fetches [preme](https://github.com/PASDSALT/preme) (MIT, pinned at fetchable GitHub commit `2a308c8`; requires local `PREME_PATH` at P9 `0066cfe` or later until P9 is published), [yaml_elixir](https://hex.pm/packages/yaml_elixir) (MIT), and its transitive dependency [yamerl](https://hex.pm/packages/yamerl) (BSD 2-Clause) separately. Each dependency carries its own license.
+Mix fetches [preme](https://github.com/PASDSALT/preme) (MIT, pinned at fetchable GitHub commit `2a308c8`; requires local `PREME_PATH` at P12 `72b3418` or later until P12 is published), [yaml_elixir](https://hex.pm/packages/yaml_elixir) (MIT), and its transitive dependency [yamerl](https://hex.pm/packages/yamerl) (BSD 2-Clause) separately. Each dependency carries its own license.
 
 ### Training from recorded choices
 

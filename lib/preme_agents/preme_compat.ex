@@ -1,7 +1,7 @@
 defmodule PremeAgents.PremeCompat do
   @moduledoc """
   Startup compatibility check verifying that the loaded `preme` dependency
-  provides the required P9 engine features (`0066cfe` or newer):
+  provides the required P12 engine features (`72b3418` or newer):
     * P3a E28 private mana activation IDs, composed entry parts, departure rechecks,
       and public face-down combatant IDs in `Preme.Projection.filter_events/4`
     * P9 `Preme.Projection.mana_summary/2` (single-counted floating pool estimate)
@@ -9,9 +9,11 @@ defmodule PremeAgents.PremeCompat do
     * P9 `Preme.PaymentPlanner.feasibility/3` (three-valued policy-aware payment feasibility)
     * P9 `Preme.Prompt.Choices.trivial_answer/1` on projected repeatable `:choose_modes`
     * P9 `Preme.Playtest.StateFormatter.describe_legal_action/2` face/method formatting
+    * P12 `Preme.LegalActions.choice_bounds/3` (bounded `:choose_x` / `:choose_squad`
+      reachability, upper-bound proofs, uniqueness, and impossibility proofs)
   """
 
-  @required_preme_commit "0066cfe"
+  @required_preme_commit "72b3418"
 
   @spec check!() :: :ok
   def check! do
@@ -50,7 +52,8 @@ defmodule PremeAgents.PremeCompat do
       {"Preme.Prompt.Choices.trivial_answer/1 on projected repeatable :choose_modes (P9)",
        projected_repeatable_modes_trivial_answer?()},
       {"Preme.Playtest.StateFormatter.describe_legal_action/2 multi-face and turn_face_up options (P9)",
-       describe_legal_action_p9?()}
+       describe_legal_action_p9?()},
+      {"Preme.LegalActions.choice_bounds/3 (P12 bounded choice proofs)", choice_bounds_p12?()}
     ]
 
     case for({label, false} <- checks, do: label) do
@@ -117,6 +120,60 @@ defmodule PremeAgents.PremeCompat do
         )
 
       String.contains?(d1, "via morph") and String.contains?(d2, "face 2")
+    else
+      false
+    end
+  rescue
+    _ -> false
+  end
+
+  defp choice_bounds_p12? do
+    if exported?(Preme.LegalActions, :choice_bounds, 3) do
+      spell = %Preme.CardDefinition{
+        oracle_id: "compat-x-spell",
+        name: "Compat X Spell",
+        layout: "normal",
+        types: [:sorcery],
+        mana_cost: %{X: 1, R: 1},
+        mana_value: 1,
+        colors: [:red],
+        abilities: [
+          %{id: {:line, 1}, line: 1, kind: :spell, effect: {:change_life, :gain, :controller, 1}}
+        ],
+        supported?: true
+      }
+
+      with {:ok, st0, labels} <-
+             Preme.Engine.from_setup(%{
+               turn_order: [:a, :b],
+               active_player_id: :a,
+               step: :precombat_main,
+               players: %{
+                 a: %{hand: [%{label: :spell, card_def: spell}]},
+                 b: %{}
+               },
+               seed: 1
+             }),
+           {:error, :no_pending_prompt} <- Preme.LegalActions.choice_bounds(st0, :a, []),
+           st1 = update_in(st0.players[:a].mana_pool, &Preme.ManaPool.add(&1, :R, 1)),
+           oid = Preme.Projection.omniscient(st1).entity_to_object[labels.spell],
+           {:awaiting_input, :a, %{id: pid, kind: :choose_x}, st2, _} <-
+             Preme.Engine.handle_action(st1, :a, {:cast_spell, oid, %{using: :normal}}),
+           {:ok,
+            %{
+              kind: :choose_x,
+              stage: :commit,
+              reachable_values: [0],
+              upper_bound: 0,
+              upper_bound_proof: :payment_bound,
+              proven_unique?: true,
+              unique_value: 0,
+              proven_impossible?: false
+            }} <- Preme.LegalActions.choice_bounds(st2, :a, prompt_id: pid) do
+        true
+      else
+        _ -> false
+      end
     else
       false
     end

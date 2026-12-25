@@ -305,16 +305,18 @@ defmodule PremeAgents.PaymentBoundsTest do
 
     assert length(after_cast.zones.stack) == 1
 
-    # Probe exceptions become {:unknown, {:probe_exception, _}}, never :unreachable or exact_max?
+    # Probe exceptions become query error bounds, never :unreachable, proven_impossible?, or exact_max?
     broken_state = %{state | objects: nil}
     ex_bounds = PaymentBounds.choose_x_bounds(broken_state, pid, prompt, menu_limit: 2)
     assert ex_bounds.reachable_values == []
     assert ex_bounds.unreachable_values == []
-    assert ex_bounds.unknown_values == [0, 1, 2]
+    assert ex_bounds.verdicts == %{}
     assert ex_bounds.has_unknown? == true
     assert ex_bounds.exact_max? == false
+    assert ex_bounds.proven_unique? == false
+    assert ex_bounds.proven_impossible? == false
     assert ex_bounds.definitely_unpayable? == false
-    assert match?({:unknown, {:probe_exception, _}}, ex_bounds.verdicts[0])
+    assert match?({:probe_exception, _}, ex_bounds.error)
   end
 
   test "proven options alongside an unresolved option preserve both and label only the unverified choice" do
@@ -960,14 +962,19 @@ defmodule PremeAgents.PaymentBoundsTest do
     proj_2_14 = Projection.for_player(ch_2_14, pid)
     raw_pr_2_14 = Projection.describe_prompt(ch_2_14, pid)
 
-    # Default bounds expand 0..12 -> 0..24, finding both 2 and 14, and consult scorer
+    # Default bounds expand 0..12 -> 0..18 (clamped to P12's sound upper_bound: 18),
+    # finding both 2 and 14, proving exact_max 14, and consulting the scorer
     enriched_2_14 = PaymentBounds.enrich_prompt(ch_2_14, pid, raw_pr_2_14)
     b_2_14 = enriched_2_14.payment_bounds
     assert b_2_14.reachable_values == [2, 14]
     assert b_2_14.expanded? == true
-    assert b_2_14.probed_max == 24
-    assert b_2_14.truncated? == true
-    assert b_2_14.unexamined_above? == true
+    assert b_2_14.upper_bound == 18
+    assert b_2_14.upper_bound_proof == :payment_bound
+    assert b_2_14.probed_max == 18
+    assert b_2_14.exact_max == 14
+    assert b_2_14.exact_max? == true
+    assert b_2_14.truncated? == false
+    assert b_2_14.unexamined_above? == false
     assert b_2_14.proven_unique? == false
 
     ctx =
@@ -1038,20 +1045,51 @@ defmodule PremeAgents.PaymentBoundsTest do
     proj_14 = Projection.for_player(ch_14, pid)
     raw_pr_14 = Projection.describe_prompt(ch_14, pid)
 
-    # Default bounded expansion finds [14] and records incomplete-singleton fallback choosing 14
+    # Default bounded expansion (0..18) proves [14] is uniquely legal under P12 -> engine-forced {14, nil, ctx}
     enriched_14 = PaymentBounds.enrich_prompt(ch_14, pid, raw_pr_14)
     assert enriched_14.payment_bounds.reachable_values == [14]
     assert enriched_14.payment_bounds.verdicts[0] == :unreachable
     assert enriched_14.payment_bounds.expanded? == true
-    assert enriched_14.payment_bounds.unexamined_above? == true
+    assert enriched_14.payment_bounds.upper_bound == 18
+    assert enriched_14.payment_bounds.unexamined_above? == false
+    assert enriched_14.payment_bounds.proven_unique? == true
+    assert enriched_14.payment_bounds.unique_value == 14
 
     {ans_14, trace_14, ctx_14} =
       DecisionClient.answer_prompt(proj_14, enriched_14, [], ctx)
 
     assert ans_14 == 14
-    assert trace_14.fallback? == true
-    assert trace_14.fallback_reason =~ "limited_search_incomplete_singleton"
-    assert ctx_14.stats.fallbacks == 1
+    assert trace_14 == nil
+    assert ctx_14.stats.fallbacks == 0
+
+    # When total mana exceeds expand_limit (30 mana, expand_limit 24), [14] remains an
+    # unresolved singleton -> records limited_search_incomplete_singleton fallback trace!
+    st_14_rich = update_in(st_14.players[pid].mana_pool, &ManaPool.add(&1, :R, 16))
+
+    {:awaiting_input, ^pid, %{kind: :choose_x}, ch_14_rich, _} =
+      Engine.handle_action(st_14_rich, pid, {:cast_spell, oid_14, %{using: :normal}})
+
+    enriched_14_rich =
+      PaymentBounds.enrich_prompt(ch_14_rich, pid, Projection.describe_prompt(ch_14_rich, pid))
+
+    assert enriched_14_rich.payment_bounds.reachable_values == [14]
+    assert enriched_14_rich.payment_bounds.expanded? == true
+    assert enriched_14_rich.payment_bounds.probed_max == 24
+    assert enriched_14_rich.payment_bounds.unexamined_above? == true
+    assert enriched_14_rich.payment_bounds.proven_unique? == false
+
+    {ans_14r, trace_14r, ctx_14r} =
+      DecisionClient.answer_prompt(
+        Projection.for_player(ch_14_rich, pid),
+        enriched_14_rich,
+        [],
+        ctx
+      )
+
+    assert ans_14r == 14
+    assert trace_14r.fallback? == true
+    assert trace_14r.fallback_reason =~ "limited_search_incomplete_singleton"
+    assert ctx_14r.stats.fallbacks == 1
 
     assert {:awaiting_input, ^pid, %{kind: :choose_targets}, _, _} =
              Engine.handle_action(ch_14, pid, {:respond, raw_pr_14.id, 14})
@@ -1164,7 +1202,8 @@ defmodule PremeAgents.PaymentBoundsTest do
     refute_received {:req, _}
 
     # 2. Equivalent :choose_squad guards:
-    # (a) Incomplete singleton (Angel Fountain + 2 Mountains: [0] with unexamined_above?: true) -> limited-search fallback!
+    # (a) Angel Fountain + 2 Mountains: P12 proves upper_bound <= 1 with only 0 reachable ->
+    #     truly proven unique squad singleton {0, nil, ctx} without expanding!
     {:ok, sq_st, l_sq} =
       Engine.from_setup(%{
         turn_order: [pid, "seat2"],
@@ -1194,35 +1233,59 @@ defmodule PremeAgents.PaymentBoundsTest do
     sq_enriched = PaymentBounds.enrich_prompt(ch_sq, pid, sq_pr)
 
     assert sq_enriched.payment_bounds.reachable_values == [0]
-    assert sq_enriched.payment_bounds.expanded? == true
-    assert sq_enriched.payment_bounds.probed_max == 16
-    assert sq_enriched.payment_bounds.truncated? == true
-    assert sq_enriched.payment_bounds.unexamined_above? == true
-    assert sq_enriched.payment_bounds.proven_unique? == false
+    assert sq_enriched.payment_bounds.expanded? == false
+    assert sq_enriched.payment_bounds.unexamined_above? == false
+    assert sq_enriched.payment_bounds.proven_unique? == true
+    assert sq_enriched.payment_bounds.unique_value == 0
 
-    {sq_ans, sq_trace, sq_ctx} = DecisionClient.answer_prompt(sq_proj, sq_enriched, [], ctx)
+    {fsq_ans, fsq_trace, fsq_ctx} = DecisionClient.answer_prompt(sq_proj, sq_enriched, [], ctx)
+    assert fsq_ans == 0
+    assert fsq_trace == nil
+    assert fsq_ctx.stats.fallbacks == 0
+    refute_received {:req, _}
+
+    # (b) Incomplete squad singleton (4 Mountains capped at menu_limit: 0, expand_limit: 0 ->
+    #     [0] with unexamined_above?: true) -> limited-search fallback!
+    {:ok, sq_inc_st, l_sq_inc} =
+      Engine.from_setup(%{
+        turn_order: [pid, "seat2"],
+        active_player_id: pid,
+        step: :precombat_main,
+        players: %{
+          pid => %{
+            hand: [%{label: :sq, card_def: squad_creature()}],
+            battlefield: List.duplicate(%{card_def: mountain}, 4)
+          },
+          "seat2" => %{}
+        },
+        seed: 26
+      })
+
+    sq_inc_oid = Projection.omniscient(sq_inc_st).entity_to_object[l_sq_inc.sq]
+
+    {:awaiting_input, ^pid, %{kind: :choose_squad}, ch_sq_inc, _} =
+      Engine.handle_action(sq_inc_st, pid, {:cast_spell, sq_inc_oid, %{using: :normal}})
+
+    sq_inc_proj = Projection.for_player(ch_sq_inc, pid)
+    sq_inc_pr = Projection.describe_prompt(ch_sq_inc, pid)
+
+    sq_inc_enriched =
+      PaymentBounds.enrich_prompt(ch_sq_inc, pid, sq_inc_pr, menu_limit: 0, expand_limit: 0)
+
+    assert sq_inc_enriched.payment_bounds.reachable_values == [0]
+    assert sq_inc_enriched.payment_bounds.probed_max == 0
+    assert sq_inc_enriched.payment_bounds.unexamined_above? == true
+    assert sq_inc_enriched.payment_bounds.proven_unique? == false
+
+    {sq_ans, sq_trace, sq_ctx} =
+      DecisionClient.answer_prompt(sq_inc_proj, sq_inc_enriched, [], ctx)
+
     assert sq_ans == 0
     assert sq_trace != nil
     assert sq_trace.fallback? == true
     assert sq_trace.fallback_reason =~ "limited_search_incomplete_singleton"
     assert sq_trace.question_key == "squad"
     assert sq_ctx.stats.fallbacks == 1
-    refute_received {:req, _}
-
-    # (b) Truly proven unique squad singleton (prompt max: 0) -> forced {0, nil, ctx}!
-    forced_sq_pr = put_in(sq_pr, [:options, :max], 0)
-    forced_sq_enriched = PaymentBounds.enrich_prompt(ch_sq, pid, forced_sq_pr)
-    assert forced_sq_enriched.payment_bounds.reachable_values == [0]
-    assert forced_sq_enriched.payment_bounds.unexamined_above? == false
-    assert forced_sq_enriched.payment_bounds.truncated? == false
-    assert forced_sq_enriched.payment_bounds.proven_unique? == true
-
-    {fsq_ans, fsq_trace, fsq_ctx} =
-      DecisionClient.answer_prompt(sq_proj, forced_sq_enriched, [], ctx)
-
-    assert fsq_ans == 0
-    assert fsq_trace == nil
-    assert fsq_ctx.stats.fallbacks == 0
     refute_received {:req, _}
 
     # (c) Empty squad menu with disproven min 0 on cancellable prompt -> cancels with fallback trace!
