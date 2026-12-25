@@ -1,7 +1,7 @@
 defmodule PremeAgents.PremeCompat do
   @moduledoc """
   Startup compatibility check verifying that the loaded `preme` dependency
-  provides the required P12 engine features (`72b3418` or newer):
+  provides the required P13 engine features (`f2a5459` or newer):
     * P3a E28 private mana activation IDs, composed entry parts, departure rechecks,
       and public face-down combatant IDs in `Preme.Projection.filter_events/4`
     * P9 `Preme.Projection.mana_summary/2` (single-counted floating pool estimate)
@@ -11,9 +11,12 @@ defmodule PremeAgents.PremeCompat do
     * P9 `Preme.Playtest.StateFormatter.describe_legal_action/2` face/method formatting
     * P12 `Preme.LegalActions.choice_bounds/3` (bounded `:choose_x` / `:choose_squad`
       reachability, upper-bound proofs, uniqueness, and impossibility proofs)
+    * P13 projected `{:optional_amount, _}` descriptor, replayable
+      `{:auto_pay_optional_x, x, policy}` execution in `Preme.Playtest.Attempt`,
+      and fail-closed policy/action validation
   """
 
-  @required_preme_commit "72b3418"
+  @required_preme_commit "f2a5459"
 
   @spec check!() :: :ok
   def check! do
@@ -53,7 +56,9 @@ defmodule PremeAgents.PremeCompat do
        projected_repeatable_modes_trivial_answer?()},
       {"Preme.Playtest.StateFormatter.describe_legal_action/2 multi-face and turn_face_up options (P9)",
        describe_legal_action_p9?()},
-      {"Preme.LegalActions.choice_bounds/3 (P12 bounded choice proofs)", choice_bounds_p12?()}
+      {"Preme.LegalActions.choice_bounds/3 (P12 bounded choice proofs)", choice_bounds_p12?()},
+      {"Preme P13 optional_amount descriptor and replayable :auto_pay_optional_x execution",
+       optional_x_p13?()}
     ]
 
     case for({label, false} <- checks, do: label) do
@@ -176,6 +181,70 @@ defmodule PremeAgents.PremeCompat do
       end
     else
       false
+    end
+  rescue
+    _ -> false
+  end
+
+  defp optional_x_p13? do
+    tomb = %Preme.CardDefinition{
+      oracle_id: "compat-p13-tomb",
+      name: "Compat Tomb",
+      layout: "normal",
+      types: [:land],
+      abilities: [
+        %{
+          id: {:line, 1},
+          line: 1,
+          kind: :activated,
+          mana_ability?: true,
+          source_zones: [:battlefield],
+          cost: [:tap],
+          effect: {:seq, [{:add_mana, :C, 2}, {:deal_damage, :controller, 2}]},
+          text: "{T}: Add {C}{C}. Compat Tomb deals 2 damage to you."
+        }
+      ],
+      supported?: true
+    }
+
+    with {:ok, st0, _} <-
+           Preme.Engine.from_setup(%{
+             turn_order: [:a, :b],
+             active_player_id: :a,
+             step: :precombat_main,
+             players: %{a: %{life: 20, battlefield: [%{card_def: tomb}]}, b: %{life: 20}},
+             seed: 1
+           }),
+         {:awaiting_input, :a, %{kind: :pay_optional_cost}, opt_st, _} <-
+           Preme.Effects.VM.run(
+             st0,
+             {:may_pay_cost, :controller, [{:mana, %{X: 1}}],
+              %{
+                if_paid: {:change_life, :gain, :controller, :x},
+                if_not_paid: {:change_life, :lose, :controller, 5}
+              }},
+             %{controller_id: :a, source_object_id: nil}
+           ),
+         %{
+           choice_spec:
+             {:optional_amount,
+              %{
+                attempt_action: :auto_pay_optional_x,
+                zero_distinct_from_decline?: true,
+                attempt_policies: [:auto, :lands_only, :all_sources]
+              }}
+         } <- Preme.Projection.describe_prompt(opt_st, :a),
+         {:error, :invalid_source_policy} <-
+           Preme.PaymentPlanner.feasibility(opt_st, :a, x_value: 2, sources: :bogus),
+         {:error, :insufficient_mana} <-
+           Preme.Playtest.Attempt.run(opt_st, :a, {:auto_pay_optional_x, 2, :auto}, []),
+         {:error, :invalid_optional_x_action} <-
+           Preme.Playtest.Attempt.run(opt_st, :a, {:auto_pay_optional_x}, []),
+         {:ok, paid, _} <-
+           Preme.Playtest.Attempt.run(opt_st, :a, {:auto_pay_optional_x, 2, :all_sources}, []) do
+      paid.pending_prompt == nil and paid.players[:a].life == 20
+    else
+      _ -> false
     end
   rescue
     _ -> false

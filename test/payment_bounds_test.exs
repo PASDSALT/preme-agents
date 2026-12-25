@@ -737,8 +737,8 @@ defmodule PremeAgents.PaymentBoundsTest do
       PaymentBounds.enrich_prompt(tomb_x_opt, pid, Projection.describe_prompt(tomb_x_opt, pid))
 
     txb = tx_enriched.payment_bounds
-    assert txb.auto_reachable_values == [1]
-    assert txb.all_reachable_values == [1, 2, 3]
+    assert txb.auto_reachable_values == [0, 1]
+    assert txb.all_reachable_values == [0, 1, 2, 3]
     assert txb.manual_only_values == [2, 3]
     assert txb.definitely_unpayable? == false
 
@@ -749,17 +749,19 @@ defmodule PremeAgents.PaymentBoundsTest do
 
     assert req_tx.questions["optional_x"]["criteria"] |> Map.values() |> Enum.sort() == [
              "Decline payment",
+             "Pay X = 0",
              "Pay X = 1"
            ]
 
     assert req_tx.questions["optional_x"]["instructions"] =~ "2, 3"
     assert req_tx.questions["optional_x"]["instructions"] =~ ":all_sources"
 
-    # Ancient Tomb ALONE on optional X: auto_payable? is false, manual_only? is true, definitely_unpayable? is false
+    # Ancient Tomb ALONE on optional {X}{C} (fixed {C} component at X=0):
+    # auto_payable? is false, manual_only? is true, definitely_unpayable? is false
     {:awaiting_input, ^pid, %{kind: :pay_optional_cost, options: %{has_x?: true}}, tomb_only_x, _} =
       VM.run(
         tomb_st,
-        {:may_pay_cost, :controller, [{:mana, %{X: 1}}],
+        {:may_pay_cost, :controller, [{:mana, %{X: 1, C: 1}}],
          %{if_paid: {:change_life, :gain, :controller, :x}, if_not_paid: nil}},
         %{controller_id: pid, source_object_id: nil}
       )
@@ -774,7 +776,7 @@ defmodule PremeAgents.PaymentBoundsTest do
     assert to_bounds.auto_payable? == false
     assert to_bounds.all_sources_payable? == true
     assert to_bounds.manual_only? == true
-    assert to_bounds.manual_only_values == [1, 2]
+    assert to_bounds.manual_only_values == [0, 1]
     assert to_bounds.definitely_unpayable? == false
 
     # 3. Optional Well on fixed AND optional-X costs: uncertainty preserved, never silently declined,
@@ -837,6 +839,7 @@ defmodule PremeAgents.PaymentBoundsTest do
 
     assert req_wx.questions["optional_x"]["criteria"] |> Map.values() |> Enum.sort() == [
              "Decline payment",
+             "Pay X = 0",
              "Pay X = 1 (unverified)"
            ]
 

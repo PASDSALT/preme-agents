@@ -6,7 +6,7 @@ defmodule PremeAgents.D3RecordingFieldsTest do
   alias PremeAgents.{DecisionClient, Demo, PremeCompat, Provenance, Replay}
   alias PremeAgents.Decks.Deck
 
-  test "PremeCompat.check/0 passes on required PREME P12 revision" do
+  test "PremeCompat.check/0 passes on required PREME P13 revision" do
     assert :ok = PremeCompat.check()
     assert :ok = PremeCompat.check!()
   end

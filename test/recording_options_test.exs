@@ -298,7 +298,9 @@ defmodule PremeAgents.RecordingOptionsTest do
 
     historical =
       Map.update!(replay, :decision_options, fn opts_by_seat ->
-        Map.new(opts_by_seat, fn {seat, m} -> {seat, Map.delete(m, :anti_vote_split?)} end)
+        Map.new(opts_by_seat, fn {seat, m} ->
+          {seat, m |> Map.delete(:anti_vote_split?) |> Map.delete(:optional_x_sources)}
+        end)
       end)
 
     bytes = Codec.encode_gzip!(historical)
@@ -307,16 +309,19 @@ defmodule PremeAgents.RecordingOptionsTest do
     # Decoding does not mutate the historical map (preserving hash/roundtrip checks)
     assert Map.delete(decoded, :file_size_bytes) == historical
     refute Map.has_key?(decoded.decision_options["seat1"], :anti_vote_split?)
+    refute Map.has_key?(decoded.decision_options["seat1"], :optional_x_sources)
 
-    # Effective seat options and DecisionClient.new_ctx cleanly supply historical default true
+    # Effective seat options and DecisionClient.new_ctx cleanly supply historical defaults
     eff = Replay.seat_decision_options(decoded, "seat1")
     assert eff.anti_vote_split? == true
+    assert eff.optional_x_sources == :auto
     assert eff.combat_math? == true
     assert eff.temperature == 0.0
     assert eff.debias_margin == 0.0
 
     ctx = DecisionClient.new_ctx(Map.to_list(decoded.decision_options["seat1"]))
     assert ctx.anti_vote_split? == true
+    assert ctx.optional_x_sources == :auto
   end
 
   test "every DecisionClient.new_ctx option is accounted for and unrecorded options are flagged" do
