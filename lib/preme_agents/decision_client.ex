@@ -116,6 +116,58 @@ defmodule PremeAgents.DecisionClient do
           fallback_reason: String.t() | nil
         }
 
+  @recorded_option_defaults %{
+    temperature: 0.0,
+    debias_margin: 0.0,
+    combat_math?: true,
+    anti_vote_split?: true
+  }
+
+  @recorded_option_keys [
+    :temperature,
+    :debias_margin,
+    :combat_math?,
+    :anti_vote_split?
+  ]
+
+  @unrecorded_option_keys [
+    :deck_strategy,
+    :opponent_deck_strategy,
+    :seed,
+    :tactical_hints?,
+    :mulligan_summary?,
+    :tactical_snapshot?,
+    :crackback_hint?,
+    :shared_choice_mode,
+    :strategy_guide,
+    :known_opp_hand,
+    :deck_name,
+    :deck_cards,
+    :deck_card_names,
+    :opponent_deck_name,
+    :opponent_deck_cards
+  ]
+
+  @doc """
+  Decision-affecting client options persisted in `replay.decision_options[seat_id]`.
+  """
+  @spec recorded_option_keys() :: [atom()]
+  def recorded_option_keys, do: @recorded_option_keys
+
+  @doc """
+  Default values for `recorded_option_keys/0`, used when replaying or reading
+  historical recordings that predate newer keys such as `:anti_vote_split?`.
+  """
+  @spec recorded_option_defaults() :: map()
+  def recorded_option_defaults, do: @recorded_option_defaults
+
+  @doc """
+  Behavior-changing `DecisionClient.new_ctx/1` options not persisted in
+  `replay.decision_options`, which `Recorder` flags in `replay.unrecorded_options`.
+  """
+  @spec unrecorded_option_keys() :: [atom()]
+  def unrecorded_option_keys, do: @unrecorded_option_keys
+
   @spec new_ctx(keyword()) :: map()
   def new_ctx(opts \\ []) do
     requested_backend = Keyword.get(opts, :backend, :heuristic)

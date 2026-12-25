@@ -247,7 +247,7 @@ defmodule PremeAgents.Recorder do
       {:ok, state, frames, logs, events, _pay_meta} ->
         commit_beat(state, frames, logs, nil, events)
 
-      {:stalled, state, reason} ->
+      {:stalled, state, reason, _rejections} ->
         stop_as_draw(state, reason)
     end
   end
@@ -512,6 +512,17 @@ defmodule PremeAgents.Recorder do
         {attach_execution(trace, attempted, recovery.applied_action, nil, recovery),
          %{state | substitutions: state.substitutions + 1}}
 
+      pay_meta[:stalled?] == true ->
+        recovery = %{
+          path: :terminal_failure,
+          reason: pay_meta[:reason] || :payment_stalled,
+          rejections: rejs ++ (pay_meta[:rejections] || []),
+          applied_action: nil
+        }
+
+        {attach_execution(trace, attempted, nil, nil, recovery),
+         %{state | substitutions: state.substitutions + 1}}
+
       rejs != [] or applied != attempted ->
         path =
           if match?({:respond, _, true}, attempted) and
@@ -519,9 +530,15 @@ defmodule PremeAgents.Recorder do
              do: :optional_cost_fallback,
              else: :prompt_fallback
 
+        reason =
+          case rejs do
+            [%{reason: r} | _] -> r
+            _ -> :previously_cancelled
+          end
+
         recovery = %{
           path: path,
-          reason: hd(rejs).reason,
+          reason: reason,
           rejections: rejs,
           applied_action: applied,
           applied_source: cand_source
@@ -595,23 +612,36 @@ defmodule PremeAgents.Recorder do
           drain_immediate_pay_mana(state, pid, [frame], logs, events, decision_id)
 
         {final_trace, state} =
-          if pay_meta[:cancelled?] == true do
-            recovery = %{
-              path: :pay_mana_cancel,
-              reason: pay_meta[:reason] || :insufficient_mana,
-              rejections: pay_meta[:rejections] || [],
-              applied_action: pay_meta[:applied_action] || :cancel
-            }
+          cond do
+            pay_meta[:cancelled?] == true ->
+              recovery = %{
+                path: :pay_mana_cancel,
+                reason: pay_meta[:reason] || :insufficient_mana,
+                rejections: pay_meta[:rejections] || [],
+                applied_action: pay_meta[:applied_action] || :cancel
+              }
 
-            {attach_execution(
-               tagged_trace,
-               action,
-               recovery.applied_action,
-               confirmed?,
-               recovery
-             ), %{state | substitutions: state.substitutions + 1}}
-          else
-            {attach_execution(tagged_trace, action, action, confirmed?, nil), state}
+              {attach_execution(
+                 tagged_trace,
+                 action,
+                 recovery.applied_action,
+                 confirmed?,
+                 recovery
+               ), %{state | substitutions: state.substitutions + 1}}
+
+            pay_meta[:stalled?] == true ->
+              recovery = %{
+                path: :terminal_failure,
+                reason: pay_meta[:reason] || :payment_stalled,
+                rejections: pay_meta[:rejections] || [],
+                applied_action: nil
+              }
+
+              {attach_execution(tagged_trace, action, nil, confirmed?, recovery),
+               %{state | substitutions: state.substitutions + 1}}
+
+            true ->
+              {attach_execution(tagged_trace, action, action, confirmed?, nil), state}
           end
 
         commit_beat(state, frames, logs, final_trace, events)
@@ -770,9 +800,9 @@ defmodule PremeAgents.Recorder do
           {:ok, next_state, next_frames, next_logs, next_events, pay_meta} ->
             {next_state, next_frames, next_logs, next_events, pay_meta}
 
-          {:stalled, next_state, reason} ->
+          {:stalled, next_state, reason, rejections} ->
             {stop_as_draw(next_state, reason), frames, logs, events,
-             %{stalled?: true, reason: reason}}
+             %{stalled?: true, reason: reason, rejections: rejections}}
         end
 
       _ ->
@@ -821,12 +851,12 @@ defmodule PremeAgents.Recorder do
 
           {:crash, state, reason, _rec} ->
             {:stalled, stop_as_crash(state, "payment_planner_crash: #{inspect(reason)}"),
-             "payment_planner_crash"}
+             "payment_planner_crash", [rej1]}
         end
 
       {:crash, state, reason, _rec} ->
         {:stalled, stop_as_crash(state, "payment_planner_crash: #{inspect(reason)}"),
-         "payment_planner_crash"}
+         "payment_planner_crash", []}
     end
   end
 
@@ -868,7 +898,7 @@ defmodule PremeAgents.Recorder do
         pay_rejections
       )
     else
-      {:stalled, state, "unpayable non-cancellable mana prompt"}
+      {:stalled, state, "unpayable non-cancellable mana prompt", pay_rejections}
     end
   end
 
@@ -905,12 +935,14 @@ defmodule PremeAgents.Recorder do
 
         {:ok, next_state, frames ++ [frame], logs ++ step_logs, events ++ step_events, pay_meta}
 
-      {:error, state, reason, _rec} ->
-        {:stalled, state, "cancel pay_mana failed: #{inspect(reason)}"}
+      {:error, state, reason, rec} ->
+        rej = %{attempt_index: rec.attempt_index, attempted: cancel_action, reason: reason}
+
+        {:stalled, state, "cancel pay_mana failed: #{inspect(reason)}", pay_rejections ++ [rej]}
 
       {:crash, state, reason, _rec} ->
         {:stalled, stop_as_crash(state, "cancel pay_mana crash: #{inspect(reason)}"),
-         "cancel pay_mana crash"}
+         "cancel pay_mana crash", pay_rejections}
     end
   end
 
@@ -1150,23 +1182,9 @@ defmodule PremeAgents.Recorder do
       adaptations: Keyword.get(opts, :adaptations, collect_adaptations(deck1, deck2)),
       decision_options:
         Map.new(state.decision_ctxs, fn {pid, ctx} ->
-          {pid, Map.take(ctx, [:temperature, :debias_margin, :combat_math?])}
+          {pid, Map.take(ctx, DecisionClient.recorded_option_keys())}
         end),
-      unrecorded_options:
-        for(
-          {seat, key} <- [{"seat1", :seat1_client_opts}, {"seat2", :seat2_client_opts}],
-          option <- Keyword.keys(Keyword.get(opts, key, [])),
-          option in [
-            :deck_strategy,
-            :opponent_deck_strategy,
-            :seed,
-            :tactical_hints?,
-            :mulligan_summary?,
-            :tactical_snapshot?,
-            :crackback_hint?
-          ],
-          do: {seat, option}
-        ),
+      unrecorded_options: collect_unrecorded_options(opts),
       recorded_at: DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601(),
       provenance: provenance,
       mode: spec.mode,
@@ -1270,11 +1288,31 @@ defmodule PremeAgents.Recorder do
       opponent_deck_strategy: ModelContext.deck_strategy(opp_spec.deck),
       card_store: store,
       temperature: Keyword.get(opts, :temperature, 0.0),
+      debias_margin: Keyword.get(opts, :debias_margin, 0.0),
+      combat_math?: Keyword.get(opts, :combat_math?, true),
+      anti_vote_split?: Keyword.get(opts, :anti_vote_split?, true),
       pacer_pid: pacer_pid,
       http_fun: Keyword.get(opts, :http_fun)
     ]
 
     DecisionClient.new_ctx(Keyword.merge(base_opts, extra_client_opts))
+  end
+
+  defp collect_unrecorded_options(opts) do
+    unrecorded_keys = DecisionClient.unrecorded_option_keys()
+
+    seat_opts =
+      for {seat, key} <- [{"seat1", :seat1_client_opts}, {"seat2", :seat2_client_opts}],
+          option <- Keyword.keys(Keyword.get(opts, key, [])),
+          option in unrecorded_keys,
+          do: {seat, option}
+
+    recorder_opts =
+      if Keyword.get(opts, :smart_pass?, true) == false,
+        do: [{"recorder", :smart_pass?}],
+        else: []
+
+    seat_opts ++ recorder_opts
   end
 
   defp optional_cost_payable?(state, pid, %{options: %{has_x?: true}}) do

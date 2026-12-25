@@ -64,6 +64,23 @@ defmodule PremeAgents.Replay do
   def schema_version, do: @schema_version
 
   @doc """
+  Returns the effective recorded decision options for `seat_id`, merging
+  `PremeAgents.DecisionClient.recorded_option_defaults/0` underneath stored
+  values so historical replays that predate keys like `:anti_vote_split?`
+  resolve to their historical defaults without mutating decoded replay maps.
+  """
+  @spec seat_decision_options(t(), String.t()) :: map()
+  def seat_decision_options(replay, seat_id) when is_map(replay) and is_binary(seat_id) do
+    stored =
+      case Map.get(replay, :decision_options) do
+        %{^seat_id => opts} when is_map(opts) -> opts
+        _ -> %{}
+      end
+
+    Map.merge(PremeAgents.DecisionClient.recorded_option_defaults(), stored)
+  end
+
+  @doc """
   Marks decisions reversed by a later cancellation with the cancelling attempt index.
   Use the v4 attempts from this same game. Automatic steps can undo earlier beats
   even when the cancellation itself has no decision reference.
