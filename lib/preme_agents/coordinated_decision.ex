@@ -44,7 +44,7 @@ defmodule PremeAgents.CoordinatedDecision do
 
   def plan_attackers(proj, candidates, [only_target], target_desc_fun, opts) do
     by_id = StateFormatter.index_objects(proj)
-    attached = ActionDedup.attachments_by_host(proj)
+    attached = ActionDedup.equivalence_context(proj, combat_individuals?: false)
     groups = group_symmetric_ids(candidates, by_id, attached)
     total_combos = Enum.reduce(groups, 1, fn ids, acc -> acc * (length(ids) + 1) end)
 
@@ -86,7 +86,7 @@ defmodule PremeAgents.CoordinatedDecision do
   def plan_attackers(proj, candidates, valid_targets, target_desc_fun, opts)
       when is_list(valid_targets) and length(valid_targets) >= 2 do
     by_id = StateFormatter.index_objects(proj)
-    attached = ActionDedup.attachments_by_host(proj)
+    attached = ActionDedup.equivalence_context(proj, combat_individuals?: false)
     groups = group_symmetric_ids(candidates, by_id, attached)
     choices_per_creature = length(valid_targets) + 1
 
@@ -332,7 +332,7 @@ defmodule PremeAgents.CoordinatedDecision do
   # Projection-only estimates for callers without a live prompt.
   defp estimate_blockers(proj, candidates, attackers, opts) do
     by_id = StateFormatter.index_objects(proj)
-    attached = ActionDedup.attachments_by_host(proj)
+    attached = ActionDedup.equivalence_context(proj, combat_individuals?: false)
 
     raw_pairs =
       candidates

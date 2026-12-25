@@ -300,25 +300,64 @@ defmodule PremeAgents.ActionDedup do
   end
 
   @doc """
-  Builds a map from battlefield host `object_id` to sorted names of attached
-  permanents (Auras/Equipment), so an enchanted copy is never merged with an
-  unenchanted copy.
-  """
-  @spec attachments_by_host(map()) :: %{optional(integer()) => [String.t()]}
-  def attachments_by_host(proj) do
-    proj
-    |> Map.get(:battlefield, [])
-    |> Enum.reduce(%{}, fn obj, acc ->
-      case Map.get(obj, :attached_to) do
-        host_id when is_integer(host_id) ->
-          name = Map.get(obj, :name) || "Attachment"
-          Map.update(acc, host_id, [name], &[name | &1])
+  Builds a map from battlefield host `object_id` to sorted visible attachment
+  equivalence keys (preserving multiplicity), so two hosts carrying attachments
+  with different counters, tapping, granted abilities, or identities are never
+  merged while exchangeable identical attachments still collapse.
 
-        _ ->
-          acc
+  Ignores incidental `:object_id` and `:attached_to` host IDs only when the
+  attachment is exchangeable (visible identity and not referenced individually
+  on the stack). Hidden identities (`name: nil`) and stack-referenced
+  attachments remain `{:individual, object_id}`.
+  """
+  @spec attachments_by_host(map()) :: %{optional(integer()) => [term()]}
+  def attachments_by_host(proj) when is_map(proj) do
+    bf = Map.get(proj, :battlefield, [])
+    bf_by_id = index_battlefield(bf)
+    stack_ids = MapSet.new(stack_referenced_object_ids(proj))
+    individual_ids = propagate_attached_hosts(stack_ids, proj)
+    build_attachments_by_host(bf, bf_by_id, individual_ids)
+  end
+
+  @doc """
+  Builds the full equivalence context used by action, target, card, and combat
+  deduplication.
+
+  Includes visible attachment state from `attachments_by_host/1`, individual
+  markers for stack-referenced objects (and active combatants when
+  `:combat_individuals?` is `true`, the default), and exchangeable battlefield
+  grantor signatures so reciprocal or equal-attachment Layer 6 grants do not
+  split otherwise identical permanents on incidental grantor IDs.
+  """
+  @spec equivalence_context(map(), keyword()) :: map()
+  def equivalence_context(proj, opts \\ []) when is_map(proj) and is_list(opts) do
+    bf = Map.get(proj, :battlefield, [])
+    bf_by_id = index_battlefield(bf)
+
+    combat_ids =
+      if Keyword.get(opts, :combat_individuals?, true) do
+        combat = proj[:combat] || %{}
+        attackers = combat[:attackers] || []
+        blockers = combat[:blockers] || []
+
+        Enum.flat_map(attackers, fn a ->
+          [a.attacker_id | a[:blocked_by] || a[:blockers] || []]
+        end) ++
+          Enum.map(blockers, & &1.blocker_id)
+      else
+        []
       end
+
+    stack_ids = stack_referenced_object_ids(proj)
+    individual_ids = propagate_attached_hosts(MapSet.new(combat_ids ++ stack_ids), proj)
+    att_by_host = build_attachments_by_host(bf, bf_by_id, individual_ids)
+    grantors = build_grantor_index(bf, bf_by_id, att_by_host, individual_ids)
+
+    att_by_host
+    |> then(fn base ->
+      Enum.reduce(individual_ids, base, &Map.put(&2, {:individual, &1}, true))
     end)
-    |> Map.new(fn {host_id, names} -> {host_id, Enum.sort(names)} end)
+    |> Map.put(:__grantors__, grantors)
   end
 
   @doc """
@@ -329,28 +368,337 @@ defmodule PremeAgents.ActionDedup do
   def object_equivalence_key(nil, oid, _attached_map), do: {:unknown, oid}
 
   def object_equivalence_key(obj, oid, context) when is_map(obj) do
-    # Keep individual combatants and stack-targeted objects addressable.
+    # Keep individual combatants, stack-referenced objects, and hidden identities addressable.
     if Map.has_key?(context, {:individual, oid}) or is_nil(obj[:name]) do
       {:individual, oid}
     else
-      {Map.drop(obj, [:object_id]), Map.get(context, oid, [])}
+      {normalize_visible_object(obj, oid, :object, context), Map.get(context, oid, [])}
     end
   end
 
-  defp equivalence_context(proj) do
-    combat = proj[:combat] || %{}
-    attackers = combat[:attackers] || []
-    blockers = combat[:blockers] || []
-
-    combat_ids =
-      Enum.flat_map(attackers, fn a -> [a.attacker_id | a[:blocked_by] || a[:blockers] || []] end) ++
-        Enum.map(blockers, & &1.blocker_id)
-
-    stack_ids = stack_referenced_object_ids(proj)
-    individual_ids = propagate_attached_hosts(MapSet.new(combat_ids ++ stack_ids), proj)
-
-    Enum.reduce(individual_ids, attachments_by_host(proj), &Map.put(&2, {:individual, &1}, true))
+  defp index_battlefield(bf) when is_list(bf) do
+    Enum.reduce(bf, %{}, fn
+      %{object_id: oid} = obj, acc when is_integer(oid) -> Map.put(acc, oid, obj)
+      _, acc -> acc
+    end)
   end
+
+  defp index_battlefield(_), do: %{}
+
+  defp build_attachments_by_host(bf, bf_by_id, individual_ids) when is_list(bf) do
+    base_sigs = build_base_signatures(bf, individual_ids)
+
+    children_by_host =
+      Enum.reduce(bf, %{}, fn
+        %{object_id: oid, attached_to: host_id}, acc
+        when is_integer(oid) and is_integer(host_id) ->
+          Map.update(acc, host_id, [oid], &[oid | &1])
+
+        _, acc ->
+          acc
+      end)
+
+    Map.new(children_by_host, fn {host_id, att_oids} ->
+      keys =
+        att_oids
+        |> Enum.map(
+          &attachment_equivalence_key(
+            &1,
+            bf_by_id,
+            children_by_host,
+            individual_ids,
+            base_sigs,
+            MapSet.new([host_id])
+          )
+        )
+        |> Enum.sort()
+
+      {host_id, keys}
+    end)
+  end
+
+  defp build_attachments_by_host(_, _, _), do: %{}
+
+  defp build_base_signatures(bf, individual_ids) do
+    Enum.reduce(bf, %{}, fn
+      %{object_id: oid} = obj, acc when is_integer(oid) ->
+        sig =
+          if MapSet.member?(individual_ids, oid) or is_nil(obj[:name]) do
+            {:individual, oid}
+          else
+            obj
+            |> Map.drop([:object_id, :attached_to])
+            |> sort_canonical_object_lists()
+            |> Map.update(:abilities, [], fn abs ->
+              if is_list(abs) do
+                abs
+                |> Enum.map(fn
+                  ab when is_map(ab) -> Map.delete(ab, :id)
+                  other -> other
+                end)
+                |> Enum.sort()
+              else
+                abs
+              end
+            end)
+          end
+
+        Map.put(acc, oid, sig)
+
+      _, acc ->
+        acc
+    end)
+  end
+
+  defp attachment_equivalence_key(
+         oid,
+         bf_by_id,
+         children_by_host,
+         individual_ids,
+         base_sigs,
+         visited
+       ) do
+    case Map.get(bf_by_id, oid) do
+      nil ->
+        {:individual, oid}
+
+      obj ->
+        if MapSet.member?(individual_ids, oid) or is_nil(obj[:name]) or
+             MapSet.member?(visited, oid) do
+          {:individual, oid}
+        else
+          next_visited = MapSet.put(visited, oid)
+
+          nested =
+            children_by_host
+            |> Map.get(oid, [])
+            |> Enum.map(
+              &attachment_equivalence_key(
+                &1,
+                bf_by_id,
+                children_by_host,
+                individual_ids,
+                base_sigs,
+                next_visited
+              )
+            )
+            |> Enum.sort()
+
+          {intrinsic_object_key(obj, oid, :attachment, individual_ids, base_sigs), nested}
+        end
+    end
+  end
+
+  defp build_grantor_index(bf, bf_by_id, att_by_host, individual_ids) when is_list(bf) do
+    base_sigs = build_base_signatures(bf, individual_ids)
+
+    children_by_host =
+      Enum.reduce(bf, %{}, fn
+        %{object_id: oid, attached_to: host_id}, acc
+        when is_integer(oid) and is_integer(host_id) ->
+          Map.update(acc, host_id, [oid], &[oid | &1])
+
+        _, acc ->
+          acc
+      end)
+
+    Enum.reduce(bf, %{}, fn
+      %{object_id: oid} = obj, acc when is_integer(oid) ->
+        entry =
+          if MapSet.member?(individual_ids, oid) or is_nil(obj[:name]) do
+            {:individual, oid}
+          else
+            case Map.get(obj, :attached_to) do
+              host_id when is_integer(host_id) ->
+                att_key =
+                  attachment_equivalence_key(
+                    oid,
+                    bf_by_id,
+                    children_by_host,
+                    individual_ids,
+                    base_sigs,
+                    MapSet.new([host_id])
+                  )
+
+                {:attached, host_id, att_key}
+
+              _ ->
+                {:peer,
+                 {intrinsic_object_key(obj, oid, :peer, individual_ids, base_sigs),
+                  Map.get(att_by_host, oid, [])}}
+            end
+          end
+
+        Map.put(acc, oid, entry)
+
+      _, acc ->
+        acc
+    end)
+  end
+
+  defp build_grantor_index(_, _, _, _), do: %{}
+
+  defp intrinsic_object_key(obj, oid, mode, individual_ids, base_sigs) do
+    obj
+    |> drop_incidental_object_fields(mode)
+    |> sort_canonical_object_lists()
+    |> Map.update(:abilities, [], fn abs ->
+      if is_list(abs) do
+        abs
+        |> Enum.map(&normalize_intrinsic_ability(&1, oid, obj, mode, individual_ids, base_sigs))
+        |> Enum.sort()
+      else
+        abs
+      end
+    end)
+  end
+
+  defp normalize_visible_object(obj, oid, mode, context) do
+    grantors = Map.get(context, :__grantors__)
+
+    obj
+    |> drop_incidental_object_fields(mode)
+    |> sort_canonical_object_lists()
+    |> Map.update(:abilities, [], fn abs ->
+      if is_list(abs) do
+        abs
+        |> Enum.map(&normalize_context_ability(&1, oid, obj, mode, grantors))
+        |> Enum.sort()
+      else
+        abs
+      end
+    end)
+  end
+
+  defp drop_incidental_object_fields(obj, :attachment),
+    do: Map.drop(obj, [:object_id, :attached_to])
+
+  defp drop_incidental_object_fields(obj, :peer),
+    do: Map.drop(obj, [:object_id, :attached_to])
+
+  defp drop_incidental_object_fields(obj, :object),
+    do: Map.drop(obj, [:object_id])
+
+  @canonical_list_fields [
+    :keywords,
+    :keyword_spec,
+    :repeatable_mana_colors,
+    :types,
+    :supertypes,
+    :subtypes,
+    :colors
+  ]
+
+  defp sort_canonical_object_lists(obj) do
+    Enum.reduce(@canonical_list_fields, obj, fn field, acc ->
+      case Map.get(acc, field) do
+        list when is_list(list) -> Map.put(acc, field, Enum.sort(list))
+        _ -> acc
+      end
+    end)
+  end
+
+  defp normalize_intrinsic_ability(ab, oid, obj, mode, individual_ids, base_sigs)
+       when is_map(ab) do
+    case Map.fetch(ab, :id) do
+      {:ok, id} ->
+        %{ab | id: normalize_intrinsic_ability_id(id, oid, obj, mode, individual_ids, base_sigs)}
+
+      :error ->
+        ab
+    end
+  end
+
+  defp normalize_intrinsic_ability(ab, _oid, _obj, _mode, _individual_ids, _base_sigs), do: ab
+
+  defp normalize_intrinsic_ability_id({tag, eff_key, idx}, oid, obj, mode, ind, base_sigs)
+       when tag in [:granted_keyword, :granted_ability, :granted_keyword_trigger] do
+    {tag, normalize_intrinsic_effect_key(eff_key, oid, obj, mode, ind, base_sigs), idx}
+  end
+
+  defp normalize_intrinsic_ability_id({tag, inner, idx}, oid, obj, mode, ind, base_sigs)
+       when tag in [:granted_ability_keyword_trigger, :keyword_entry] do
+    {tag, normalize_intrinsic_ability_id(inner, oid, obj, mode, ind, base_sigs), idx}
+  end
+
+  defp normalize_intrinsic_ability_id(id, _oid, _obj, _mode, _ind, _base_sigs), do: id
+
+  defp normalize_intrinsic_effect_key({:kw_counter, oid, ckind}, oid, _obj, _mode, _ind, _sigs),
+    do: {:kw_counter, :self, ckind}
+
+  defp normalize_intrinsic_effect_key({:static, src_oid, ab_id}, oid, obj, mode, ind, base_sigs)
+       when is_integer(src_oid) do
+    cond do
+      src_oid == oid ->
+        {:static, :self, ab_id}
+
+      MapSet.member?(ind, src_oid) ->
+        {:static, {:individual, src_oid}, ab_id}
+
+      mode == :attachment and src_oid == Map.get(obj, :attached_to) ->
+        {:static, :host, ab_id}
+
+      true ->
+        case Map.get(base_sigs, src_oid) do
+          nil -> {:static, {:individual, src_oid}, ab_id}
+          sig -> {:static, {:grantor, sig}, ab_id}
+        end
+    end
+  end
+
+  defp normalize_intrinsic_effect_key(key, _oid, _obj, _mode, _ind, _sigs), do: key
+
+  defp normalize_context_ability(ab, oid, obj, mode, grantors) when is_map(ab) do
+    case Map.fetch(ab, :id) do
+      {:ok, id} ->
+        %{ab | id: normalize_context_ability_id(id, oid, obj, mode, grantors)}
+
+      :error ->
+        ab
+    end
+  end
+
+  defp normalize_context_ability(ab, _oid, _obj, _mode, _grantors), do: ab
+
+  defp normalize_context_ability_id({tag, eff_key, idx}, oid, obj, mode, grantors)
+       when tag in [:granted_keyword, :granted_ability, :granted_keyword_trigger] do
+    {tag, normalize_context_effect_key(eff_key, oid, obj, mode, grantors), idx}
+  end
+
+  defp normalize_context_ability_id({tag, inner, idx}, oid, obj, mode, grantors)
+       when tag in [:granted_ability_keyword_trigger, :keyword_entry] do
+    {tag, normalize_context_ability_id(inner, oid, obj, mode, grantors), idx}
+  end
+
+  defp normalize_context_ability_id(id, _oid, _obj, _mode, _grantors), do: id
+
+  defp normalize_context_effect_key({:kw_counter, oid, ckind}, oid, _obj, _mode, _grantors),
+    do: {:kw_counter, :self, ckind}
+
+  defp normalize_context_effect_key({:static, src_oid, ab_id}, oid, _obj, _mode, grantors)
+       when is_integer(src_oid) and is_map(grantors) do
+    cond do
+      src_oid == oid ->
+        {:static, :self, ab_id}
+
+      true ->
+        case Map.get(grantors, src_oid) do
+          {:attached, ^oid, att_key} ->
+            {:static, {:attached, att_key}, ab_id}
+
+          {:attached, _other_host, att_key} ->
+            {:static, {:other_attached, att_key}, ab_id}
+
+          {:peer, peer_sig} ->
+            {:static, {:peer, peer_sig}, ab_id}
+
+          _ ->
+            {:static, {:individual, src_oid}, ab_id}
+        end
+    end
+  end
+
+  defp normalize_context_effect_key(key, _oid, _obj, _mode, _grantors), do: key
 
   defp propagate_attached_hosts(id_set, proj) do
     bf = Map.get(proj, :battlefield, [])
@@ -429,7 +777,17 @@ defmodule PremeAgents.ActionDedup do
     do: {kind, object_equivalence_key(by_id[oid], oid, att), opts}
 
   defp legal_action_key({:activate_ability, oid, ab_id}, by_id, att) do
-    {:activate_ability, object_equivalence_key(Map.get(by_id, oid), oid, att), ab_id}
+    obj = Map.get(by_id, oid)
+    obj_key = object_equivalence_key(obj, oid, att)
+
+    norm_ab_id =
+      if match?({:individual, _}, obj_key) or is_nil(obj) do
+        ab_id
+      else
+        normalize_context_ability_id(ab_id, oid, obj, :object, Map.get(att, :__grantors__))
+      end
+
+    {:activate_ability, obj_key, norm_ab_id}
   end
 
   defp legal_action_key({:special_action, oid, kind, opts}, by_id, att) do
