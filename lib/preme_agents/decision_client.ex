@@ -703,9 +703,34 @@ defmodule PremeAgents.DecisionClient do
         {false, nil, ctx}
 
       bounds.auto_reachable_values == [] and bounds.auto_unknown_values == [] ->
-        # Automatic :auto_pay_x cannot execute any X >= 1 under :auto policy
-        # (even if manual_only_values / all_unknown_values remain feasible manually).
-        {false, nil, ctx}
+        # Automatic :auto_pay_x cannot execute any X >= 1 under :auto policy,
+        # while manual_only_values / all_unknown_values / unexamined values
+        # remain unresolved — record a distinct limited-search fallback rather
+        # than silently claiming decline was proven unique.
+        question = Map.get(prompt, :message) || "Pay X?"
+
+        reason =
+          cond do
+            bounds.manual_only_values != [] ->
+              "limited_search_auto_policy_unavailable: no X >= 1 verified under :auto; manual/:all_sources values #{inspect(bounds.manual_only_values)} remain"
+
+            bounds.all_has_unknown? ->
+              "limited_search_auto_policy_unavailable: no X >= 1 verified under :auto; unresolved :all_sources values remain (#{Enum.map_join(bounds.unknown_reasons, ", ", &inspect/1)})"
+
+            true ->
+              "limited_search_incomplete_window: probed 1..#{bounds.probed_max} found no executable :auto X value; unexamined values remain above #{bounds.probed_max}"
+          end
+
+        limited_search_fallback_trace(
+          proj,
+          :pay_optional_cost,
+          "optional_x",
+          question,
+          false,
+          "Decline payment (limited search / :auto policy)",
+          reason,
+          ctx
+        )
 
       true ->
         unknown_offered =
@@ -1286,13 +1311,27 @@ defmodule PremeAgents.DecisionClient do
          Enum.map(unknown_offered, &{&1, :unknown}))
       |> Enum.sort_by(&elem(&1, 0))
 
+    question = Map.get(prompt, :message) || "Choose value for X"
+
+    proven_unique? =
+      Map.get(bounds, :proven?, false) and
+        not bounds.has_unknown? and
+        not bounds.truncated? and
+        not bounds.unexamined_above?
+
     cond do
       offered == [] ->
-        {min_x, nil, ctx}
-
-      length(offered) == 1 and not bounds.has_unknown? and not bounds.truncated? ->
-        [{only_x, :reachable}] = offered
-        {only_x, nil, ctx}
+        handle_empty_numeric_menu(
+          proj,
+          prompt,
+          bounds,
+          :choose_x,
+          "x_val",
+          question,
+          min_x,
+          ctx,
+          fallback
+        )
 
       true ->
         items =
@@ -1300,6 +1339,15 @@ defmodule PremeAgents.DecisionClient do
             {x, :reachable} -> {x, "X = #{x}", "X = #{x}"}
             {x, :unknown} -> {x, "X = #{x} (unverified)", "X = #{x} (unverified)"}
           end)
+
+        incomplete_reason =
+          case offered do
+            [{only_x, status}] when not proven_unique? ->
+              incomplete_singleton_reason("X", bounds, only_x, status)
+
+            _ ->
+              nil
+          end
 
         x_counter_hint =
           if Map.get(ctx, :tactical_hints?, true) and bounds.exact_max? and
@@ -1312,7 +1360,8 @@ defmodule PremeAgents.DecisionClient do
           input: input,
           qkey: "x_val",
           kind: :choose_x,
-          question: Map.get(prompt, :message) || "Choose value for X",
+          question: question,
+          incomplete_search_reason: incomplete_reason,
           instructions:
             choose_x_bounds_instructions(bounds, unknown_offered, avail) <> x_counter_hint
         }
@@ -1379,13 +1428,27 @@ defmodule PremeAgents.DecisionClient do
          Enum.map(unknown_offered, &{&1, :unknown}))
       |> Enum.sort_by(&elem(&1, 0))
 
+    question = Map.get(prompt, :message) || "Choose squad count"
+
+    proven_unique? =
+      Map.get(bounds, :proven?, false) and
+        not bounds.has_unknown? and
+        not bounds.truncated? and
+        not bounds.unexamined_above?
+
     cond do
       offered == [] ->
-        {min_s, nil, ctx}
-
-      length(offered) == 1 and not bounds.has_unknown? and not bounds.truncated? ->
-        [{only_s, :reachable}] = offered
-        {only_s, nil, ctx}
+        handle_empty_numeric_menu(
+          proj,
+          prompt,
+          bounds,
+          :choose_squad,
+          "squad",
+          question,
+          min_s,
+          ctx,
+          fallback
+        )
 
       true ->
         items =
@@ -1399,12 +1462,22 @@ defmodule PremeAgents.DecisionClient do
               {n, lbl, lbl}
           end)
 
+        incomplete_reason =
+          case offered do
+            [{only_s, status}] when not proven_unique? ->
+              incomplete_singleton_reason("Squad", bounds, only_s, status)
+
+            _ ->
+              nil
+          end
+
         qspec = %{
           proj: proj,
           input: input,
           qkey: "squad",
           kind: :choose_squad,
-          question: Map.get(prompt, :message) || "Choose squad count",
+          question: question,
+          incomplete_search_reason: incomplete_reason,
           instructions: choose_squad_bounds_instructions(bounds, unknown_offered, opts)
         }
 
@@ -1720,6 +1793,119 @@ defmodule PremeAgents.DecisionClient do
       end
 
     "Choose how much X to pay or decline payment. #{proven_part}#{unknown_part}#{manual_part}#{cap_part}"
+  end
+
+  defp handle_empty_numeric_menu(
+         proj,
+         prompt,
+         bounds,
+         kind,
+         qkey,
+         question,
+         min_val,
+         ctx,
+         fallback
+       ) do
+    tag = if kind == :choose_squad, do: "Squad", else: "X"
+    verdicts = Map.get(bounds, :verdicts, %{})
+    min_disproven? = Map.get(verdicts, min_val) == :unreachable
+    unexamined? = Map.get(bounds, :unexamined_above?, false)
+    probed_max = Map.get(bounds, :probed_max, min_val)
+
+    min_note =
+      if min_disproven?,
+        do: " (min #{min_val} ruled out by engine)",
+        else: ""
+
+    above_note =
+      if unexamined?,
+        do: "; unexamined values remain above #{probed_max}",
+        else: ""
+
+    cond do
+      Map.get(prompt, :cancellable?, false) == true ->
+        reason =
+          "limited_search_empty_menu_cancel: probed #{min_val}..#{probed_max} found no reachable #{tag} values#{min_note}#{above_note}; cancelling"
+
+        limited_search_fallback_trace(
+          proj,
+          kind,
+          qkey,
+          question,
+          :cancel,
+          "Cancel (no reachable #{tag} in #{min_val}..#{probed_max})",
+          reason,
+          ctx
+        )
+
+      true ->
+        {heur_ans, _} = fallback.(ctx)
+        heur_disproven? = Map.get(verdicts, heur_ans) == :unreachable
+
+        chosen =
+          cond do
+            is_integer(heur_ans) and not heur_disproven? ->
+              heur_ans
+
+            unexamined? ->
+              probed_max + 1
+
+            true ->
+              heur_ans
+          end
+
+        label =
+          if kind == :choose_squad,
+            do: format_squad_label(chosen, true),
+            else: "X = #{chosen} (unverified)"
+
+        reason =
+          "limited_search_empty_menu_fallback: probed #{min_val}..#{probed_max} found no reachable #{tag} values#{min_note}#{above_note}; non-cancellable fallback #{label}"
+
+        limited_search_fallback_trace(proj, kind, qkey, question, chosen, label, reason, ctx)
+    end
+  end
+
+  defp incomplete_singleton_reason(tag, bounds, only_val, status) do
+    details =
+      []
+      |> then(fn acc ->
+        if bounds.unexamined_above?,
+          do: ["unexamined values remain above #{bounds.probed_max}" | acc],
+          else: acc
+      end)
+      |> then(fn acc ->
+        if bounds.has_unknown?,
+          do: [
+            "unresolved verdicts (#{Enum.map_join(bounds.unknown_reasons, ", ", &inspect/1)})"
+            | acc
+          ],
+          else: acc
+      end)
+      |> then(fn acc ->
+        if status == :unknown, do: ["selected option itself is unverified" | acc], else: acc
+      end)
+      |> Enum.reverse()
+      |> Enum.join("; ")
+
+    "limited_search_incomplete_singleton: probed #{bounds.min}..#{bounds.probed_max} found only #{tag} = #{only_val} (#{details})"
+  end
+
+  defp limited_search_fallback_trace(proj, kind, qkey, question, ans, label, reason, ctx) do
+    ctx2 = bump_fallback(ctx)
+    headline = label || format_prompt_answer_headline(kind, ans, proj)
+
+    trace =
+      base_trace(proj, ctx2, kind, headline, question, :heuristic, %{
+        latency_ms: 0,
+        input_tokens: 0
+      })
+      |> Map.put(:question_key, qkey)
+      |> Map.put(:options, [%{label: headline, prob: nil, score: nil, chosen?: true}])
+      |> Map.put(:fallback?, true)
+      |> Map.put(:fallback_reason, reason)
+
+    {ans, trace, ctx2}
   end
 
   defp optional_cost_bounds_note(%{has_unknown?: true, unknown_reasons: reasons}) do
@@ -6040,6 +6226,25 @@ defmodule PremeAgents.DecisionClient do
          build_fallback_trace(proj, ctx2, kind, question, inspect(reason), err_meta)
          |> Map.put(:question_key, qkey), ctx2}
     end
+  end
+
+  defp ask_choice(
+         %{incomplete_search_reason: reason} = qspec,
+         [{only, _api, pretty}],
+         ctx,
+         _fallback
+       )
+       when is_binary(reason) do
+    limited_search_fallback_trace(
+      qspec.proj,
+      qspec.kind,
+      qspec.qkey,
+      qspec.question,
+      only,
+      pretty,
+      reason,
+      ctx
+    )
   end
 
   defp ask_choice(_qspec, [{only, _, _}], ctx, _fallback), do: {only, nil, ctx}

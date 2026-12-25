@@ -26,13 +26,21 @@ defmodule PremeAgents.PaymentBounds do
   alias Preme.Prompt.PaymentSpec
 
   @default_x_menu_limit 12
+  @default_x_expand_limit 24
   @default_squad_menu_limit 8
+  @default_squad_expand_limit 16
 
   @spec default_x_menu_limit() :: pos_integer()
   def default_x_menu_limit, do: @default_x_menu_limit
 
+  @spec default_x_expand_limit() :: pos_integer()
+  def default_x_expand_limit, do: @default_x_expand_limit
+
   @spec default_squad_menu_limit() :: pos_integer()
   def default_squad_menu_limit, do: @default_squad_menu_limit
+
+  @spec default_squad_expand_limit() :: pos_integer()
+  def default_squad_expand_limit, do: @default_squad_expand_limit
 
   @doc """
   Attaches `:payment_bounds` to supported payment/numeric choice prompts
@@ -85,13 +93,22 @@ defmodule PremeAgents.PaymentBounds do
   """
   @spec choose_x_bounds(GameState.t(), term(), map(), keyword()) :: map()
   def choose_x_bounds(%GameState{} = engine_state, pid, prompt, opts \\ []) do
-    probe_integer_prompt(:choose_x, engine_state, pid, prompt, @default_x_menu_limit, opts)
+    probe_integer_prompt(
+      :choose_x,
+      engine_state,
+      pid,
+      prompt,
+      @default_x_menu_limit,
+      @default_x_expand_limit,
+      opts
+    )
   end
 
   @doc """
   Computes three-valued reachability bounds for a pending `:choose_squad`
-  prompt across `min..min(prompt_max, min + menu_limit)` using
-  `Preme.LegalActions.reachability/3`.
+  prompt across `min..min(prompt_max, min + menu_limit)` (expanding up to
+  `expand_limit` when the initial window leaves fewer than two candidate values
+  and unexamined values remain) using `Preme.LegalActions.reachability/3`.
   """
   @spec choose_squad_bounds(GameState.t(), term(), map(), keyword()) :: map()
   def choose_squad_bounds(%GameState{} = engine_state, pid, prompt, opts \\ []) do
@@ -101,6 +118,7 @@ defmodule PremeAgents.PaymentBounds do
       pid,
       prompt,
       @default_squad_menu_limit,
+      @default_squad_expand_limit,
       opts
     )
   end
@@ -275,22 +293,45 @@ defmodule PremeAgents.PaymentBounds do
 
   # --- Internal Helpers ---
 
-  defp probe_integer_prompt(kind, engine_state, pid, prompt, default_limit, opts) do
+  defp probe_integer_prompt(
+         kind,
+         engine_state,
+         pid,
+         prompt,
+         default_limit,
+         default_expand,
+         opts
+       ) do
     prompt_opts = Map.get(prompt, :options) || %{}
     min_val = Map.get(prompt_opts, :min, 0) || 0
     prompt_max = Map.get(prompt_opts, :max)
     menu_limit = Keyword.get(opts, :menu_limit, default_limit)
+    expand_limit = Keyword.get(opts, :expand_limit, max(menu_limit, default_expand))
     engine_opts = engine_opts(opts)
 
-    window_hi =
-      case prompt_max do
-        m when is_integer(m) -> max(min_val, min(m, min_val + menu_limit))
-        _ -> min_val + menu_limit
+    initial_hi = clamp_window_hi(min_val, menu_limit, prompt_max)
+    expand_hi = clamp_window_hi(min_val, expand_limit, prompt_max)
+
+    initial_probed =
+      for n <- min_val..initial_hi do
+        {n, probe_step(engine_state, pid, prompt.id, n, engine_opts)}
       end
 
-    probed =
-      for n <- min_val..window_hi do
-        {n, probe_step(engine_state, pid, prompt.id, n, engine_opts)}
+    initial_candidates = Enum.count(initial_probed, fn {_n, v} -> v != :unreachable end)
+
+    {_init_truncated?, init_unexamined?} =
+      assess_upper_bound(kind, engine_state, pid, prompt, prompt_max, initial_hi)
+
+    {probed, probed_max, expanded?} =
+      if initial_candidates < 2 and init_unexamined? and expand_hi > initial_hi do
+        extra =
+          for n <- (initial_hi + 1)..expand_hi do
+            {n, probe_step(engine_state, pid, prompt.id, n, engine_opts)}
+          end
+
+        {initial_probed ++ extra, expand_hi, true}
+      else
+        {initial_probed, initial_hi, false}
       end
 
     verdicts = Map.new(probed)
@@ -309,26 +350,21 @@ defmodule PremeAgents.PaymentBounds do
       |> Enum.sort()
 
     {truncated?, unexamined_above?} =
-      assess_upper_bound(
-        kind,
-        engine_state,
-        pid,
-        prompt,
-        prompt_max,
-        window_hi,
-        engine_opts
-      )
+      assess_upper_bound(kind, engine_state, pid, prompt, prompt_max, probed_max)
 
     has_unknown? = unknown != []
     proven? = not has_unknown? and not unexamined_above?
     exact_max? = proven? and reachable != []
+    proven_unique? = proven? and length(reachable) == 1
 
     %{
       kind: kind,
       min: min_val,
       prompt_max: prompt_max,
       menu_limit: menu_limit,
-      probed_max: window_hi,
+      expand_limit: expand_limit,
+      expanded?: expanded?,
+      probed_max: probed_max,
       verdicts: verdicts,
       reachable_values: reachable,
       unknown_values: unknown,
@@ -339,20 +375,23 @@ defmodule PremeAgents.PaymentBounds do
       truncated?: truncated?,
       unexamined_above?: unexamined_above?,
       proven?: proven?,
+      proven_unique?: proven_unique?,
       exact_max?: exact_max?,
       definitely_unpayable?: reachable == [] and unknown == [] and not unexamined_above?
     }
   end
 
-  defp assess_upper_bound(
-         kind,
-         engine_state,
-         pid,
-         prompt,
-         prompt_max,
-         window_hi,
-         engine_opts
-       ) do
+  defp clamp_window_hi(min_val, limit, prompt_max) do
+    case prompt_max do
+      m when is_integer(m) -> max(min_val, min(m, min_val + limit))
+      _ -> max(min_val, min_val + limit)
+    end
+  end
+
+  # Never infer `truncated?: false` from probing a single value above `window_hi`:
+  # non-monotonic predicates (such as exact mana-value targeting) can have gaps
+  # where `window_hi + 1` is `:unreachable` while a higher value is `:reachable`.
+  defp assess_upper_bound(kind, engine_state, pid, prompt, prompt_max, window_hi) do
     cond do
       is_integer(prompt_max) and window_hi >= prompt_max ->
         {false, false}
@@ -369,13 +408,11 @@ defmodule PremeAgents.PaymentBounds do
             {true, true}
 
           :unknown ->
-            above = probe_step(engine_state, pid, prompt.id, window_hi + 1, engine_opts)
-            {above != :unreachable, true}
+            {true, true}
         end
 
       true ->
-        above = probe_step(engine_state, pid, prompt.id, window_hi + 1, engine_opts)
-        {above != :unreachable, true}
+        {true, true}
     end
   end
 
@@ -477,8 +514,7 @@ defmodule PremeAgents.PaymentBounds do
               {false, false, unknown == []}
 
             _ ->
-              above = safe_feasibility(engine_state, pid, x_value: window_hi + 1, sources: policy)
-              {not match?({:error, _}, above), true, false}
+              {true, true, false}
           end
       end
 

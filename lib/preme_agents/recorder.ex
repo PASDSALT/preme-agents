@@ -456,7 +456,12 @@ defmodule PremeAgents.Recorder do
     source = if rejections_rev == [] and cand_source == :model, do: :policy, else: :fallback
 
     case run_session_action(state, pid, action, source: source, decision_ref: decision_id) do
-      {:ok, state, frame, logs, events, _rec} ->
+      {:ok, state, frame, logs, events, rec} ->
+        state =
+          if match?({:cancelled, _}, rec.outcome) or ans == :cancel,
+            do: remember_cancelled(state, state.last_decision_action),
+            else: state
+
         {state, frames, logs, events, pay_meta} =
           drain_immediate_pay_mana(state, pid, [frame], logs, events, decision_id)
 

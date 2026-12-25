@@ -3,6 +3,7 @@ defmodule PremeAgents.PaymentBoundsTest do
 
   alias Preme.{
     CardDefinition,
+    CardStore,
     Engine,
     GameState,
     ManaCost,
@@ -12,8 +13,10 @@ defmodule PremeAgents.PaymentBoundsTest do
     TargetSpec
   }
 
+  alias Preme.Deck.Pool
   alias Preme.Effects.VM
   alias PremeAgents.{DecisionClient, PaymentBounds}
+  alias PremeAgents.Decks.Deck
 
   defp card(name, opts) do
     mana_cost = Keyword.get(opts, :mana_cost)
@@ -900,5 +903,561 @@ defmodule PremeAgents.PaymentBoundsTest do
 
     assert lb_bad.payable? == false
     assert lb_bad.definitely_unpayable? == true
+
+    # 6. Ancient Tomb alone on has_x?: true optional cost records distinct limited-search fallback
+    to_enriched =
+      PaymentBounds.enrich_prompt(tomb_only_x, pid, Projection.describe_prompt(tomb_only_x, pid))
+
+    {to_ans, to_trace, to_ctx} =
+      DecisionClient.answer_prompt(
+        Projection.for_player(tomb_only_x, pid),
+        to_enriched,
+        [],
+        ctx
+      )
+
+    assert to_ans == false
+    assert to_trace.fallback? == true
+    assert to_trace.fallback_reason =~ "limited_search_auto_policy_unavailable"
+    assert to_trace.question_key == "optional_x"
+    assert to_ctx.stats.fallbacks == 1
+  end
+
+  test "2/14 and 14-only non-monotonic targets expand within explicit bound, never silently force incomplete singletons or disproven minimums" do
+    pid = "seat1"
+    mv2 = card("Two Drop", types: [:creature], mana_cost: %{generic: 2}, power: 2, toughness: 2)
+
+    mv14 =
+      card("Fourteen Drop", types: [:creature], mana_cost: %{generic: 14}, power: 6, toughness: 6)
+
+    mv30 =
+      card("Thirty Drop", types: [:creature], mana_cost: %{generic: 30}, power: 8, toughness: 8)
+
+    mountain = basic_land("Mountain", "Mountain")
+
+    # --- 1. 2/14 targets with 14 floating {R} + 4 Mountains ---
+    {:ok, st_2_14, l_2_14} =
+      Engine.from_setup(%{
+        turn_order: [pid, "seat2"],
+        active_player_id: pid,
+        step: :precombat_main,
+        players: %{
+          pid => %{
+            hand: [%{label: :spell, card_def: exact_mv_blast()}],
+            battlefield: List.duplicate(%{card_def: mountain}, 4)
+          },
+          "seat2" => %{battlefield: [%{card_def: mv2}, %{card_def: mv14}]}
+        },
+        seed: 21
+      })
+
+    st_2_14 = update_in(st_2_14.players[pid].mana_pool, &ManaPool.add(&1, :R, 14))
+    oid_2_14 = Projection.omniscient(st_2_14).entity_to_object[l_2_14.spell]
+
+    {:awaiting_input, ^pid, %{kind: :choose_x}, ch_2_14, _} =
+      Engine.handle_action(st_2_14, pid, {:cast_spell, oid_2_14, %{using: :normal}})
+
+    proj_2_14 = Projection.for_player(ch_2_14, pid)
+    raw_pr_2_14 = Projection.describe_prompt(ch_2_14, pid)
+
+    # Default bounds expand 0..12 -> 0..24, finding both 2 and 14, and consult scorer
+    enriched_2_14 = PaymentBounds.enrich_prompt(ch_2_14, pid, raw_pr_2_14)
+    b_2_14 = enriched_2_14.payment_bounds
+    assert b_2_14.reachable_values == [2, 14]
+    assert b_2_14.expanded? == true
+    assert b_2_14.probed_max == 24
+    assert b_2_14.truncated? == true
+    assert b_2_14.unexamined_above? == true
+    assert b_2_14.proven_unique? == false
+
+    ctx =
+      DecisionClient.new_ctx(
+        backend: :local,
+        local_scorer:
+          capture_scorer(self(), fn keys, crit ->
+            Enum.find(keys, &(crit[&1] == "X = 14")) || hd(keys)
+          end)
+      )
+
+    {ans_2_14, trace_2_14, ctx_after} =
+      DecisionClient.answer_prompt(proj_2_14, enriched_2_14, [], ctx)
+
+    assert ans_2_14 == 14
+    assert trace_2_14.fallback? == false
+    assert ctx_after.stats.fallbacks == 0
+    assert_receive {:req, req_2_14}
+
+    assert req_2_14.questions["x_val"]["criteria"] |> Map.values() |> Enum.sort() == [
+             "X = 14",
+             "X = 2"
+           ]
+
+    # When capped at 12 (expand_limit: 12), only [2] is found with unexamined_above?: true ->
+    # NEVER silently returns {2, nil, ctx}; records distinct limited-search fallback trace!
+    capped_2_14 =
+      PaymentBounds.enrich_prompt(ch_2_14, pid, raw_pr_2_14, menu_limit: 12, expand_limit: 12)
+
+    assert capped_2_14.payment_bounds.reachable_values == [2]
+    assert capped_2_14.payment_bounds.truncated? == true
+    assert capped_2_14.payment_bounds.unexamined_above? == true
+    assert capped_2_14.payment_bounds.proven_unique? == false
+
+    {cap_ans, cap_trace, cap_ctx} =
+      DecisionClient.answer_prompt(proj_2_14, capped_2_14, [], ctx)
+
+    assert cap_ans == 2
+    assert cap_trace != nil
+    assert cap_trace.fallback? == true
+    assert cap_trace.fallback_reason =~ "limited_search_incomplete_singleton"
+    assert cap_trace.question_key == "x_val"
+    assert cap_ctx.stats.fallbacks == 1
+    refute_received {:req, _}
+
+    # --- 2. 14-only target: default expands to [14] (never disproven 0); capped 0..12 cancels ---
+    {:ok, st_14, l_14} =
+      Engine.from_setup(%{
+        turn_order: [pid, "seat2"],
+        active_player_id: pid,
+        step: :precombat_main,
+        players: %{
+          pid => %{
+            hand: [%{label: :spell, card_def: exact_mv_blast()}],
+            battlefield: List.duplicate(%{card_def: mountain}, 4)
+          },
+          "seat2" => %{battlefield: [%{card_def: mv14}]}
+        },
+        seed: 22
+      })
+
+    st_14 = update_in(st_14.players[pid].mana_pool, &ManaPool.add(&1, :R, 14))
+    oid_14 = Projection.omniscient(st_14).entity_to_object[l_14.spell]
+
+    {:awaiting_input, ^pid, %{kind: :choose_x}, ch_14, _} =
+      Engine.handle_action(st_14, pid, {:cast_spell, oid_14, %{using: :normal}})
+
+    proj_14 = Projection.for_player(ch_14, pid)
+    raw_pr_14 = Projection.describe_prompt(ch_14, pid)
+
+    # Default bounded expansion finds [14] and records incomplete-singleton fallback choosing 14
+    enriched_14 = PaymentBounds.enrich_prompt(ch_14, pid, raw_pr_14)
+    assert enriched_14.payment_bounds.reachable_values == [14]
+    assert enriched_14.payment_bounds.verdicts[0] == :unreachable
+    assert enriched_14.payment_bounds.expanded? == true
+    assert enriched_14.payment_bounds.unexamined_above? == true
+
+    {ans_14, trace_14, ctx_14} =
+      DecisionClient.answer_prompt(proj_14, enriched_14, [], ctx)
+
+    assert ans_14 == 14
+    assert trace_14.fallback? == true
+    assert trace_14.fallback_reason =~ "limited_search_incomplete_singleton"
+    assert ctx_14.stats.fallbacks == 1
+
+    assert {:awaiting_input, ^pid, %{kind: :choose_targets}, _, _} =
+             Engine.handle_action(ch_14, pid, {:respond, raw_pr_14.id, 14})
+
+    # Capped 0..12 finds [] with min 0 disproven -> cancellable prompt cancels cleanly (never returns 0!)
+    capped_14 =
+      PaymentBounds.enrich_prompt(ch_14, pid, raw_pr_14, menu_limit: 12, expand_limit: 12)
+
+    assert capped_14.payment_bounds.reachable_values == []
+    assert capped_14.payment_bounds.verdicts[0] == :unreachable
+    assert capped_14.payment_bounds.truncated? == true
+    assert capped_14.payment_bounds.unexamined_above? == true
+
+    {empty_ans, empty_trace, empty_ctx} =
+      DecisionClient.answer_prompt(proj_14, capped_14, [], ctx)
+
+    assert empty_ans == :cancel
+    assert empty_trace.fallback? == true
+    assert empty_trace.fallback_reason =~ "limited_search_empty_menu_cancel"
+    assert empty_ctx.stats.fallbacks == 1
+
+    assert {:ok, _rolled_back, _} =
+             Engine.handle_action(ch_14, pid, {:respond, raw_pr_14.id, :cancel})
+
+    # Non-cancellable empty menu also refuses disproven 0 and records distinct fallback
+    non_cancel_14 = Map.put(capped_14, :cancellable?, false)
+
+    {nc_ans, nc_trace, nc_ctx} =
+      DecisionClient.answer_prompt(proj_14, non_cancel_14, [], ctx)
+
+    assert nc_ans != 0
+    assert nc_trace.fallback? == true
+    assert nc_trace.fallback_reason =~ "limited_search_empty_menu_fallback"
+    assert nc_ctx.stats.fallbacks == 1
+
+    # --- 3. 30-only target beyond default expand_limit (24) also cancels cleanly instead of returning 0 ---
+    {:ok, st_30, l_30} =
+      Engine.from_setup(%{
+        turn_order: [pid, "seat2"],
+        active_player_id: pid,
+        step: :precombat_main,
+        players: %{
+          pid => %{
+            hand: [%{label: :spell, card_def: exact_mv_blast()}],
+            battlefield: List.duplicate(%{card_def: mountain}, 4)
+          },
+          "seat2" => %{battlefield: [%{card_def: mv30}]}
+        },
+        seed: 23
+      })
+
+    st_30 = update_in(st_30.players[pid].mana_pool, &ManaPool.add(&1, :R, 30))
+    oid_30 = Projection.omniscient(st_30).entity_to_object[l_30.spell]
+
+    {:awaiting_input, ^pid, %{kind: :choose_x}, ch_30, _} =
+      Engine.handle_action(st_30, pid, {:cast_spell, oid_30, %{using: :normal}})
+
+    enriched_30 = PaymentBounds.enrich_prompt(ch_30, pid, Projection.describe_prompt(ch_30, pid))
+    assert enriched_30.payment_bounds.reachable_values == []
+    assert enriched_30.payment_bounds.probed_max == 24
+    assert enriched_30.payment_bounds.verdicts[0] == :unreachable
+
+    {ans_30, trace_30, _} =
+      DecisionClient.answer_prompt(Projection.for_player(ch_30, pid), enriched_30, [], ctx)
+
+    assert ans_30 == :cancel
+    assert trace_30.fallback? == true
+    assert trace_30.fallback_reason =~ "limited_search_empty_menu_cancel"
+  end
+
+  test "truly proven singletons stay forced while incomplete squad singletons and empty squad menus record limited-search fallback" do
+    pid = "seat1"
+    mountain = basic_land("Mountain", "Mountain")
+    ctx = DecisionClient.new_ctx(backend: :local, local_scorer: capture_scorer(self()))
+
+    # 1. Truly proven unique singleton on :choose_x: pool-only X Blaze with 1 {R} on empty board -> X = 0 proven unique!
+    {:ok, pool_st, l_pool} =
+      Engine.from_setup(%{
+        turn_order: [pid, "seat2"],
+        active_player_id: pid,
+        step: :precombat_main,
+        players: %{
+          pid => %{hand: [%{label: :spell, card_def: x_blaze_spell()}]},
+          "seat2" => %{}
+        },
+        seed: 24
+      })
+
+    pool_st = update_in(pool_st.players[pid].mana_pool, &ManaPool.add(&1, :R, 1))
+    pool_oid = Projection.omniscient(pool_st).entity_to_object[l_pool.spell]
+
+    {:awaiting_input, ^pid, %{kind: :choose_x}, ch_pool, _} =
+      Engine.handle_action(pool_st, pid, {:cast_spell, pool_oid, %{using: :normal}})
+
+    pool_enriched =
+      PaymentBounds.enrich_prompt(ch_pool, pid, Projection.describe_prompt(ch_pool, pid))
+
+    assert pool_enriched.payment_bounds.reachable_values == [0]
+    assert pool_enriched.payment_bounds.unexamined_above? == false
+    assert pool_enriched.payment_bounds.truncated? == false
+    assert pool_enriched.payment_bounds.proven? == true
+    assert pool_enriched.payment_bounds.proven_unique? == true
+
+    {pool_ans, pool_trace, pool_ctx} =
+      DecisionClient.answer_prompt(Projection.for_player(ch_pool, pid), pool_enriched, [], ctx)
+
+    assert pool_ans == 0
+    assert pool_trace == nil
+    assert pool_ctx.stats.fallbacks == 0
+    refute_received {:req, _}
+
+    # 2. Equivalent :choose_squad guards:
+    # (a) Incomplete singleton (Angel Fountain + 2 Mountains: [0] with unexamined_above?: true) -> limited-search fallback!
+    {:ok, sq_st, l_sq} =
+      Engine.from_setup(%{
+        turn_order: [pid, "seat2"],
+        active_player_id: pid,
+        step: :precombat_main,
+        players: %{
+          pid => %{
+            hand: [%{label: :sq, card_def: squad_creature()}],
+            battlefield: [
+              %{card_def: mountain},
+              %{card_def: mountain},
+              %{card_def: angel_fountain()}
+            ]
+          },
+          "seat2" => %{}
+        },
+        seed: 25
+      })
+
+    sq_oid = Projection.omniscient(sq_st).entity_to_object[l_sq.sq]
+
+    {:awaiting_input, ^pid, %{kind: :choose_squad}, ch_sq, _} =
+      Engine.handle_action(sq_st, pid, {:cast_spell, sq_oid, %{using: :normal}})
+
+    sq_proj = Projection.for_player(ch_sq, pid)
+    sq_pr = Projection.describe_prompt(ch_sq, pid)
+    sq_enriched = PaymentBounds.enrich_prompt(ch_sq, pid, sq_pr)
+
+    assert sq_enriched.payment_bounds.reachable_values == [0]
+    assert sq_enriched.payment_bounds.expanded? == true
+    assert sq_enriched.payment_bounds.probed_max == 16
+    assert sq_enriched.payment_bounds.truncated? == true
+    assert sq_enriched.payment_bounds.unexamined_above? == true
+    assert sq_enriched.payment_bounds.proven_unique? == false
+
+    {sq_ans, sq_trace, sq_ctx} = DecisionClient.answer_prompt(sq_proj, sq_enriched, [], ctx)
+    assert sq_ans == 0
+    assert sq_trace != nil
+    assert sq_trace.fallback? == true
+    assert sq_trace.fallback_reason =~ "limited_search_incomplete_singleton"
+    assert sq_trace.question_key == "squad"
+    assert sq_ctx.stats.fallbacks == 1
+    refute_received {:req, _}
+
+    # (b) Truly proven unique squad singleton (prompt max: 0) -> forced {0, nil, ctx}!
+    forced_sq_pr = put_in(sq_pr, [:options, :max], 0)
+    forced_sq_enriched = PaymentBounds.enrich_prompt(ch_sq, pid, forced_sq_pr)
+    assert forced_sq_enriched.payment_bounds.reachable_values == [0]
+    assert forced_sq_enriched.payment_bounds.unexamined_above? == false
+    assert forced_sq_enriched.payment_bounds.truncated? == false
+    assert forced_sq_enriched.payment_bounds.proven_unique? == true
+
+    {fsq_ans, fsq_trace, fsq_ctx} =
+      DecisionClient.answer_prompt(sq_proj, forced_sq_enriched, [], ctx)
+
+    assert fsq_ans == 0
+    assert fsq_trace == nil
+    assert fsq_ctx.stats.fallbacks == 0
+    refute_received {:req, _}
+
+    # (c) Empty squad menu with disproven min 0 on cancellable prompt -> cancels with fallback trace!
+    empty_sq_pr =
+      sq_pr
+      |> Map.put(:cancellable?, true)
+      |> Map.put(:payment_bounds, %{
+        kind: :choose_squad,
+        min: 0,
+        probed_max: 16,
+        menu_limit: 8,
+        verdicts: %{0 => :unreachable},
+        reachable_values: [],
+        unknown_values: [],
+        unreachable_values: [0],
+        unknown_reasons: [],
+        has_unknown?: false,
+        truncated?: true,
+        unexamined_above?: true,
+        proven?: false,
+        proven_unique?: false,
+        exact_max?: false
+      })
+
+    {esq_ans, esq_trace, esq_ctx} = DecisionClient.answer_prompt(sq_proj, empty_sq_pr, [], ctx)
+    assert esq_ans == :cancel
+    assert esq_trace.fallback? == true
+    assert esq_trace.fallback_reason =~ "limited_search_empty_menu_cancel"
+    assert esq_trace.question_key == "squad"
+    assert esq_ctx.stats.fallbacks == 1
+  end
+
+  test "live Recorder driver consults scorer on 2/14 targets, expands to 14 on 14-only, and cancels without looping on 30-only" do
+    free_alt = %{id: {:line, 1}, line: 1, kind: :alternative_cost, cost: [{:mana, %{}}]}
+
+    giant_battery =
+      card("Giant Battery",
+        types: [:artifact],
+        mana_cost: %{},
+        abilities: [
+          %{
+            id: {:line, 1},
+            line: 1,
+            kind: :activated,
+            mana_ability?: true,
+            source_zones: [:battlefield],
+            cost: [:tap],
+            effect: {:add_mana, :C, 30},
+            text: "{T}: Add 30 {C}."
+          }
+        ]
+      )
+
+    mv2_free =
+      card("Free Two Target",
+        types: [:creature],
+        mana_cost: %{generic: 2},
+        power: 1,
+        toughness: 1,
+        abilities: [free_alt]
+      )
+
+    mv14_free =
+      card("Free Fourteen Target",
+        types: [:creature],
+        mana_cost: %{generic: 14},
+        power: 1,
+        toughness: 1,
+        abilities: [free_alt]
+      )
+
+    mv30_free =
+      card("Free Thirty Target",
+        types: [:creature],
+        mana_cost: %{generic: 30},
+        power: 1,
+        toughness: 1,
+        abilities: [free_alt]
+      )
+
+    blast = exact_mv_blast()
+    mountain = basic_land("Mountain", "Mountain")
+
+    fillers =
+      for i <- 1..8 do
+        card("Filler Relic #{i}",
+          types: [:enchantment],
+          mana_cost: %{generic: 9, R: 1}
+        )
+      end
+
+    store =
+      CardStore.new([mountain, giant_battery, mv2_free, mv14_free, mv30_free, blast | fillers])
+
+    pool = Pool.from_supported(store)
+
+    make_deck = fn id, specials ->
+      used = Enum.sum_by(specials, & &1.count)
+      land_count = 60 - used - length(fillers) * 4
+
+      %Deck{
+        id: id,
+        name: id,
+        by: "Test",
+        credit: "Test",
+        category: :custom,
+        cards:
+          [%{card: mountain.name, count: land_count}] ++
+            specials ++ Enum.map(fillers, &%{card: &1.name, count: 4}),
+        total_cards: 60
+      }
+    end
+
+    run_driver_case = fn target_cards, cast_only_when ->
+      deck =
+        make_deck.(
+          "driver-x-#{length(target_cards)}",
+          [%{card: giant_battery.name, count: 4}, %{card: blast.name, count: 4}] ++
+            Enum.map(target_cards, &%{card: &1.name, count: 4})
+        )
+
+      scorer = fn req ->
+        answers =
+          Map.new(req.questions, fn {qk, q} ->
+            case q["type"] do
+              "choice" ->
+                crit = q["criteria"]
+                keys = crit |> Map.keys() |> Enum.sort()
+                bf_names = MapSet.new(req.proj.battlefield, & &1.name)
+                ready_for_blast? = cast_only_when.(bf_names)
+
+                pick =
+                  cond do
+                    req.kind == :choose_x ->
+                      Enum.find(keys, &(crit[&1] == "X = 14")) || hd(keys)
+
+                    req.kind == :priority ->
+                      Enum.find(
+                        keys,
+                        &(crit[&1] =~ "Giant Battery" and
+                            not MapSet.member?(bf_names, "Giant Battery"))
+                      ) ||
+                        Enum.find(keys, fn k ->
+                          Enum.any?(target_cards, fn tc ->
+                            crit[k] =~ tc.name and not MapSet.member?(bf_names, tc.name)
+                          end)
+                        end) ||
+                        if(ready_for_blast?,
+                          do: Enum.find(keys, &(crit[&1] =~ "Exact MV Blast")),
+                          else: nil
+                        ) ||
+                        Enum.find(keys, &(crit[&1] =~ "Pass priority")) ||
+                        hd(keys)
+
+                    true ->
+                      Enum.find(keys, &(crit[&1] =~ ~r/Keep|Play first|Free Fourteen|Free Two/i)) ||
+                        hd(keys)
+                  end
+
+                {qk,
+                 %{"probabilities" => Map.new(keys, &{&1, if(&1 == pick, do: 1.0, else: 0.0)})}}
+
+              "noul" ->
+                {qk, %{"noul" => 1.0}}
+
+              "score" ->
+                {qk, %{"score" => 3.0}}
+            end
+          end)
+
+        {:ok, answers}
+      end
+
+      Enum.find_value(1..40, fn seed ->
+        {:ok, replay, diag} =
+          PremeAgents.record_with_diagnostics(deck, deck,
+            seed: seed,
+            max_turns: 4,
+            card_store: store,
+            pool: pool,
+            seat1_backend: :local,
+            seat1_client_opts: [local_scorer: scorer],
+            seat2_backend: :heuristic
+          )
+
+        x_beat = Enum.find(replay.beats, &(&1.decision && &1.decision.kind == :choose_x))
+        if x_beat != nil, do: {replay, diag, x_beat}, else: nil
+      end)
+    end
+
+    # A. 2/14 targets through live Recorder: scorer is consulted with ["X = 2", "X = 14"]!
+    {_r1, _d1, x_beat_2_14} =
+      run_driver_case.([mv2_free, mv14_free], fn bf ->
+        MapSet.member?(bf, "Giant Battery") and
+          MapSet.member?(bf, "Free Two Target") and
+          MapSet.member?(bf, "Free Fourteen Target")
+      end)
+
+    assert x_beat_2_14 != nil
+    assert x_beat_2_14.decision.fallback? == false
+
+    assert [%{questions: %{"x_val" => %{"criteria" => crit_2_14}}}] =
+             x_beat_2_14.decision.prompt_requests
+
+    assert Map.values(crit_2_14) |> Enum.sort() == ["X = 14", "X = 2"]
+    assert match?({:respond, _, 14}, x_beat_2_14.decision.applied_action)
+
+    # B. 14-only target through live Recorder: expands to [14] and records limited_search_incomplete_singleton fallback!
+    {_r2, _d2, x_beat_14} =
+      run_driver_case.([mv14_free], fn bf ->
+        MapSet.member?(bf, "Giant Battery") and MapSet.member?(bf, "Free Fourteen Target")
+      end)
+
+    assert x_beat_14 != nil
+    assert x_beat_14.decision.fallback? == true
+    assert x_beat_14.decision.fallback_reason =~ "limited_search_incomplete_singleton"
+    assert match?({:respond, _, 14}, x_beat_14.decision.applied_action)
+
+    # C. 30-only target (beyond expand_limit 24) through live Recorder:
+    # records limited_search_empty_menu_cancel, cancels cleanly, never submits disproven 0, no loop!
+    {_r3, d3, x_beat_30} =
+      run_driver_case.([mv30_free], fn bf ->
+        MapSet.member?(bf, "Giant Battery") and MapSet.member?(bf, "Free Thirty Target")
+      end)
+
+    assert x_beat_30 != nil
+    assert x_beat_30.decision.fallback? == true
+    assert x_beat_30.decision.fallback_reason =~ "limited_search_empty_menu_cancel"
+    assert match?({:respond, _, :cancel}, x_beat_30.decision.attempted_action)
+    assert match?({:respond, _, :cancel}, x_beat_30.decision.applied_action)
+    assert is_integer(x_beat_30.decision[:rolled_back_by])
+
+    refute Enum.any?(
+             d3.attempts,
+             &(&1.prompt_kind == :choose_x and match?({:respond, _, 0}, &1.action))
+           )
   end
 end
