@@ -295,6 +295,13 @@ defmodule PremeAgents.ModelContext do
     List.delete(known, name)
   end
 
+  # A hidden departure could have removed any one name. Keep only the
+  # multiplicities that remain certain regardless of which card left.
+  defp apply_known_event(%{type: :move_zone, from: {:hand, opp}, to: to}, known, viewer)
+       when opp != viewer and to != {:hand, opp} do
+    known -- Enum.uniq(known)
+  end
+
   defp apply_known_event(_ev, known, _viewer_id), do: known
 
   defp public_source_zone?(:battlefield), do: true
