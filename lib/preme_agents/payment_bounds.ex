@@ -1,25 +1,20 @@
 defmodule PremeAgents.PaymentBounds do
   @moduledoc """
-  Driver-boundary feasibility probes for `:choose_x`, `:choose_squad`, and
-  `:pay_optional_cost` prompts built directly on PREME P9's
-  `Preme.LegalActions.reachability/3` and `Preme.PaymentPlanner.feasibility/3`
-  / `max_payable_x/4`.
+  Driver-boundary adapter for `:choose_x`, `:choose_squad`, and
+  `:pay_optional_cost` prompts.
+
+  Ownership split:
+    * PREME owns integer reachability, examined windows, source policy
+      semantics, sound upper-bound proofs, uniqueness, and proofs of
+      impossibility via `Preme.LegalActions.choice_bounds/3` (for `:choose_x`
+      and `:choose_squad`) and `Preme.PaymentPlanner.feasibility/3` /
+      `max_payable_x/4` (for `:pay_optional_cost`).
+    * `PremeAgents` owns search window and bounded expansion limits, menu
+      construction, ranking/heuristic preference rules, and fallback recording.
 
   Returns strictly plain data (never `%Preme.GameState{}` or engine structs) so
   drivers can attach `:payment_bounds` to projected prompts before handing them
   to `PremeAgents.DecisionClient`.
-
-  Invariants:
-    * Keeps three-valued verdicts (`:reachable` / `:ok`, `{:unknown, reason}` /
-      `{:unsure, reason}`, `:unreachable` / `{:error, reason}`) distinct.
-    * Rescues probe exceptions as `{:unknown, {:probe_exception, msg}}` rather
-      than turning failures into proven impossibility.
-    * Probes the full bounded menu window without stopping at the first
-      `:unreachable` value (preserving non-monotonic target predicates).
-    * Distinguishes `:auto` execution limits from `:all_sources` (manual)
-      feasibility on optional payments.
-    * Sets `exact_max?: true` only when zero uncertainty and zero unexamined
-      values remain above the proven range.
   """
 
   alias Preme.{Engine, GameState, LegalActions, PaymentPlanner}
@@ -79,21 +74,59 @@ defmodule PremeAgents.PaymentBounds do
   def enrich_prompt(_engine_state, _pid, prompt, _opts), do: prompt
 
   @doc """
-  Returns `true` only when `bounds` proves payment is impossible under all
-  applicable policies with zero uncertainty and zero unexamined values.
+  Returns `true` only when `bounds` proves payment/choice is impossible under
+  all applicable policies with zero uncertainty and zero unexamined values.
   """
   @spec definitely_unpayable?(map() | nil) :: boolean()
+  def definitely_unpayable?(%{proven_impossible?: true}), do: true
   def definitely_unpayable?(%{definitely_unpayable?: true}), do: true
   def definitely_unpayable?(_), do: false
 
   @doc """
-  Computes three-valued reachability bounds for a pending `:choose_x` prompt
-  across `min..min(prompt_max, min + menu_limit)` using
-  `Preme.LegalActions.reachability/3`.
+  Returns `{:ok, answer}` when `prompt`'s attached `:payment_bounds` carries an
+  engine-proven forced answer (distinct from a policy choice or limited-search
+  fallback):
+
+    * `{:ok, unique_value}` when `:choose_x` or `:choose_squad` has
+      `proven_unique?: true` and an integer `unique_value`.
+    * `{:ok, :cancel}` when a cancellable `:choose_x` or `:choose_squad` prompt
+      has `proven_impossible?: true`.
+    * `{:ok, false}` when `:pay_optional_cost` is `definitely_unpayable?`.
+    * `:none` otherwise.
+  """
+  @spec forced_answer(map()) :: {:ok, term()} | :none
+  def forced_answer(%{
+        kind: kind,
+        payment_bounds: %{kind: kind, proven_unique?: true, unique_value: val}
+      })
+      when kind in [:choose_x, :choose_squad] and is_integer(val) do
+    {:ok, val}
+  end
+
+  def forced_answer(%{
+        kind: kind,
+        cancellable?: true,
+        payment_bounds: %{kind: kind, proven_impossible?: true}
+      })
+      when kind in [:choose_x, :choose_squad] do
+    {:ok, :cancel}
+  end
+
+  def forced_answer(%{kind: :pay_optional_cost, payment_bounds: bounds}) do
+    if definitely_unpayable?(bounds), do: {:ok, false}, else: :none
+  end
+
+  def forced_answer(_prompt), do: :none
+
+  @doc """
+  Queries `Preme.LegalActions.choice_bounds/3` for a pending `:choose_x` prompt
+  across the bounded menu window (expanding once up to `expand_limit` over the
+  full window when fewer than two candidates are found and unexamined values
+  remain above the initial window).
   """
   @spec choose_x_bounds(GameState.t(), term(), map(), keyword()) :: map()
   def choose_x_bounds(%GameState{} = engine_state, pid, prompt, opts \\ []) do
-    probe_integer_prompt(
+    query_choice_bounds(
       :choose_x,
       engine_state,
       pid,
@@ -105,14 +138,14 @@ defmodule PremeAgents.PaymentBounds do
   end
 
   @doc """
-  Computes three-valued reachability bounds for a pending `:choose_squad`
-  prompt across `min..min(prompt_max, min + menu_limit)` (expanding up to
-  `expand_limit` when the initial window leaves fewer than two candidate values
-  and unexamined values remain) using `Preme.LegalActions.reachability/3`.
+  Queries `Preme.LegalActions.choice_bounds/3` for a pending `:choose_squad`
+  prompt across the bounded menu window (expanding once up to `expand_limit`
+  over the full window when fewer than two candidates are found and unexamined
+  values remain above the initial window).
   """
   @spec choose_squad_bounds(GameState.t(), term(), map(), keyword()) :: map()
   def choose_squad_bounds(%GameState{} = engine_state, pid, prompt, opts \\ []) do
-    probe_integer_prompt(
+    query_choice_bounds(
       :choose_squad,
       engine_state,
       pid,
@@ -248,7 +281,7 @@ defmodule PremeAgents.PaymentBounds do
         }
 
       {:error, :no_pending_payment} ->
-        verdict = probe_step(engine_state, pid, prompt.id, true, engine_opts)
+        verdict = probe_non_mana_optional(engine_state, pid, prompt.id, engine_opts)
         has_unknown? = match?({:unknown, _}, verdict)
 
         reasons =
@@ -291,9 +324,9 @@ defmodule PremeAgents.PaymentBounds do
     end
   end
 
-  # --- Internal Helpers ---
+  # --- Engine choice_bounds/3 Adapter ---
 
-  defp probe_integer_prompt(
+  defp query_choice_bounds(
          kind,
          engine_state,
          pid,
@@ -303,165 +336,186 @@ defmodule PremeAgents.PaymentBounds do
          opts
        ) do
     prompt_opts = Map.get(prompt, :options) || %{}
-    min_val = Map.get(prompt_opts, :min, 0) || 0
-    prompt_max = Map.get(prompt_opts, :max)
+    prompt_min_hint = normalize_min(Map.get(prompt_opts, :min))
+    prompt_max_hint = Map.get(prompt_opts, :max)
     menu_limit = Keyword.get(opts, :menu_limit, default_limit)
     expand_limit = Keyword.get(opts, :expand_limit, max(menu_limit, default_expand))
-    engine_opts = engine_opts(opts)
+    sources = Keyword.get(opts, :sources, :all_sources)
+    budget = Keyword.get(opts, :budget)
+    explicit_min = Keyword.get(opts, :min)
 
-    initial_hi = clamp_window_hi(min_val, menu_limit, prompt_max)
-    expand_hi = clamp_window_hi(min_val, expand_limit, prompt_max)
+    base_opts =
+      [sources: sources] ++
+        if(is_integer(prompt[:id]), do: [prompt_id: prompt.id], else: []) ++
+        if(not is_nil(budget), do: [budget: budget], else: []) ++
+        engine_opts(opts)
 
-    initial_probed =
-      for n <- min_val..initial_hi do
-        {n, probe_step(engine_state, pid, prompt.id, n, engine_opts)}
-      end
-
-    initial_candidates = Enum.count(initial_probed, fn {_n, v} -> v != :unreachable end)
-
-    {_init_truncated?, init_unexamined?} =
-      assess_upper_bound(kind, engine_state, pid, prompt, prompt_max, initial_hi)
-
-    {probed, probed_max, expanded?} =
-      if initial_candidates < 2 and init_unexamined? and expand_hi > initial_hi do
-        extra =
-          for n <- (initial_hi + 1)..expand_hi do
-            {n, probe_step(engine_state, pid, prompt.id, n, engine_opts)}
-          end
-
-        {initial_probed ++ extra, expand_hi, true}
+    initial_opts =
+      if is_nil(explicit_min) and menu_limit == default_limit do
+        base_opts
       else
-        {initial_probed, initial_hi, false}
+        win_min = explicit_min || prompt_min_hint
+
+        base_opts ++
+          if(not is_nil(explicit_min), do: [min: explicit_min], else: []) ++
+          [max: win_min + menu_limit]
       end
 
-    verdicts = Map.new(probed)
+    case safe_choice_bounds(engine_state, pid, initial_opts) do
+      {:ok, b1} ->
+        maybe_expand_choice_bounds(
+          engine_state,
+          pid,
+          b1,
+          base_opts,
+          menu_limit,
+          expand_limit,
+          budget
+        )
 
-    reachable = for {n, :reachable} <- probed, do: n
-    unknown = for {n, {:unknown, _}} <- probed, do: n
-    unreachable = for {n, :unreachable} <- probed, do: n
+      {:error, reason} ->
+        error_choice_bounds(
+          kind,
+          prompt[:id],
+          sources,
+          prompt_min_hint,
+          prompt_max_hint,
+          menu_limit,
+          expand_limit,
+          reason
+        )
+    end
+  end
 
-    unknown_reasons =
-      probed
-      |> Enum.flat_map(fn
-        {_n, {:unknown, r}} -> [r]
-        _ -> []
-      end)
-      |> Enum.uniq()
-      |> Enum.sort()
+  defp maybe_expand_choice_bounds(
+         engine_state,
+         pid,
+         b1,
+         base_opts,
+         menu_limit,
+         expand_limit,
+         budget
+       ) do
+    candidates = length(b1.reachable_values) + length(b1.unknown_values)
 
-    {truncated?, unexamined_above?} =
-      assess_upper_bound(kind, engine_state, pid, prompt, prompt_max, probed_max)
+    expand_hi =
+      (b1.window_min + expand_limit)
+      |> clamp_cap(b1.prompt_max)
+      |> clamp_cap(b1.upper_bound)
 
-    has_unknown? = unknown != []
-    proven? = not has_unknown? and not unexamined_above?
-    exact_max? = proven? and reachable != []
-    proven_unique? = proven? and length(reachable) == 1
+    examined_max = b1.examined_max || b1.window_min - 1
 
-    %{
-      kind: kind,
-      min: min_val,
-      prompt_max: prompt_max,
+    budget_allows_expand? =
+      not b1.budget_exhausted? and
+        (is_nil(budget) or (is_integer(budget) and budget - b1.work_used > b1.work_used))
+
+    if candidates < 2 and b1.unexamined_above? and budget_allows_expand? and
+         expand_hi > examined_max do
+      expand_opts =
+        base_opts
+        |> Keyword.delete(:budget)
+        |> Kernel.++(
+          if(b1.window_min > b1.prompt_min, do: [min: b1.window_min], else: []) ++
+            [max: expand_hi] ++
+            if(is_integer(budget), do: [budget: budget - b1.work_used], else: [])
+        )
+
+      case safe_choice_bounds(engine_state, pid, expand_opts) do
+        {:ok, b2} ->
+          decorate_choice_bounds(b2, menu_limit, expand_limit, true, b1.work_used + b2.work_used)
+
+        {:error, _reason} ->
+          decorate_choice_bounds(b1, menu_limit, expand_limit, false, b1.work_used)
+      end
+    else
+      decorate_choice_bounds(b1, menu_limit, expand_limit, false, b1.work_used)
+    end
+  end
+
+  defp decorate_choice_bounds(b, menu_limit, expand_limit, expanded?, total_work) do
+    Map.merge(b, %{
+      min: b.window_min,
+      probed_max: b.examined_max,
       menu_limit: menu_limit,
       expand_limit: expand_limit,
       expanded?: expanded?,
-      probed_max: probed_max,
-      verdicts: verdicts,
-      reachable_values: reachable,
-      unknown_values: unknown,
-      unreachable_values: unreachable,
-      unknown_reasons: unknown_reasons,
-      max_proven_value: List.last(reachable),
-      has_unknown?: has_unknown?,
-      truncated?: truncated?,
-      unexamined_above?: unexamined_above?,
-      proven?: proven?,
-      proven_unique?: proven_unique?,
-      exact_max?: exact_max?,
-      definitely_unpayable?: reachable == [] and unknown == [] and not unexamined_above?
+      total_work_used: total_work,
+      max_proven_value: b.highest_witnessed,
+      has_unknown?: b.unknown_values != [],
+      truncated?: b.unexamined_above? or b.unexamined_below? or b.budget_exhausted?,
+      proven?: b.complete?,
+      definitely_unpayable?: b.proven_impossible?,
+      error: nil
+    })
+  end
+
+  defp error_choice_bounds(
+         kind,
+         prompt_id,
+         sources,
+         prompt_min,
+         prompt_max,
+         menu_limit,
+         expand_limit,
+         reason
+       ) do
+    %{
+      prompt_id: prompt_id,
+      kind: kind,
+      stage: :commit,
+      sources: sources,
+      prompt_min: prompt_min,
+      prompt_max: prompt_max,
+      window_min: prompt_min,
+      window_max: nil,
+      examined_min: nil,
+      examined_max: nil,
+      min: prompt_min,
+      probed_max: nil,
+      menu_limit: menu_limit,
+      expand_limit: expand_limit,
+      expanded?: false,
+      verdicts: %{},
+      reachable_values: [],
+      unreachable_values: [],
+      unknown_values: [],
+      unknown_reasons: [reason],
+      upper_bound: nil,
+      upper_bound_proof: :unproven,
+      highest_witnessed: nil,
+      max_proven_value: nil,
+      exact_max: nil,
+      exact_max?: false,
+      proven_unique?: false,
+      unique_value: nil,
+      proven_impossible?: false,
+      definitely_unpayable?: false,
+      unexamined_below?: false,
+      unexamined_above?: true,
+      complete?: false,
+      proven?: false,
+      has_unknown?: true,
+      truncated?: false,
+      budget_exhausted?: false,
+      work_used: 0,
+      total_work_used: 0,
+      error: reason
     }
   end
 
-  defp clamp_window_hi(min_val, limit, prompt_max) do
-    case prompt_max do
-      m when is_integer(m) -> max(min_val, min(m, min_val + limit))
-      _ -> max(min_val, min_val + limit)
-    end
+  defp safe_choice_bounds(engine_state, pid, opts) do
+    LegalActions.choice_bounds(engine_state, pid, opts)
+  rescue
+    e -> {:error, {:probe_exception, Exception.message(e)}}
   end
 
-  # Never infer `truncated?: false` from probing a single value above `window_hi`:
-  # non-monotonic predicates (such as exact mana-value targeting) can have gaps
-  # where `window_hi + 1` is `:unreachable` while a higher value is `:reachable`.
-  defp assess_upper_bound(kind, engine_state, pid, prompt, prompt_max, window_hi) do
-    cond do
-      is_integer(prompt_max) and window_hi >= prompt_max ->
-        {false, false}
+  defp clamp_cap(val, cap) when is_integer(cap), do: min(val, cap)
+  defp clamp_cap(val, _cap), do: val
 
-      is_integer(prompt_max) and window_hi < prompt_max ->
-        {true, true}
+  defp normalize_min(n) when is_integer(n) and n >= 0, do: n
+  defp normalize_min(_), do: 0
 
-      kind == :choose_x ->
-        case exact_pool_x_upper_bound(engine_state, pid, prompt) do
-          {:exact, cap} when cap <= window_hi ->
-            {false, false}
-
-          {:exact, cap} when cap > window_hi ->
-            {true, true}
-
-          :unknown ->
-            {true, true}
-        end
-
-      true ->
-        {true, true}
-    end
-  end
-
-  defp exact_pool_x_upper_bound(engine_state, pid, prompt) do
-    # Only trust static mana_cost as a global upper bound when no external
-    # battlefield/command/exile permanents can supply mana or cost discounts.
-    zones = if is_map(engine_state.zones), do: engine_state.zones, else: nil
-
-    empty_external_zones? =
-      is_map(zones) and
-        Map.get(zones, :battlefield, []) == [] and
-        Map.get(zones, :command, []) == [] and
-        Map.get(zones, :exile, []) == []
-
-    case {empty_external_zones?, prompt_mana_cost(engine_state, prompt)} do
-      {true, cost} when is_map(cost) ->
-        try do
-          case PaymentPlanner.max_payable_x(engine_state, pid, cost, sources: :all_sources) do
-            {:ok, cap, %{exact?: true}} -> {:exact, cap}
-            {:error, :cannot_pay} -> {:exact, -1}
-            _ -> :unknown
-          end
-        rescue
-          _ -> :unknown
-        end
-
-      _ ->
-        :unknown
-    end
-  end
-
-  defp prompt_mana_cost(engine_state, prompt) do
-    prompt_opts = Map.get(prompt, :options) || %{}
-    objects = engine_state.objects
-
-    cond do
-      is_map(prompt_opts[:mana_cost]) ->
-        prompt_opts[:mana_cost]
-
-      is_integer(prompt_opts[:source_object_id]) and is_map(objects) ->
-        case Map.get(objects, prompt_opts[:source_object_id]) do
-          %{base: %{mana_cost: cost}} when is_map(cost) -> cost
-          _ -> nil
-        end
-
-      true ->
-        nil
-    end
-  end
+  # --- Optional Payment Helpers (P9 PaymentPlanner; P13 owns optional execution) ---
 
   defp probe_optional_x_policy(
          engine_state,
@@ -530,9 +584,9 @@ defmodule PremeAgents.PaymentBounds do
     }
   end
 
-  defp probe_step(engine_state, pid, prompt_id, answer, engine_opts) do
+  defp probe_non_mana_optional(engine_state, pid, prompt_id, engine_opts) do
     engine_state
-    |> Engine.handle_action(pid, {:respond, prompt_id, answer}, engine_opts)
+    |> Engine.handle_action(pid, {:respond, prompt_id, true}, engine_opts)
     |> LegalActions.reachability(pid, :commit)
   rescue
     e -> {:unknown, {:probe_exception, Exception.message(e)}}
@@ -551,9 +605,6 @@ defmodule PremeAgents.PaymentBounds do
   end
 
   defp engine_opts(opts) do
-    case Keyword.get(opts, :card_store) do
-      nil -> []
-      store -> [card_store: store]
-    end
+    Keyword.take(opts, [:card_store, :valid_card_names])
   end
 end
