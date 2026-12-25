@@ -18,6 +18,7 @@ defmodule PremeAgents.SmartPass do
   """
 
   alias Preme.Playtest.StateFormatter
+  alias Preme.Prompt
   alias PremeAgents.ActionDedup
 
   @quiet_empty_stack_steps [
@@ -40,30 +41,32 @@ defmodule PremeAgents.SmartPass do
   end
 
   @doc """
-  Returns `{:ok, answer}` for forced single-choice prompts that carry no real
-  decision, or `:none` when the model should decide.
+  Returns `{:ok, answer}` when `prompt` has a single engine-forced legal
+  response, or `:none` when the answering player still has a real choice.
+
+  Prefers an attached `:trivial_answer` from `Preme.Projection.describe_prompt/2`
+  (strictly respecting an explicit `:none`), and otherwise delegates to
+  `Preme.Prompt.Choices.trivial_answer/1`. Never applies driver-only strategic
+  shortcuts.
   """
-  @spec trivial_prompt_answer(map()) :: {:ok, term()} | :none
-  def trivial_prompt_answer(%{
-        kind: :choose_targets,
-        options: %{legal_targets: [only], min_targets: 1, max_targets: 1}
-      }),
-      do: {:ok, [only]}
+  @spec forced_prompt_answer(map()) :: {:ok, term()} | :none
+  def forced_prompt_answer(%{trivial_answer: {:ok, ans}}), do: {:ok, ans}
+  def forced_prompt_answer(%{trivial_answer: :none}), do: :none
 
-  def trivial_prompt_answer(%{
-        kind: :choose_modes,
-        options: %{legal_modes: legal, min: m, max: m}
-      })
-      when is_list(legal) and length(legal) == m,
-      do: {:ok, legal}
+  def forced_prompt_answer(prompt) when is_map(prompt) do
+    Prompt.Choices.trivial_answer(prompt)
+  end
 
-  def trivial_prompt_answer(%{
-        kind: :order_triggers,
-        options: %{trigger_ids: [only]}
-      }),
-      do: {:ok, [only]}
+  def forced_prompt_answer(_prompt), do: :none
 
-  def trivial_prompt_answer(%{
+  @doc """
+  Returns `{:ok, answer}` for driver-level strategic shortcuts (commuting or
+  identical simultaneous triggers, graveyard ordering, bottom-of-library
+  ordering, or single/one-each target divisions), strictly separate from
+  engine-forced answers.
+  """
+  @spec strategic_shortcut_answer(map()) :: {:ok, term()} | :none
+  def strategic_shortcut_answer(%{
         kind: :order_triggers,
         options: %{trigger_ids: ids, triggers: triggers}
       })
@@ -78,61 +81,64 @@ defmodule PremeAgents.SmartPass do
       else: :none
   end
 
-  def trivial_prompt_answer(%{
-        kind: :choose_replacement,
-        options: %{candidates: [%{id: id}]}
-      }),
-      do: {:ok, id}
-
-  def trivial_prompt_answer(%{
-        kind: :choose_mana,
-        options: %{allowed: [only], any_combination?: true, amount: n}
-      })
-      when is_integer(n) and n > 0,
-      do: {:ok, List.duplicate(only, n)}
-
-  def trivial_prompt_answer(%{
-        kind: :choose_mana,
-        options: %{allowed: [only]}
-      }),
-      do: {:ok, only}
-
-  def trivial_prompt_answer(%{
+  def strategic_shortcut_answer(%{
         kind: :order_graveyard_cards,
         options: %{cards: cards}
       })
       when is_list(cards),
       do: {:ok, Enum.map(cards, &card_id/1)}
 
-  def trivial_prompt_answer(%{
+  def strategic_shortcut_answer(%{
         kind: :order_library_cards,
         options: %{cards: cards, destination: :bottom_any_order}
       })
       when is_list(cards),
       do: {:ok, Enum.map(cards, &card_id/1)}
 
-  def trivial_prompt_answer(%{
+  def strategic_shortcut_answer(%{
         kind: :order_library_cards,
         options: %{cards: cards}
       })
       when is_list(cards) and length(cards) <= 1,
       do: {:ok, Enum.map(cards, &card_id/1)}
 
-  def trivial_prompt_answer(%{
+  def strategic_shortcut_answer(%{
         kind: :divide_among_targets,
         options: %{targets: [only], total: total}
       })
       when is_integer(total) and total >= 1,
       do: {:ok, %{only => total}}
 
-  def trivial_prompt_answer(%{
+  def strategic_shortcut_answer(%{
         kind: :divide_among_targets,
         options: %{targets: targets, total: total}
       })
       when is_list(targets) and is_integer(total) and length(targets) == total and total >= 1,
       do: {:ok, Map.new(targets, &{&1, 1})}
 
-  def trivial_prompt_answer(_prompt), do: :none
+  def strategic_shortcut_answer(_prompt), do: :none
+
+  @doc """
+  Returns `{:ok, answer}` for forced single-choice prompts (via
+  `forced_prompt_answer/1`) or, when `:shortcuts?` is `true` and `prompt` does
+  not carry an explicit `trivial_answer: :none`, driver-level strategic
+  shortcuts (via `strategic_shortcut_answer/1`).
+  """
+  @spec trivial_prompt_answer(map(), keyword()) :: {:ok, term()} | :none
+  def trivial_prompt_answer(prompt, opts \\ []) when is_list(opts) do
+    case forced_prompt_answer(prompt) do
+      {:ok, _} = forced ->
+        forced
+
+      :none ->
+        if Keyword.get(opts, :shortcuts?, true) and
+             not (is_map(prompt) and Map.get(prompt, :trivial_answer) == :none) do
+          strategic_shortcut_answer(prompt)
+        else
+          :none
+        end
+    end
+  end
 
   defp purely_commuting_trigger?(t) do
     text = String.downcase(to_string(Map.get(t, :text) || ""))

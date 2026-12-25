@@ -900,25 +900,66 @@ defmodule PremeAgents.DecisionClient do
 
   defp dispatch_prompt(:choose_mana, proj, prompt, opts, input, ctx, fallback) do
     allowed = Map.get(opts, :allowed, [:W])
-    items = Enum.map(allowed, &{&1, "Add {#{&1}} mana", "Add {#{&1}}"})
 
-    qspec = %{
-      proj: proj,
-      input: input,
-      qkey: "mana",
-      kind: :choose_mana,
-      question: Map.get(prompt, :message) || "Choose mana color",
-      instructions: "Which mana color should you produce to cast your spells?"
-    }
+    if Map.get(opts, :any_combination?, false) do
+      amount = Map.get(opts, :amount, 1)
+      combos = mana_combinations_with_replacement(allowed, amount, 24)
 
-    {picked, trace, ctx} = ask_choice(qspec, items, ctx, fallback)
+      case combos do
+        [only] ->
+          {only, nil, ctx}
 
-    ans =
-      if Map.get(opts, :any_combination?, false),
-        do: List.duplicate(picked, Map.get(opts, :amount, 1)),
-        else: picked
+        [_ | _] = many ->
+          items =
+            Enum.map(many, fn combo ->
+              label = format_mana_combo(combo)
+              {combo, "Add #{label}", "Add #{label}"}
+            end)
 
-    {ans, trace, ctx}
+          qspec = %{
+            proj: proj,
+            input: input,
+            qkey: "mana",
+            kind: :choose_mana,
+            question: Map.get(prompt, :message) || "Choose mana combination",
+            instructions: "Which combination of #{amount} mana should you produce?"
+          }
+
+          ask_choice(qspec, items, ctx, fallback)
+
+        :too_many ->
+          items =
+            Enum.map(allowed, fn c ->
+              combo = List.duplicate(c, amount)
+              label = format_mana_combo(combo)
+              {combo, "Add #{label}", "Add #{label}"}
+            end)
+
+          qspec = %{
+            proj: proj,
+            input: input,
+            qkey: "mana",
+            kind: :choose_mana,
+            question: Map.get(prompt, :message) || "Choose mana color",
+            instructions: "Which mana color should you produce to cast your spells?"
+          }
+
+          ask_choice(qspec, items, ctx, fallback)
+      end
+    else
+      items = Enum.map(allowed, &{&1, "Add {#{&1}} mana", "Add {#{&1}}"})
+
+      qspec = %{
+        proj: proj,
+        input: input,
+        qkey: "mana",
+        kind: :choose_mana,
+        question: Map.get(prompt, :message) || "Choose mana color",
+        instructions: "Which mana color should you produce to cast your spells?"
+      }
+
+      ask_choice(qspec, items, ctx, fallback)
+    end
   end
 
   defp dispatch_prompt(:choose_player, proj, prompt, opts, input, ctx, fallback) do
@@ -1143,6 +1184,25 @@ defmodule PremeAgents.DecisionClient do
   defp dispatch_prompt(kind, proj, prompt, _opts, _input, ctx, fallback) do
     desc = Map.get(prompt, :message) || format_kind(kind)
     fallback_with_trace(proj, kind, desc, ctx, fallback)
+  end
+
+  defp mana_combinations_with_replacement([], _n, _limit), do: []
+
+  defp mana_combinations_with_replacement(_allowed, n, _limit) when not is_integer(n) or n <= 0,
+    do: [[]]
+
+  defp mana_combinations_with_replacement(allowed, n, limit) do
+    m = length(allowed)
+
+    if combinations_with_replacement_count(m, n) > limit do
+      :too_many
+    else
+      do_combos_with_replacement(allowed, n)
+    end
+  end
+
+  defp format_mana_combo(colors) when is_list(colors) do
+    Enum.map_join(colors, "", &"{#{&1}}")
   end
 
   # --- Specialized Prompt Handlers ---
@@ -3147,41 +3207,165 @@ defmodule PremeAgents.DecisionClient do
     legal = Map.get(opts, :legal_modes, [])
     modes = Map.get(opts, :modes, [])
     min_m = Map.get(opts, :min, 1)
-    max_m = Map.get(opts, :max, 1)
+    max_m = Map.get(opts, :max, min_m)
+    allow_repeat? = Map.get(opts, :allow_repeat?, false) == true
+    tactical? = Map.get(ctx, :tactical_hints?, true)
 
-    if min_m == 1 and max_m == 1 and legal != [] do
-      tactical? = Map.get(ctx, :tactical_hints?, true)
+    mode_map =
+      Map.new(modes, &{&1.id, Map.get(&1, :text) || Map.get(&1, :label) || inspect(&1)})
 
-      mode_map =
-        Map.new(modes, &{&1.id, Map.get(&1, :text) || Map.get(&1, :label) || inspect(&1)})
+    cond do
+      legal == [] or not is_integer(min_m) or not is_integer(max_m) or min_m > max_m ->
+        fallback_with_trace(proj, :modes, "Choose modes", ctx, fallback)
 
-      items =
-        Enum.map(legal, fn mid ->
-          raw_lbl = Map.get(mode_map, mid, "Mode #{mid}")
-          api_lbl = if tactical?, do: annotate_mode_text(raw_lbl, proj), else: raw_lbl
-          {mid, api_lbl, raw_lbl}
-        end)
+      min_m == 1 and max_m == 1 ->
+        items =
+          Enum.map(legal, fn mid ->
+            raw_lbl = Map.get(mode_map, mid, "Mode #{mid}")
+            api_lbl = if tactical?, do: annotate_mode_text(raw_lbl, proj), else: raw_lbl
+            {mid, api_lbl, raw_lbl}
+          end)
 
-      qspec = %{
-        proj: proj,
-        input: input,
-        qkey: "mode",
-        kind: :modes,
-        question: "Choose mode",
-        instructions:
-          "Which mode is best? Prefer killing opponent creatures or dealing lethal damage over low-impact life gain or postcombat pumps."
-      }
+        qspec = %{
+          proj: proj,
+          input: input,
+          qkey: "mode",
+          kind: :modes,
+          question: "Choose mode",
+          instructions:
+            "Which mode is best? Prefer killing opponent creatures or dealing lethal damage over low-impact life gain or postcombat pumps."
+        }
 
-      {picked, trace, ctx} =
-        ask_choice(qspec, items, ctx, fn c ->
-          {[h | _], c2} = fallback.(c)
-          {h, c2}
-        end)
+        {picked, trace, ctx} =
+          ask_choice(qspec, items, ctx, fn c ->
+            {[h | _], c2} = fallback.(c)
+            {h, c2}
+          end)
 
-      {[picked], trace, ctx}
-    else
-      fallback_with_trace(proj, :modes, "Choose modes", ctx, fallback)
+        {[picked], trace, ctx}
+
+      true ->
+        case mode_combinations(legal, min_m, max_m, allow_repeat?, 24) do
+          [only] ->
+            {only, nil, ctx}
+
+          [_ | _] = combos ->
+            items =
+              Enum.map(combos, fn chosen_ids ->
+                {api_lbl, raw_lbl} =
+                  format_mode_combination(chosen_ids, mode_map, proj, tactical?)
+
+                {chosen_ids, api_lbl, raw_lbl}
+              end)
+
+            repeat_note =
+              if allow_repeat?, do: " (you may choose the same mode more than once)", else: ""
+
+            count_note =
+              if min_m == max_m, do: "#{min_m} modes", else: "#{min_m}-#{max_m} modes"
+
+            qspec = %{
+              proj: proj,
+              input: input,
+              qkey: "modes",
+              kind: :modes,
+              question: "Choose #{count_note}",
+              instructions:
+                "Choose #{count_note}#{repeat_note}. Prefer killing opponent creatures, card advantage, or lethal damage."
+            }
+
+            ask_choice(qspec, items, ctx, fallback)
+
+          _ ->
+            fallback_with_trace(proj, :modes, "Choose modes", ctx, fallback)
+        end
     end
+  end
+
+  defp mode_combinations(legal, min_m, max_m, allow_repeat?, limit) do
+    m = length(legal)
+
+    total =
+      Enum.reduce(min_m..max_m, 0, fn k, acc ->
+        n =
+          if allow_repeat?,
+            do: combinations_with_replacement_count(m, k),
+            else: binomial_count(m, k)
+
+        acc + n
+      end)
+
+    cond do
+      total == 0 ->
+        []
+
+      total > limit ->
+        :too_many
+
+      true ->
+        Enum.flat_map(min_m..max_m, fn k ->
+          if allow_repeat?,
+            do: do_combos_with_replacement(legal, k),
+            else: do_combos_without_replacement(legal, k)
+        end)
+    end
+  end
+
+  defp format_mode_combination(chosen_ids, mode_map, proj, tactical?) do
+    grouped =
+      chosen_ids
+      |> Enum.reduce({%{}, []}, fn mid, {counts, order} ->
+        if Map.has_key?(counts, mid),
+          do: {Map.update!(counts, mid, &(&1 + 1)), order},
+          else: {Map.put(counts, mid, 1), [mid | order]}
+      end)
+      |> then(fn {counts, order_rev} ->
+        order_rev |> Enum.reverse() |> Enum.map(&{&1, Map.fetch!(counts, &1)})
+      end)
+
+    api =
+      Enum.map_join(grouped, " + ", fn {mid, n} ->
+        raw = Map.get(mode_map, mid, "Mode #{mid}")
+        txt = if tactical?, do: annotate_mode_text(raw, proj), else: raw
+        if n > 1, do: "#{n}x #{txt}", else: txt
+      end)
+
+    pretty =
+      Enum.map_join(grouped, " + ", fn {mid, n} ->
+        raw = Map.get(mode_map, mid, "Mode #{mid}")
+        if n > 1, do: "#{n}x #{raw}", else: raw
+      end)
+
+    {api, pretty}
+  end
+
+  defp combinations_with_replacement_count(m, k) when m > 0 and k >= 0,
+    do: binomial_count(m + k - 1, k)
+
+  defp combinations_with_replacement_count(_, _), do: 0
+
+  defp binomial_count(_n, 0), do: 1
+  defp binomial_count(n, k) when k < 0 or k > n, do: 0
+
+  defp binomial_count(n, k) do
+    k = min(k, n - k)
+    Enum.reduce(1..k, 1, fn i, acc -> div(acc * (n - k + i), i) end)
+  end
+
+  defp do_combos_with_replacement(_list, 0), do: [[]]
+  defp do_combos_with_replacement([], _k), do: []
+
+  defp do_combos_with_replacement([h | t] = list, k) do
+    for(rest <- do_combos_with_replacement(list, k - 1), do: [h | rest]) ++
+      do_combos_with_replacement(t, k)
+  end
+
+  defp do_combos_without_replacement(_list, 0), do: [[]]
+  defp do_combos_without_replacement([], _k), do: []
+
+  defp do_combos_without_replacement([h | t], k) do
+    for(rest <- do_combos_without_replacement(t, k - 1), do: [h | rest]) ++
+      do_combos_without_replacement(t, k)
   end
 
   defp annotate_mode_text(raw_lbl, proj) when is_binary(raw_lbl) do

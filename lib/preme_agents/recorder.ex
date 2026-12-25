@@ -253,22 +253,22 @@ defmodule PremeAgents.Recorder do
   end
 
   defp handle_prompt(state, pid, _seat_proj, prompt) do
-    cond do
-      trivial_empty_combat?(prompt) ->
-        apply_and_commit_auto(state, pid, {:respond, prompt.id, %{}}, :auto_prompt)
-
-      match?(%{kind: :opening_hand, options: %{candidates: []}}, prompt) ->
-        apply_and_commit_auto(state, pid, {:respond, prompt.id, []}, :auto_prompt)
-
-      match?({:ok, _}, SmartPass.trivial_prompt_answer(prompt)) ->
-        {:ok, ans} = SmartPass.trivial_prompt_answer(prompt)
+    case SmartPass.forced_prompt_answer(prompt) do
+      {:ok, ans} ->
         apply_and_commit_auto(state, pid, {:respond, prompt.id, ans}, :auto_prompt)
 
-      prompt.kind == :pay_optional_cost and not optional_cost_payable?(state, pid, prompt) ->
-        apply_and_commit_auto(state, pid, {:respond, prompt.id, false}, :auto_prompt)
+      :none ->
+        cond do
+          state.smart_pass? and match?({:ok, _}, SmartPass.strategic_shortcut_answer(prompt)) ->
+            {:ok, ans} = SmartPass.strategic_shortcut_answer(prompt)
+            apply_and_commit_auto(state, pid, {:respond, prompt.id, ans}, :auto_prompt)
 
-      true ->
-        dispatch_model_prompt(state, pid, prompt)
+          prompt.kind == :pay_optional_cost and not optional_cost_payable?(state, pid, prompt) ->
+            apply_and_commit_auto(state, pid, {:respond, prompt.id, false}, :auto_prompt)
+
+          true ->
+            dispatch_model_prompt(state, pid, prompt)
+        end
     end
   end
 
@@ -733,15 +733,16 @@ defmodule PremeAgents.Recorder do
   end
 
   defp continue_auto_prompt(state, pid, prompt, frames, logs, events) do
-    cond do
-      trivial_empty_combat?(prompt) ->
-        submit_auto_burst(state, pid, {:respond, prompt.id, %{}}, frames, logs, events)
+    if prompt.kind in [:declare_attackers, :declare_blockers, :opening_hand] do
+      case SmartPass.forced_prompt_answer(prompt) do
+        {:ok, ans} ->
+          submit_auto_burst(state, pid, {:respond, prompt.id, ans}, frames, logs, events)
 
-      match?(%{kind: :opening_hand, options: %{candidates: []}}, prompt) ->
-        submit_auto_burst(state, pid, {:respond, prompt.id, []}, frames, logs, events)
-
-      true ->
-        commit_beat(state, frames, logs, nil, events)
+        :none ->
+          commit_beat(state, frames, logs, nil, events)
+      end
+    else
+      commit_beat(state, frames, logs, nil, events)
     end
   end
 
@@ -1406,10 +1407,7 @@ defmodule PremeAgents.Recorder do
       %{waiting_for: pid} when is_binary(pid) ->
         seat_proj = Projection.for_player(engine_state, pid)
 
-        case seat_proj.pending_prompt do
-          %{kind: :declare_blockers} ->
-            {:prompt, pid, seat_proj, Projection.describe_prompt(engine_state, pid)}
-
+        case Projection.describe_prompt(engine_state, pid) || seat_proj.pending_prompt do
           %{id: _} = prompt ->
             {:prompt, pid, seat_proj, prompt}
 
@@ -1421,12 +1419,6 @@ defmodule PremeAgents.Recorder do
         :none
     end
   end
-
-  defp trivial_empty_combat?(%{kind: k, options: %{candidates: []}})
-       when k in [:declare_attackers, :declare_blockers],
-       do: true
-
-  defp trivial_empty_combat?(_), do: false
 
   defp can_auto_pass_seat?(state, pid) do
     legal = legal_actions_for_seat(state, pid)
