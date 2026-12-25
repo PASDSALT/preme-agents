@@ -341,6 +341,13 @@ defmodule PremeAgents.DecisionClient do
     end
   end
 
+  defp reject_broadcast_projection!(%{broadcast?: true}, caller) do
+    raise ArgumentError,
+          "#{caller} requires a player-scoped projection from Preme.Projection.for_player/2, got a broadcast projection (broadcast?: true)"
+  end
+
+  defp reject_broadcast_projection!(_proj, _caller), do: :ok
+
   defp sort_card_keywords(%{keywords: [_, _ | _] = kws} = obj),
     do: %{obj | keywords: Enum.sort(kws)}
 
@@ -361,6 +368,7 @@ defmodule PremeAgents.DecisionClient do
   @spec choose_action(map(), [term()], [map()], map()) ::
           {term(), decision_trace() | nil, map()}
   def choose_action(proj, legal_actions, recent_events, ctx) do
+    reject_broadcast_projection!(proj, "DecisionClient.choose_action/4")
     proj = stable_keywords(proj)
     ctx = Map.merge(ctx, %{current_proj: proj, current_kind: :priority})
 
@@ -444,6 +452,8 @@ defmodule PremeAgents.DecisionClient do
   @spec answer_prompt(map(), map(), [map()], map()) ::
           {term(), decision_trace() | nil, map()}
   def answer_prompt(proj, %{kind: kind} = prompt, recent_events, ctx) do
+    reject_broadcast_projection!(proj, "DecisionClient.answer_prompt/4")
+
     if ctx.backend == :heuristic do
       answer_prompt_heuristic(proj, prompt, recent_events, ctx)
     else

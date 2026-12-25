@@ -288,12 +288,13 @@ defmodule PremeAgents.Recorder do
 
   defp handle_priority(%{projection: %{priority_player_id: pid}} = state) when is_binary(pid) do
     {legal, unsure_actions} = legal_actions_with_unsure(state, pid)
+    seat_proj = Projection.for_player(state.engine_state, pid)
 
     cond do
       legal == [] ->
         stop_as_draw(state, "no legal actions")
 
-      SmartPass.auto_pass?(state.projection, pid, legal, state.smart_pass?) ->
+      SmartPass.auto_pass?(seat_proj, pid, legal, state.smart_pass?) ->
         chain_auto_passes(state, pid, [], [], [], 0)
 
       true ->
@@ -818,7 +819,7 @@ defmodule PremeAgents.Recorder do
   end
 
   defp auto_pay_step(state, pid, prompt, frames, logs, events, decision_id) do
-    exclude_oid = manland_self_animation_oid(state)
+    exclude_oid = manland_self_animation_oid(state, pid)
 
     pay_opts =
       [source: :auto_pay, decision_ref: decision_id] ++
@@ -867,18 +868,23 @@ defmodule PremeAgents.Recorder do
     end
   end
 
-  defp manland_self_animation_oid(%{
-         last_decision_action: {:activate_ability, oid, _ab_id},
-         projection: proj
-       })
+  defp manland_self_animation_oid(
+         %{
+           last_decision_action: {:activate_ability, oid, _ab_id},
+           engine_state: engine_state
+         },
+         pid
+       )
        when is_integer(oid) do
-    case Enum.find(Map.get(proj, :battlefield, []), &(&1.object_id == oid)) do
+    seat_proj = Projection.for_player(engine_state, pid)
+
+    case Enum.find(Map.get(seat_proj, :battlefield, []), &(&1.object_id == oid)) do
       %{types: types} -> if(:land in types, do: oid, else: nil)
       _ -> nil
     end
   end
 
-  defp manland_self_animation_oid(_state), do: nil
+  defp manland_self_animation_oid(_state, _pid), do: nil
 
   defp maybe_cancel_unpayable_prompt(
          state,
@@ -1058,7 +1064,10 @@ defmodule PremeAgents.Recorder do
     before_gs = state.engine_state
     next_seq = state.seq + 1
     next_proj = BroadcastProjection.for_broadcast(next_gs, @seat1, @seat2)
-    filtered = BroadcastProjection.filter_events(raw_events, before_gs, next_gs, @seat1, @seat2)
+    event_filter = Projection.event_filter(raw_events, before_gs, next_gs)
+    p1_evs = event_filter.(@seat1)
+    p2_evs = event_filter.(@seat2)
+    filtered = BroadcastProjection.merge_filtered_events(p1_evs, p2_evs)
 
     step_logs =
       filtered
@@ -1070,9 +1079,6 @@ defmodule PremeAgents.Recorder do
       projection: next_proj,
       event_log: step_logs
     }
-
-    p1_evs = Projection.filter_events(raw_events, before_gs, next_gs, @seat1)
-    p2_evs = Projection.filter_events(raw_events, before_gs, next_gs, @seat2)
 
     unseen_by_player = %{
       @seat1 =>
@@ -1439,7 +1445,8 @@ defmodule PremeAgents.Recorder do
 
   defp can_auto_pass_seat?(state, pid) do
     legal = legal_actions_for_seat(state, pid)
-    SmartPass.auto_pass?(state.projection, pid, legal, state.smart_pass?)
+    seat_proj = Projection.for_player(state.engine_state, pid)
+    SmartPass.auto_pass?(seat_proj, pid, legal, state.smart_pass?)
   end
 
   defp stop_auto_chain?(state, events, count) do

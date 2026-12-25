@@ -35,6 +35,13 @@ defmodule PremeAgents.SmartPass do
   """
   @spec auto_pass?(map(), String.t(), [term()], boolean()) :: boolean()
   def auto_pass?(proj, pid, legal, smart_pass? \\ true)
+
+  def auto_pass?(%{broadcast?: true}, _pid, _legal, _smart_pass?) do
+    raise ArgumentError,
+          "SmartPass.auto_pass?/4 requires a player-scoped projection, got a broadcast projection (broadcast?: true)"
+  end
+
+  def auto_pass?(proj, pid, legal, smart_pass?)
       when is_map(proj) and is_binary(pid) and is_list(legal) do
     pruned = ActionDedup.prune_redundant_actions(legal, proj)
     only_pass?(pruned) or (smart_pass? and smart_pass_step?(proj, pid, pruned))

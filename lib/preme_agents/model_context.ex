@@ -144,6 +144,7 @@ defmodule PremeAgents.ModelContext do
   """
   @spec format_view(map(), map(), [map()]) :: String.t()
   def format_view(proj, ctx \\ %{}, recent_events \\ []) do
+    proj = sanitize_for_viewer(proj)
     me = proj.viewer_id
     other_ids = Enum.reject(proj.turn_order, &(&1 == me))
     player_order = if me in proj.turn_order, do: [me | other_ids], else: proj.turn_order
@@ -166,6 +167,78 @@ defmodule PremeAgents.ModelContext do
     |> Enum.reject(&(&1 == ""))
     |> Enum.join("\n\n")
   end
+
+  defp sanitize_for_viewer(%{broadcast?: true, viewer_id: me} = proj) do
+    sanitized_players =
+      Map.new(Map.get(proj, :players, %{}), fn {pid, p} ->
+        if pid == me do
+          {pid, p}
+        else
+          redacted_hand =
+            case Map.get(p, :hand) do
+              list when is_list(list) -> %{count: length(list)}
+              other -> other
+            end
+
+          redacted_lib =
+            case Map.get(p, :library) do
+              %{top: _} = lib -> Map.put(lib, :top, nil)
+              other -> other
+            end
+
+          {pid, p |> Map.put(:hand, redacted_hand) |> Map.put(:library, redacted_lib)}
+        end
+      end)
+
+    proj
+    |> Map.delete(:broadcast?)
+    |> Map.delete(:bottom_player_id)
+    |> Map.delete(:top_player_id)
+    |> Map.put(:players, sanitized_players)
+    |> Map.update(
+      :battlefield,
+      [],
+      &Enum.map(&1, fn o -> sanitize_broadcast_object(o, me, :battlefield) end)
+    )
+    |> Map.update(:stack, [], &Enum.map(&1, fn o -> sanitize_broadcast_object(o, me, :stack) end))
+    |> Map.update(:exile, [], &Enum.map(&1, fn o -> sanitize_broadcast_object(o, me, :exile) end))
+  end
+
+  defp sanitize_for_viewer(proj), do: proj
+
+  defp sanitize_broadcast_object(obj, me, zone) when is_map(obj) do
+    obj = Map.delete(obj, :revealed_to_broadcast?)
+
+    if Map.get(obj, :face_down?, false) do
+      case zone do
+        :exile ->
+          if Map.get(obj, :owner_id) == me do
+            obj
+          else
+            obj
+            |> Map.put(:name, nil)
+            |> Map.delete(:face_up)
+            |> Map.put(:abilities, [])
+            |> Map.put(:types, [])
+            |> Map.put(:subtypes, [])
+            |> Map.put(:mana_cost, nil)
+            |> Map.put(:power, nil)
+            |> Map.put(:toughness, nil)
+          end
+
+        _ ->
+          if Map.get(obj, :controller_id) == me do
+            obj
+          else
+            Map.delete(obj, :face_up)
+          end
+      end
+    else
+      obj
+    end
+  end
+
+  defp sanitize_broadcast_object(obj, _me, _zone), do: obj
 
   @doc """
   Returns a concise 1-line strategy description for a deck (by `id` or `source`).

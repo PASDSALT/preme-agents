@@ -205,7 +205,21 @@ defmodule PremeAgents.Replay.Codec do
     :terminal_failure,
     :model,
     :empty,
-    :cancel
+    :cancel,
+    :broadcast?,
+    :bottom_player_id,
+    :top_player_id,
+    :face_down?,
+    :face_up,
+    :revealed_to_broadcast?,
+    :mana_ability?,
+    :stack_object_id,
+    :source,
+    :cards_shown,
+    :viewers,
+    :card_foretold,
+    :turned_face_up,
+    :became_plotted
   ]
 
   @doc false
