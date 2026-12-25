@@ -24,6 +24,7 @@ defmodule PremeAgents.Recorder do
   alias PremeAgents.Matchup
   alias PremeAgents.ModelContext
   alias PremeAgents.CompiledProvenance
+  alias PremeAgents.PaymentBounds
   alias PremeAgents.Replay
   alias PremeAgents.SmartPass
 
@@ -258,12 +259,17 @@ defmodule PremeAgents.Recorder do
         apply_and_commit_auto(state, pid, {:respond, prompt.id, ans}, :auto_prompt)
 
       :none ->
+        prompt =
+          PaymentBounds.enrich_prompt(state.engine_state, pid, prompt,
+            card_store: state.card_store
+          )
+
         cond do
           state.smart_pass? and match?({:ok, _}, SmartPass.strategic_shortcut_answer(prompt)) ->
             {:ok, ans} = SmartPass.strategic_shortcut_answer(prompt)
             apply_and_commit_auto(state, pid, {:respond, prompt.id, ans}, :auto_prompt)
 
-          prompt.kind == :pay_optional_cost and not optional_cost_payable?(state, pid, prompt) ->
+          prompt.kind == :pay_optional_cost and not optional_cost_payable?(prompt) ->
             apply_and_commit_auto(state, pid, {:respond, prompt.id, false}, :auto_prompt)
 
           true ->
@@ -380,6 +386,7 @@ defmodule PremeAgents.Recorder do
     extras =
       case prompt.kind do
         :choose_cast_from_exile -> [{heur_ans, :heuristic}, {:done, :empty}]
+        :choose_squad -> [{heur_ans, :heuristic}, {0, :empty}]
         :pay_optional_cost -> [{heur_ans, :heuristic}, {false, :empty}]
         :confirm_may -> [{heur_ans, :heuristic}, {false, :empty}]
         :declare_blockers -> [{heur_ans, :heuristic}, {%{}, :empty}]
@@ -1315,30 +1322,8 @@ defmodule PremeAgents.Recorder do
     seat_opts ++ recorder_opts
   end
 
-  defp optional_cost_payable?(state, pid, %{options: %{has_x?: true}}) do
-    seat_proj = Projection.for_player(state.engine_state, pid)
-    PremeAgents.ActionDedup.total_available_mana(seat_proj, pid) > 0
-  end
-
-  defp optional_cost_payable?(state, pid, prompt) do
-    case PaymentPlanner.auto_pay(state.engine_state, pid, sources: :all_sources) do
-      {:ok, _, _} ->
-        true
-
-      {:awaiting_input, _, _, _, _} ->
-        true
-
-      {:error, _} ->
-        case Engine.handle_action(state.engine_state, pid, {:respond, prompt.id, true},
-               card_store: state.card_store
-             ) do
-          {:ok, _, _} -> true
-          {:awaiting_input, _, _, _, _} -> true
-          {:error, _} -> false
-        end
-    end
-  rescue
-    _ -> true
+  defp optional_cost_payable?(prompt) do
+    not PaymentBounds.definitely_unpayable?(Map.get(prompt, :payment_bounds))
   end
 
   defp narrow_hybrid_prompt(

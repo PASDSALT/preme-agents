@@ -3988,8 +3988,29 @@ defmodule PremeAgents.ModelEnhancementsTest do
     assert ps_req["questions"]["pay_opt"]["instructions"] =~ "Power Sink is countering your Tithe"
     assert ps_req["questions"]["pay_opt"]["instructions"] =~ "all your lands tap anyway"
 
-    # Unaffordable {3} with 2 mana -> auto-declines
+    # Engine-proven unpayable {3} -> auto-declines; without engine bounds, does not auto-decline from projection counts
     {pay_short, nil, _} =
+      DecisionClient.answer_prompt(
+        p_ps,
+        %{
+          kind: :pay_optional_cost,
+          message: "Choose optional cost",
+          options: %{cost_text: "{3}"},
+          payment_bounds: %{
+            kind: :pay_optional_cost,
+            definitely_unpayable?: true,
+            has_unknown?: false,
+            proven?: true
+          }
+        },
+        [],
+        ctx4
+      )
+
+    assert pay_short == false
+    refute_received {:v15_req, _}
+
+    {_pay_unproven, _trace, _} =
       DecisionClient.answer_prompt(
         p_ps,
         %{
@@ -4001,8 +4022,7 @@ defmodule PremeAgents.ModelEnhancementsTest do
         ctx4
       )
 
-    assert pay_short == false
-    refute_received {:v15_req, _}
+    assert_received {:v15_req, _}
 
     # 5. Arcbound Ravager sac-pump guard (only lands left on empty stack) + pay_cost_objects tags
     ravager =

@@ -78,6 +78,7 @@ defmodule PremeAgents.Replay.Codec do
     :choose_cards,
     :choose_color,
     :choose_option,
+    :choose_squad,
     :choose_keep_per_type,
     :choose_objects,
     :sacrifice_objects,

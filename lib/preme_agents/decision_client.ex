@@ -677,8 +677,66 @@ defmodule PremeAgents.DecisionClient do
   end
 
   # Cycling Decree of Justice offers an optional X payment after the cycling cost.
+  defp dispatch_prompt(
+         :pay_optional_cost,
+         proj,
+         %{payment_bounds: %{kind: :pay_optional_x} = bounds} = prompt,
+         %{has_x?: true},
+         input,
+         ctx,
+         fallback
+       ) do
+    avail = ActionDedup.estimated_available_mana(proj, proj.viewer_id)
+
+    cond do
+      bounds.definitely_unpayable? ->
+        {false, nil, ctx}
+
+      bounds.auto_reachable_values == [] and bounds.auto_unknown_values == [] ->
+        # Automatic :auto_pay_x cannot execute any X >= 1 under :auto policy
+        # (even if manual_only_values / all_unknown_values remain feasible manually).
+        {false, nil, ctx}
+
+      true ->
+        unknown_offered =
+          conservative_unknown_values(
+            bounds.auto_unknown_values,
+            bounds.auto_reachable_values,
+            avail,
+            1
+          )
+
+        offered =
+          (Enum.map(bounds.auto_reachable_values, &{&1, :reachable}) ++
+             Enum.map(unknown_offered, &{&1, :unknown}))
+          |> Enum.sort_by(&elem(&1, 0))
+
+        payments =
+          Enum.map(offered, fn
+            {x, :reachable} ->
+              {{:auto_pay_x, x, :auto}, "Pay X = #{x}", "Pay X = #{x}"}
+
+            {x, :unknown} ->
+              {{:auto_pay_x, x, :auto}, "Pay X = #{x} (unverified)", "Pay X = #{x} (unverified)"}
+          end)
+
+        items = payments ++ [{false, "Decline payment", "Decline payment"}]
+
+        qspec = %{
+          proj: proj,
+          input: input,
+          qkey: "optional_x",
+          kind: :pay_optional_cost,
+          question: Map.get(prompt, :message) || "Pay X?",
+          instructions: optional_x_bounds_instructions(bounds, unknown_offered, avail)
+        }
+
+        ask_choice(qspec, items, ctx, fallback)
+    end
+  end
+
   defp dispatch_prompt(:pay_optional_cost, proj, prompt, %{has_x?: true}, input, ctx, fallback) do
-    avail = ActionDedup.total_available_mana(proj, proj.viewer_id)
+    avail = ActionDedup.estimated_available_mana(proj, proj.viewer_id)
     max_x = min(avail, 12)
 
     if max_x <= 0 do
@@ -696,7 +754,7 @@ defmodule PremeAgents.DecisionClient do
         kind: :pay_optional_cost,
         question: Map.get(prompt, :message) || "Pay X?",
         instructions:
-          "Choose how much X to pay (you have #{avail} mana available, so maximum affordable X is #{max_x}) or decline payment."
+          "Choose how much X to pay or decline payment (projection estimate: ~#{avail} mana; menu capped at X = #{max_x}, estimate only — not an engine-verified maximum)."
       }
 
       ask_choice(qspec, items, ctx, fallback)
@@ -704,59 +762,68 @@ defmodule PremeAgents.DecisionClient do
   end
 
   defp dispatch_prompt(:pay_optional_cost, proj, prompt, opts, input, ctx, fallback) do
-    cost = Map.get(opts, :cost_text, "optional cost")
-    pay_lbl = format_pay_label(cost)
-    msg = Map.get(prompt, :message) || "#{pay_lbl}?"
-    tactical? = Map.get(ctx, :tactical_hints?, true)
+    bounds = Map.get(prompt, :payment_bounds)
 
-    case if(tactical?, do: check_optional_cost_context(proj, cost), else: {:ask, ""}) do
-      :unaffordable ->
-        {false, nil, ctx}
+    if is_map(bounds) and bounds[:definitely_unpayable?] == true do
+      {false, nil, ctx}
+    else
+      cost = Map.get(opts, :cost_text, "optional cost")
+      pay_lbl = format_pay_label(cost)
+      msg = Map.get(prompt, :message) || "#{pay_lbl}?"
+      tactical? = Map.get(ctx, :tactical_hints?, true)
+      bounds_note = optional_cost_bounds_note(bounds)
 
-      {:shockland_choice, mode, note} ->
-        {pay_api, decline_api} =
-          case mode do
-            :decline ->
-              {"#{pay_lbl} (enter UNTAPPED — CAUTION: #{note})",
-               "Decline (enter TAPPED — SAVE 2 LIFE! [RECOMMENDED — no spell in hand needs this mana])"}
+      case if(tactical?, do: check_optional_cost_context(proj, cost), else: {:ask, ""}) do
+        {:shockland_choice, mode, note} ->
+          {pay_api, decline_api} =
+            case mode do
+              :decline ->
+                {"#{pay_lbl} (enter UNTAPPED — CAUTION: #{note})",
+                 "Decline (enter TAPPED — SAVE 2 LIFE! [RECOMMENDED — no spell in hand needs this mana])"}
 
-            :pay ->
-              {"#{pay_lbl} (enter UNTAPPED — #{note})",
-               "Decline (enter TAPPED — saves 2 life, delays mana by 1 turn)"}
+              :pay ->
+                {"#{pay_lbl} (enter UNTAPPED — #{note})",
+                 "Decline (enter TAPPED — saves 2 life, delays mana by 1 turn)"}
 
-            :neutral ->
-              {"#{pay_lbl} (enter UNTAPPED so you can use this mana right now)",
-               "Decline (enter TAPPED — save 2 life)"}
-          end
+              :neutral ->
+                {"#{pay_lbl} (enter UNTAPPED so you can use this mana right now)",
+                 "Decline (enter TAPPED — save 2 life)"}
+            end
 
-        items = [{true, pay_api, pay_lbl}, {false, decline_api, "Decline"}]
+          items = [{true, pay_api, pay_lbl}, {false, decline_api, "Decline"}]
 
-        qspec = %{
-          proj: proj,
-          input: input,
-          qkey: "pay_opt",
-          kind: :pay_optional_cost,
-          question: "#{pay_lbl}?",
-          instructions:
-            "As #{proj.viewer_id}, should you pay 2 life for #{msg} to enter untapped, or decline to enter tapped and save 2 life?"
-        }
+          qspec = %{
+            proj: proj,
+            input: input,
+            qkey: "pay_opt",
+            kind: :pay_optional_cost,
+            question: "#{pay_lbl}?",
+            instructions:
+              "As #{proj.viewer_id}, should you pay 2 life for #{msg} to enter untapped, or decline to enter tapped and save 2 life?#{bounds_note}"
+          }
 
-        ask_choice(qspec, items, ctx, fallback)
+          ask_choice(qspec, items, ctx, fallback)
 
-      {:ask, extra_ctx} ->
-        qspec = %{
-          proj: proj,
-          input: input,
-          qkey: "pay_opt",
-          kind: :pay_optional_cost,
-          question: "#{pay_lbl}?",
-          instructions:
-            "As #{proj.viewer_id}, should you #{String.downcase(pay_lbl)}? Context: #{msg}.#{extra_ctx} " <>
-              "Pay 2 life for a shockland when untapped mana lets you cast a spell on curve; pay mana tax (like Mana Leak/Force Spike) to keep an important spell from being countered.",
-          labels: {pay_lbl, "Decline"}
-        }
+        {:ask, extra_ctx} ->
+          pay_label =
+            if is_map(bounds) and bounds[:has_unknown?] == true,
+              do: "#{pay_lbl} (payment unverified)",
+              else: pay_lbl
 
-        ask_noul(qspec, ctx, fallback)
+          qspec = %{
+            proj: proj,
+            input: input,
+            qkey: "pay_opt",
+            kind: :pay_optional_cost,
+            question: "#{pay_lbl}?",
+            instructions:
+              "As #{proj.viewer_id}, should you #{String.downcase(pay_lbl)}? Context: #{msg}.#{extra_ctx}#{bounds_note} " <>
+                "Pay 2 life for a shockland when untapped mana lets you cast a spell on curve; pay mana tax (like Mana Leak/Force Spike) to keep an important spell from being countered.",
+            labels: {pay_label, "Decline"}
+          }
+
+          ask_noul(qspec, ctx, fallback)
+      end
     end
   end
 
@@ -1183,28 +1250,85 @@ defmodule PremeAgents.DecisionClient do
     answer_choose_keep_per_type(proj, prompt, opts, input, ctx, fallback)
   end
 
+  defp dispatch_prompt(
+         :choose_x,
+         proj,
+         %{payment_bounds: %{kind: :choose_x} = bounds} = prompt,
+         opts,
+         input,
+         ctx,
+         fallback
+       ) do
+    min_x = bounds.min
+    avail = ActionDedup.estimated_available_mana(proj, proj.viewer_id)
+    {est_max_x, _cost_note} = affordable_x_bounds(proj, opts, min_x, avail)
+
+    unknown_offered =
+      conservative_unknown_values(
+        bounds.unknown_values,
+        bounds.reachable_values,
+        est_max_x,
+        min_x
+      )
+
+    offered =
+      (Enum.map(bounds.reachable_values, &{&1, :reachable}) ++
+         Enum.map(unknown_offered, &{&1, :unknown}))
+      |> Enum.sort_by(&elem(&1, 0))
+
+    cond do
+      offered == [] ->
+        {min_x, nil, ctx}
+
+      length(offered) == 1 and not bounds.has_unknown? and not bounds.truncated? ->
+        [{only_x, :reachable}] = offered
+        {only_x, nil, ctx}
+
+      true ->
+        items =
+          Enum.map(offered, fn
+            {x, :reachable} -> {x, "X = #{x}", "X = #{x}"}
+            {x, :unknown} -> {x, "X = #{x} (unverified)", "X = #{x} (unverified)"}
+          end)
+
+        x_counter_hint =
+          if Map.get(ctx, :tactical_hints?, true) and bounds.exact_max? and
+               is_integer(bounds.max_proven_value),
+             do: soft_x_counter_hint(proj, opts, bounds.max_proven_value),
+             else: ""
+
+        qspec = %{
+          proj: proj,
+          input: input,
+          qkey: "x_val",
+          kind: :choose_x,
+          question: Map.get(prompt, :message) || "Choose value for X",
+          instructions:
+            choose_x_bounds_instructions(bounds, unknown_offered, avail) <> x_counter_hint
+        }
+
+        ask_choice(qspec, items, ctx, fallback)
+    end
+  end
+
   defp dispatch_prompt(:choose_x, proj, prompt, opts, input, ctx, fallback) do
     min_x = Map.get(opts, :min, 0)
-    avail = ActionDedup.total_available_mana(proj, proj.viewer_id)
-    {affordable_max, cost_note} = affordable_x_bounds(proj, opts, min_x, avail)
+    avail = ActionDedup.estimated_available_mana(proj, proj.viewer_id)
+    {est_max, cost_note} = affordable_x_bounds(proj, opts, min_x, avail)
 
     cap =
       case Map.get(opts, :max) do
-        m when is_integer(m) -> min(m, affordable_max)
-        _ -> affordable_max
+        m when is_integer(m) -> min(m, est_max)
+        _ -> est_max
       end
 
     max_x = max(min_x, min(cap, min_x + 12))
 
-    if max_x == min_x do
+    if max_x == min_x and Map.get(opts, :max) == min_x do
       {min_x, nil, ctx}
     else
-      items = Enum.map(min_x..max_x, &{&1, "X = #{&1}", "X = #{&1}"})
-
-      x_counter_hint =
-        if Map.get(ctx, :tactical_hints?, true),
-          do: soft_x_counter_hint(proj, opts, max_x),
-          else: ""
+      upper = if max_x == min_x, do: min_x + 1, else: max_x
+      items = Enum.map(min_x..upper, &{&1, "X = #{&1}", "X = #{&1}"})
 
       qspec = %{
         proj: proj,
@@ -1213,8 +1337,99 @@ defmodule PremeAgents.DecisionClient do
         kind: :choose_x,
         question: Map.get(prompt, :message) || "Choose value for X",
         instructions:
-          "What value of X should you choose? You have #{avail} total mana available#{cost_note}, so maximum affordable X is #{max_x}." <>
-            x_counter_hint
+          "What value of X should you choose? Projection estimate is ~#{avail} mana#{cost_note} (estimate only, menu capped at #{upper} — not an engine-verified maximum)."
+      }
+
+      ask_choice(qspec, items, ctx, fallback)
+    end
+  end
+
+  defp dispatch_prompt(
+         :choose_squad,
+         proj,
+         %{payment_bounds: %{kind: :choose_squad} = bounds} = prompt,
+         opts,
+         input,
+         ctx,
+         fallback
+       ) do
+    min_s = bounds.min
+    est_max_s = estimate_squad_max(proj, opts, min_s)
+
+    unknown_offered =
+      conservative_unknown_values(
+        bounds.unknown_values,
+        bounds.reachable_values,
+        est_max_s,
+        min_s
+      )
+
+    offered =
+      (Enum.map(bounds.reachable_values, &{&1, :reachable}) ++
+         Enum.map(unknown_offered, &{&1, :unknown}))
+      |> Enum.sort_by(&elem(&1, 0))
+
+    cond do
+      offered == [] ->
+        {min_s, nil, ctx}
+
+      length(offered) == 1 and not bounds.has_unknown? and not bounds.truncated? ->
+        [{only_s, :reachable}] = offered
+        {only_s, nil, ctx}
+
+      true ->
+        items =
+          Enum.map(offered, fn
+            {n, :reachable} ->
+              lbl = format_squad_label(n, false)
+              {n, lbl, lbl}
+
+            {n, :unknown} ->
+              lbl = format_squad_label(n, true)
+              {n, lbl, lbl}
+          end)
+
+        qspec = %{
+          proj: proj,
+          input: input,
+          qkey: "squad",
+          kind: :choose_squad,
+          question: Map.get(prompt, :message) || "Choose squad count",
+          instructions: choose_squad_bounds_instructions(bounds, unknown_offered, opts)
+        }
+
+        ask_choice(qspec, items, ctx, fallback)
+    end
+  end
+
+  defp dispatch_prompt(:choose_squad, proj, prompt, opts, input, ctx, fallback) do
+    min_s = Map.get(opts, :min, 0) || 0
+    est_max = estimate_squad_max(proj, opts, min_s)
+    hard_max = Map.get(opts, :max)
+
+    upper =
+      case hard_max do
+        m when is_integer(m) -> max(min_s, min(m, min(est_max, min_s + 8)))
+        _ -> max(min_s + 1, min(est_max, min_s + 8))
+      end
+
+    if upper == min_s and hard_max == min_s do
+      {min_s, nil, ctx}
+    else
+      items =
+        Enum.map(min_s..upper, fn n ->
+          lbl = format_squad_label(n, false)
+          {n, lbl, lbl}
+        end)
+
+      qspec = %{
+        proj: proj,
+        input: input,
+        qkey: "squad",
+        kind: :choose_squad,
+        question: Map.get(prompt, :message) || "Choose squad count",
+        instructions:
+          "Choose how many times to pay the squad cost (projection estimate only; menu capped at #{upper} — not an engine-verified maximum)."
       }
 
       ask_choice(qspec, items, ctx, fallback)
@@ -1327,25 +1542,8 @@ defmodule PremeAgents.DecisionClient do
 
     cond do
       Regex.match?(~r/^(\{[^}]+\})+$/, trimmed) ->
-        cost_mv = parse_mana_text_mv(trimmed)
-        avail = ActionDedup.total_available_mana(proj, proj.viewer_id)
-
-        has_sac_mana? =
-          proj
-          |> Map.get(:battlefield, [])
-          |> Enum.any?(fn o ->
-            o.controller_id == proj.viewer_id and
-              Enum.any?(Map.get(o, :abilities, []), fn ab ->
-                d = String.downcase(to_string(Map.get(ab, :text, "")))
-                String.contains?(d, "sacrifice") and String.contains?(d, "add {")
-              end)
-          end)
-
-        if is_integer(cost_mv) and cost_mv > 0 and avail < cost_mv and not has_sac_mana? do
-          :unaffordable
-        else
-          {:ask, optional_cost_stack_hint(proj, trimmed, avail)}
-        end
+        avail = ActionDedup.estimated_available_mana(proj, proj.viewer_id)
+        {:ask, optional_cost_stack_hint(proj, trimmed, avail)}
 
       String.contains?(down, "2 life") ->
         shockland_curve_decision(proj)
@@ -1356,6 +1554,173 @@ defmodule PremeAgents.DecisionClient do
   end
 
   defp check_optional_cost_context(_proj, _cost_text), do: {:ask, ""}
+
+  defp conservative_unknown_values([], _reachable, _est_max, _min_val), do: []
+
+  defp conservative_unknown_values(unknown_values, reachable_values, est_max, min_val) do
+    next_after_proven =
+      case List.last(reachable_values) do
+        n when is_integer(n) -> n + 1
+        _ -> min_val
+      end
+
+    cap = max(est_max || min_val, next_after_proven)
+
+    case Enum.filter(unknown_values, &(&1 <= cap)) do
+      [] -> Enum.take(unknown_values, 1)
+      selected -> selected
+    end
+  end
+
+  defp estimate_squad_max(proj, opts, min_s) do
+    avail = ActionDedup.estimated_available_mana(proj, proj.viewer_id)
+    base_mv = Map.get(opts, :base_mana_value, 0) || 0
+
+    squad_mv =
+      case Map.get(opts, :squad_cost) do
+        mc when is_map(mc) -> Preme.ManaCost.mana_value(mc)
+        _ -> 1
+      end
+
+    max(min_s, div(max(avail - base_mv, 0), max(squad_mv, 1)))
+  end
+
+  defp format_squad_label(0, false), do: "Squad = 0 (no extra copies)"
+  defp format_squad_label(0, true), do: "Squad = 0 (unverified)"
+  defp format_squad_label(1, false), do: "Squad = 1 (+1 copy)"
+  defp format_squad_label(1, true), do: "Squad = 1 (+1 copy, unverified)"
+  defp format_squad_label(n, false), do: "Squad = #{n} (+#{n} copies)"
+  defp format_squad_label(n, true), do: "Squad = #{n} (+#{n} copies, unverified)"
+
+  defp choose_x_bounds_instructions(bounds, unknown_offered, avail) do
+    proven_part =
+      case bounds.reachable_values do
+        [] -> "No X value was engine-verified reachable in #{bounds.min}..#{bounds.probed_max}."
+        vals -> "Engine-verified reachable X values: #{Enum.join(vals, ", ")}."
+      end
+
+    unknown_part =
+      if bounds.has_unknown? do
+        reasons = Enum.map_join(bounds.unknown_reasons, ", ", &inspect/1)
+        offered_str = Enum.join(unknown_offered, ", ")
+
+        " Unverified conservative options (#{offered_str}) could not be proved reachable or unreachable (#{reasons}); do not assume an exact maximum."
+      else
+        ""
+      end
+
+    cap_part =
+      cond do
+        bounds.exact_max? ->
+          " Exact maximum X is #{bounds.max_proven_value}."
+
+        bounds.truncated? ->
+          " Menu truncated at limit #{bounds.menu_limit} (probed #{bounds.min}..#{bounds.probed_max}; higher values exist or remain unexamined, so no exact maximum is claimed)."
+
+        bounds.unexamined_above? ->
+          " Probed window #{bounds.min}..#{bounds.probed_max} (menu limit #{bounds.menu_limit}); higher values were not exhaustively proved unreachable (estimate ~#{avail} mana)."
+
+        true ->
+          ""
+      end
+
+    "What value of X should you choose? #{proven_part}#{unknown_part}#{cap_part}"
+  end
+
+  defp choose_squad_bounds_instructions(bounds, unknown_offered, _opts) do
+    proven_part =
+      case bounds.reachable_values do
+        [] ->
+          "No squad count was engine-verified reachable in #{bounds.min}..#{bounds.probed_max}."
+
+        vals ->
+          "Engine-verified reachable squad counts: #{Enum.join(vals, ", ")}."
+      end
+
+    unknown_part =
+      if bounds.has_unknown? do
+        reasons = Enum.map_join(bounds.unknown_reasons, ", ", &inspect/1)
+        offered_str = Enum.join(unknown_offered, ", ")
+
+        " Unverified conservative options (#{offered_str}) could not be proved reachable or unreachable (#{reasons}); do not assume an exact maximum."
+      else
+        ""
+      end
+
+    cap_part =
+      cond do
+        bounds.exact_max? ->
+          " Exact maximum squad count is #{bounds.max_proven_value}."
+
+        bounds.truncated? ->
+          " Menu truncated at limit #{bounds.menu_limit} (probed #{bounds.min}..#{bounds.probed_max}; higher counts remain unexamined)."
+
+        bounds.unexamined_above? ->
+          " Probed window #{bounds.min}..#{bounds.probed_max} (menu limit #{bounds.menu_limit}); higher counts were not exhaustively proved unreachable."
+
+        true ->
+          ""
+      end
+
+    "Choose how many times to pay the squad cost. #{proven_part}#{unknown_part}#{cap_part}"
+  end
+
+  defp optional_x_bounds_instructions(bounds, unknown_offered, avail) do
+    proven_part =
+      case bounds.auto_reachable_values do
+        [] ->
+          "No X >= 1 was engine-verified under automatic (:auto) payment."
+
+        vals ->
+          "Engine-verified automatic (:auto) payment covers X = #{Enum.join(vals, ", ")}."
+      end
+
+    unknown_part =
+      if bounds.auto_has_unknown? do
+        reasons = Enum.map_join(bounds.unknown_reasons, ", ", &inspect/1)
+        offered_str = Enum.join(unknown_offered, ", ")
+
+        " Unverified conservative options (#{offered_str}) remain unresolved (#{reasons}); no exact maximum is claimed."
+      else
+        ""
+      end
+
+    manual_part =
+      case bounds.manual_only_values do
+        [] ->
+          ""
+
+        vals ->
+          " Higher X values (#{Enum.join(vals, ", ")}) are feasible only under :all_sources / manual activation (such as life-paying or side-effect mana sources) and cannot be executed via :auto_pay_x."
+      end
+
+    cap_part =
+      cond do
+        bounds.exact_max? and is_integer(bounds.auto_max_proven) ->
+          " Exact maximum automatic X is #{bounds.auto_max_proven}."
+
+        bounds.truncated? ->
+          " Menu truncated at limit #{bounds.menu_limit} (probed 1..#{bounds.probed_max}; higher values remain unexamined, estimate ~#{avail} mana)."
+
+        bounds.unexamined_above? ->
+          " Probed 1..#{bounds.probed_max} (menu limit #{bounds.menu_limit}); higher values remain unexamined."
+
+        true ->
+          ""
+      end
+
+    "Choose how much X to pay or decline payment. #{proven_part}#{unknown_part}#{manual_part}#{cap_part}"
+  end
+
+  defp optional_cost_bounds_note(%{has_unknown?: true, unknown_reasons: reasons}) do
+    " (Engine payment feasibility is unverified: #{Enum.map_join(reasons, ", ", &inspect/1)}; do not assume payment is guaranteed or impossible.)"
+  end
+
+  defp optional_cost_bounds_note(%{manual_only?: true}) do
+    " (Automatic :auto sources alone cannot pay this cost, but :all_sources payment such as life-paying or side-effect mana sources can pay it.)"
+  end
+
+  defp optional_cost_bounds_note(_), do: ""
 
   defp shockland_curve_decision(proj) do
     me = proj.viewer_id
