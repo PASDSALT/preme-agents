@@ -53,59 +53,44 @@ defmodule PremeAgents.ActionDedup do
   end
 
   @doc """
-  Prunes normal `{:cast_spell, oid, opts}` actions from `unsure_actions` whose
-  minimum mana cost strictly exceeds the player's available mana (untapped mana
-  sources + floating mana pool), while preserving any spell with cost-reduction
-  mechanics (`Affinity`, `Convoke`, `Delve`, `Improvise`, or alternative/morph
-  casting methods).
+  Compatibility pass-through retained so existing callers do not break.
+
+  Engine `unsure_actions` remain legal candidates because projection-only mana
+  estimates cannot prove a cast unpayable in the presence of multi-mana
+  sources, external cost discounts, alternate faces, Phyrexian mana, or
+  restricted sources. Always returns `actions` unchanged.
   """
-  @spec prune_unpayable_unsure([term()], [term()], map(), String.t()) :: [term()]
-  def prune_unpayable_unsure(actions, [], _proj, _pid), do: actions
-
-  def prune_unpayable_unsure(actions, unsure_actions, proj, pid)
-      when is_list(actions) and is_list(unsure_actions) and is_map(proj) and
-             (is_binary(pid) or is_atom(pid)) do
-    unsure_set = MapSet.new(unsure_actions)
-    avail = total_available_mana(proj, pid)
-    profile = ModelContext.analyze_mana_sources(proj, pid)
-    by_id = StateFormatter.index_objects(proj)
-
-    budget = %{
-      avail: avail,
-      color_caps: max_producible_by_color(profile, proj, pid),
-      untapped_creatures: count_untapped_creatures(proj, pid),
-      gy_count: length(get_in(proj, [:players, pid, :graveyard]) || [])
-    }
-
-    Enum.reject(actions, fn act ->
-      MapSet.member?(unsure_set, act) and unpayable_unsure_cast?(act, by_id, budget)
-    end)
-  end
+  @spec prune_unpayable_unsure([term()], [term()], map(), String.t() | atom()) :: [term()]
+  def prune_unpayable_unsure(actions, _unsure_actions, _proj, _pid) when is_list(actions),
+    do: actions
 
   @doc """
-  Returns total available mana for `pid`: untapped mana sources (accounting for
-  multi-mana tribal producers like `Elvish Archdruid` and `Heritage Druid`),
-  sacrifice mana potential (like `Skirk Prospector`), and floating mana pool.
+  Projection-only mana estimate for `pid` backed by `Preme.Projection.mana_summary/2`
+  (counting floating pool mana once and respecting summoning sickness on tap-only
+  sources) alongside multi-mana/sacrifice display estimates from
+  `ModelContext.analyze_mana_sources/2`.
+
+  Strictly estimate-only: never use this value to prune legal actions or assert
+  exact X/payment ceilings. Use `Preme.LegalActions` and `Preme.PaymentPlanner`
+  for engine-verified feasibility.
   """
-  @spec total_available_mana(map(), String.t()) :: non_neg_integer()
-  def total_available_mana(proj, pid) when is_map(proj) and (is_binary(pid) or is_atom(pid)) do
-    sources = StateFormatter.count_untapped_mana_sources(proj, pid)
-
-    pool_total =
-      proj
-      |> get_in([:players, pid, :mana_pool])
-      |> case do
-        pool when is_map(pool) -> pool |> Map.values() |> Enum.sum()
-        _ -> 0
-      end
-
+  @spec estimated_available_mana(map(), String.t() | atom()) :: non_neg_integer()
+  def estimated_available_mana(proj, pid)
+      when is_map(proj) and (is_binary(pid) or is_atom(pid)) do
+    summary = Preme.Projection.mana_summary(proj, pid)
     profile = ModelContext.analyze_mana_sources(proj, pid)
     sac_extra = estimate_sac_mana_upper_bound(proj, pid, profile.sac)
     rich_total = profile.regular_total + Map.get(profile, :bonus_total, 0) + sac_extra
-
-    supply = get_in(proj, [:players, pid, :mana_supply, :untapped_sources]) || 0
-    max(max(sources, supply) + pool_total, rich_total)
+    max(summary.floating_plus_untapped_sources, rich_total)
   end
+
+  @doc """
+  Compatibility alias for `estimated_available_mana/2`. Estimate-only; counts
+  floating mana once.
+  """
+  @spec total_available_mana(map(), String.t() | atom()) :: non_neg_integer()
+  def total_available_mana(proj, pid) when is_map(proj) and (is_binary(pid) or is_atom(pid)),
+    do: estimated_available_mana(proj, pid)
 
   defp estimate_sac_mana_upper_bound(_proj, _pid, []), do: 0
 
@@ -201,52 +186,6 @@ defmodule PremeAgents.ActionDedup do
     "Activate #{name} [##{oid}]: #{ab_text}"
   end
 
-  defp describe_action_rich({:cast_spell, oid, opts} = act, proj, by_id) when is_map(opts) do
-    obj = Map.get(by_id, oid)
-    using = Map.get(opts, :using) || Map.get(opts, :method) || :normal
-
-    case {using, obj} do
-      {:morph, %{name: name} = o} ->
-        morph_note = extract_matching_ability(o, "morph")
-        extra = if morph_note != "", do: " (#{morph_note})", else: ""
-        "Cast [##{oid}] #{name} FACE-DOWN via Morph for {3} as 2/2 creature#{extra}"
-
-      {:alternative, %{name: name} = o} ->
-        alt_note = extract_matching_ability(o, "rather than pay")
-        extra = if alt_note != "", do: " — #{alt_note}", else: ""
-        "Cast [##{oid}] #{name} via alternative cost (0 mana)#{extra}"
-
-      {:suspend, %{name: name} = o} ->
-        susp_note = extract_matching_ability(o, "suspend")
-        extra = if susp_note != "", do: " — #{susp_note}", else: ""
-        "Suspend [##{oid}] #{name}#{extra}"
-
-      _ ->
-        StateFormatter.describe_legal_action(act, proj)
-    end
-  end
-
-  defp describe_action_rich({:special_action, oid, :turn_face_up, _opts}, _proj, by_id) do
-    case Map.get(by_id, oid) do
-      %{name: name} = obj when is_binary(name) ->
-        morph_note = extract_matching_ability(obj, "morph")
-        stats = if obj.power && obj.toughness, do: " (#{obj.power}/#{obj.toughness})", else: ""
-        extra = if morph_note != "", do: " — #{morph_note}", else: ""
-        "Turn [##{oid}] #{name}#{stats} FACE UP#{extra}"
-
-      %{face_up: %{name: name} = fu} when is_binary(name) ->
-        stats =
-          if Map.get(fu, :power) && Map.get(fu, :toughness),
-            do: " (#{fu.power}/#{fu.toughness})",
-            else: ""
-
-        "Turn [##{oid}] face up -> #{name}#{stats}!"
-
-      _ ->
-        "Turn [##{oid}] face up"
-    end
-  end
-
   defp describe_action_rich(act, proj, _by_id),
     do: StateFormatter.describe_legal_action(act, proj)
 
@@ -262,15 +201,6 @@ defmodule PremeAgents.ActionDedup do
       _ ->
         inspect(ab_id)
     end
-  end
-
-  defp extract_matching_ability(obj, needle) do
-    obj
-    |> Map.get(:abilities, [])
-    |> Enum.find_value("", fn ab ->
-      text = Map.get(ab, :text) || ""
-      if String.contains?(String.downcase(text), needle), do: text
-    end)
   end
 
   @doc """
@@ -774,7 +704,7 @@ defmodule PremeAgents.ActionDedup do
     do: legal_action_key({kind, oid, %{}}, by_id, att)
 
   defp legal_action_key({kind, oid, opts}, by_id, att) when kind in [:play_land, :cast_spell],
-    do: {kind, object_equivalence_key(by_id[oid], oid, att), opts}
+    do: {kind, object_equivalence_key(by_id[oid], oid, att), normalize_action_opts(kind, opts)}
 
   defp legal_action_key({:activate_ability, oid, ab_id}, by_id, att) do
     obj = Map.get(by_id, oid)
@@ -790,11 +720,32 @@ defmodule PremeAgents.ActionDedup do
     {:activate_ability, obj_key, norm_ab_id}
   end
 
+  defp legal_action_key({:special_action, oid, kind}, by_id, att),
+    do: legal_action_key({:special_action, oid, kind, %{}}, by_id, att)
+
   defp legal_action_key({:special_action, oid, kind, opts}, by_id, att) do
-    {:special_action, object_equivalence_key(Map.get(by_id, oid), oid, att), kind, opts}
+    {:special_action, object_equivalence_key(Map.get(by_id, oid), oid, att), kind,
+     normalize_action_opts(:special_action, opts)}
   end
 
   defp legal_action_key(other, _by_id, _att), do: {:other, other}
+
+  defp normalize_action_opts(:cast_spell, opts) when is_map(opts) do
+    opts =
+      if Map.has_key?(opts, :using) or Map.has_key?(opts, :method) do
+        opts
+      else
+        Map.put(opts, :using, :normal)
+      end
+
+    case Map.get(opts, :extra) do
+      list when is_list(list) -> Map.put(opts, :extra, Enum.sort(list))
+      _ -> opts
+    end
+  end
+
+  defp normalize_action_opts(_kind, opts) when is_map(opts), do: opts
+  defp normalize_action_opts(_kind, opts), do: opts
 
   defp card_equivalence_key(%{object_id: oid} = card, _by_id, att),
     do: object_equivalence_key(card, oid, att)
@@ -814,7 +765,7 @@ defmodule PremeAgents.ActionDedup do
   defp append_mana_cost_warnings(desc, _act, _by_id, nil, _life), do: desc
 
   defp append_mana_cost_warnings(desc, {:cast_spell, oid, opts}, by_id, profile, life) do
-    if alt_cast_method?(opts) do
+    if alt_cast_method?(opts) or non_front_cast_opts?(opts) do
       desc
     else
       annotate_spell_mana_warnings(desc, Map.get(by_id, oid), profile, life)
@@ -935,7 +886,7 @@ defmodule PremeAgents.ActionDedup do
           # the manland itself) forces it to tap itself to pay its own activation
           # cost, turning it into a tapped creature that cannot attack or block.
           anim_cost_mv = parse_activation_mana_value(ab_down)
-          avail = total_available_mana(proj, obj.controller_id)
+          avail = estimated_available_mana(proj, obj.controller_id)
 
           self_tap_useless? =
             not sac_outlet? and not Map.get(obj, :tapped?, false) and anim_cost_mv > 0 and
@@ -1624,16 +1575,6 @@ defmodule PremeAgents.ActionDedup do
 
   @other_cost_reduction_keywords [:affinity, :improvise, :undaunted, :prototype]
 
-  defp unpayable_unsure_cast?({:cast_spell, oid, opts}, by_id, budget) do
-    not alt_cast_method?(opts) and obj_unpayable?(Map.get(by_id, oid), budget)
-  end
-
-  defp unpayable_unsure_cast?({:cast_spell, oid}, by_id, budget) do
-    obj_unpayable?(Map.get(by_id, oid), budget)
-  end
-
-  defp unpayable_unsure_cast?(_action, _by_id, _budget), do: false
-
   defp alt_cast_method?(opts) when is_map(opts) do
     method = Map.get(opts, :using) || Map.get(opts, :method)
     method != nil and method != :normal
@@ -1646,88 +1587,11 @@ defmodule PremeAgents.ActionDedup do
 
   defp alt_cast_method?(_), do: false
 
-  defp obj_unpayable?(%{mana_cost: cost} = obj, budget) when is_map(cost) do
-    cond do
-      has_other_cost_reduction?(obj) ->
-        false
-
-      has_keyword?(obj, :convoke) ->
-        min_mana_value(cost) > budget.avail + budget.untapped_creatures
-
-      has_keyword?(obj, :delve) ->
-        generic = Map.get(cost, :generic, 0)
-        colored = min_mana_value(cost) - generic
-
-        missing_colored_pips?(cost, budget.color_caps) or
-          budget.avail < colored or
-          min_mana_value(cost) > budget.avail + min(generic, budget.gy_count)
-
-      true ->
-        min_mana_value(cost) > budget.avail or missing_colored_pips?(cost, budget.color_caps)
-    end
+  defp non_front_cast_opts?(opts) when is_map(opts) do
+    Map.get(opts, :face) not in [nil, 1] or Map.get(opts, :as) != nil
   end
 
-  defp obj_unpayable?(_, _budget), do: false
-
-  defp max_producible_by_color(profile, proj, pid) do
-    base =
-      Enum.reduce(Map.get(profile, :fixed, %{}), %{}, fn {sym, n}, acc ->
-        Map.update(acc, String.trim_trailing(sym, "*"), n, &(&1 + n))
-      end)
-
-    with_flex =
-      Enum.reduce(Map.get(profile, :flex, []), base, fn entry, acc ->
-        entry
-        |> String.split("/")
-        |> Enum.map(&String.trim_trailing(&1, "*"))
-        |> Enum.uniq()
-        |> Enum.reduce(acc, fn sym, m -> Map.update(m, sym, 1, &(&1 + 1)) end)
-      end)
-
-    with_bonus =
-      Enum.reduce(Map.get(profile, :bonus, []), with_flex, fn
-        {_name, sym, amt}, acc ->
-          Map.update(acc, String.trim_trailing(to_string(sym), "*"), amt, &(&1 + amt))
-
-        {_label, amt}, acc when is_integer(amt) ->
-          Map.update(acc, "any", amt, &(&1 + amt))
-
-        _, acc ->
-          acc
-      end)
-
-    sac_cap = estimate_sac_mana_upper_bound(proj, pid, Map.get(profile, :sac, []))
-
-    # Supply counts sources, so use it as a floor, never add it to the
-    # per-permanent estimates for multi-mana and sacrifice abilities.
-    player = proj.players[pid]
-    supply = player[:mana_supply] || %{}
-    pool = player[:mana_pool] || %{}
-
-    caps =
-      Enum.reduce([:W, :U, :B, :R, :G], with_bonus, fn c, caps ->
-        # A five-color source is already counted in both supply[c] and "any".
-        floor = max((supply[c] || 0) + (pool[c] || 0) - Map.get(with_bonus, "any", 0), 0)
-        Map.update(caps, Atom.to_string(c), floor, &max(&1, floor))
-      end)
-
-    Enum.reduce(Map.get(profile, :sac, []), caps, fn {_name, syms}, acc ->
-      Enum.reduce(List.wrap(syms), acc, fn sym, m ->
-        Map.update(m, String.trim_trailing(to_string(sym), "*"), sac_cap, &(&1 + sac_cap))
-      end)
-    end)
-  end
-
-  defp missing_colored_pips?(cost, caps) when is_map(cost) and is_map(caps) do
-    any_n = Map.get(caps, "any", 0)
-
-    Enum.any?([:W, :U, :B, :R, :G], fn c ->
-      need = Map.get(cost, c, 0)
-      is_integer(need) and need > 0 and Map.get(caps, Atom.to_string(c), 0) + any_n < need
-    end)
-  end
-
-  defp missing_colored_pips?(_, _), do: false
+  defp non_front_cast_opts?(_), do: false
 
   defp has_keyword?(obj, target) do
     Enum.any?(Map.get(obj, :keywords, []), fn
@@ -1750,16 +1614,6 @@ defmodule PremeAgents.ActionDedup do
         down = ab |> Map.get(:text, "") |> to_string() |> String.downcase()
         String.contains?(down, "less to cast") or String.contains?(down, "affinity for")
       end)
-  end
-
-  defp count_untapped_creatures(proj, player_id) do
-    proj
-    |> Map.get(:battlefield, [])
-    |> Enum.count(fn obj ->
-      obj.controller_id == player_id and
-        not Map.get(obj, :tapped?, false) and
-        :creature in Map.get(obj, :types, [])
-    end)
   end
 
   defp min_mana_value(cost) when is_map(cost) do

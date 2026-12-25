@@ -623,11 +623,8 @@ defmodule PremeAgents.ModelEnhancementsTest do
 
     legal = [:pass_priority | unsure]
 
-    assert ActionDedup.prune_unpayable_unsure(legal, unsure, proj_hand, "seat1") == [
-             :pass_priority,
-             {:cast_spell, 903, %{}},
-             {:cast_spell, 904, %{using: :morph}}
-           ]
+    # Engine-offered unsure_actions are preserved rather than dropped by projection estimates
+    assert ActionDedup.prune_unpayable_unsure(legal, unsure, proj_hand, "seat1") == legal
   end
 
   test "DecisionClient handles free Cascade casts, Jace Brainstorm put-backs, double-X caps, clean Pay labels, and summoning-sick Legend rule" do
@@ -922,7 +919,7 @@ defmodule PremeAgents.ModelEnhancementsTest do
     assert combat_view =~ "Goblin Bushwhacker 2/2 -> seat1 (YOU) (unblocked)"
     refute combat_view =~ "%{kind:"
 
-    # 4. Convoke & Delve affordability pruning in ActionDedup
+    # 4. Engine-offered unsure casts (e.g. Convoke/Delve) are preserved rather than dropped by estimates
     stoke =
       card(830, "Stoke the Flames",
         zone: :hand,
@@ -944,11 +941,10 @@ defmodule PremeAgents.ModelEnhancementsTest do
       |> put_in([:players, "seat1", :hand], [stoke, dig])
       |> put_in([:players, "seat1", :graveyard], [])
 
-    # base_proj has 2 untapped lands, 0 creatures, 0 gy -> both Stoke (4 > 2+0) and Dig (8 > 2+0) pruned
     unsure = [{:cast_spell, 830, %{}}, {:cast_spell, 831, %{}}]
 
     assert ActionDedup.prune_unpayable_unsure([:pass_priority | unsure], unsure, proj_cd, "seat1") ==
-             [:pass_priority]
+             [:pass_priority | unsure]
   end
 
   test "Iteration 1: mulligan counts, combat damage trample/multi-block, trigger ordering, symmetric attackers, target dedup, and SmartPass refinements" do
@@ -1854,12 +1850,13 @@ defmodule PremeAgents.ModelEnhancementsTest do
       base_proj(%{battlefield: [karplusan, %{karplusan | object_id: 1004}]})
       |> put_in([:players, "seat1", :hand], [lions, bolt])
 
+    # 1. prune_unpayable_unsure is conservative and preserves engine-offered unsure casts
     assert ActionDedup.prune_unpayable_unsure(
              [:pass_priority, {:cast_spell, 1002, %{}}, {:cast_spell, 1003, %{}}],
              [{:cast_spell, 1002, %{}}, {:cast_spell, 1003, %{}}],
              proj_rg,
              "seat1"
-           ) == [:pass_priority, {:cast_spell, 1003, %{}}]
+           ) == [:pass_priority, {:cast_spell, 1002, %{}}, {:cast_spell, 1003, %{}}]
 
     # 2. Pacifism pruned when opponent controls 0 creatures
     pacifism =
@@ -4828,7 +4825,7 @@ defmodule PremeAgents.ModelEnhancementsTest do
       )
 
     assert Enum.any?(deduped_morph, fn {_a, api, _p} ->
-             api =~ "Turn [#1410] face up -> Exalted Angel (4/5)!"
+             api =~ "turn_face_up" and api =~ "#1410" and api =~ "Exalted Angel"
            end)
 
     # 3. Empty-board Oblivion Ring pruning
@@ -5288,8 +5285,7 @@ defmodule PremeAgents.ModelEnhancementsTest do
     actions = [:pass_priority, cast_ezuri, cast_crater]
 
     kept = ActionDedup.prune_unpayable_unsure(actions, [cast_ezuri, cast_crater], proj, "seat1")
-    assert cast_ezuri in kept
-    refute cast_crater in kept
+    assert kept == actions
   end
 
   test "combat roles and graveyard owners distinguish otherwise identical options" do
@@ -5377,7 +5373,7 @@ defmodule PremeAgents.ModelEnhancementsTest do
     assert text =~ "gained 1 life (now 16)"
   end
 
-  test "one flexible source plus colorless mana cannot cover two red pips" do
+  test "prune_unpayable_unsure preserves unsure casts without claiming unpayability from projection estimates" do
     src =
       card(900, "Prism", zone: :battlefield, types: [:artifact])
       |> Map.put(:repeatable_mana_colors, [:any, :R, :G, :B, :W, :U])
@@ -5391,7 +5387,7 @@ defmodule PremeAgents.ModelEnhancementsTest do
       |> put_in([:players, "seat1", :mana_supply], %{untapped_sources: 1, R: 1, any: 1})
 
     cast = {:cast_spell, 901, %{}}
-    assert [] == ActionDedup.prune_unpayable_unsure([cast], [cast], proj, "seat1")
+    assert [cast] == ActionDedup.prune_unpayable_unsure([cast], [cast], proj, "seat1")
   end
 
   test "stack targets keep otherwise identical objects separate during deduplication" do
@@ -5557,17 +5553,19 @@ defmodule PremeAgents.ModelEnhancementsTest do
                "seat1"
              )
 
-    # 3. mana_supply acts as a floor, NOT additive: 1 Mountain + supply R=1 + floating {C} cannot pay {R}{R}.
+    # 3. mana_summary / estimated_available_mana count floating pool mana once (no double-counting).
     no_double_count =
       base_proj(%{battlefield: [mtn]})
       |> put_in([:players, "seat1", :hand], [rr_spell])
       |> put_in([:players, "seat1", :mana_pool], %{C: 1})
       |> put_in([:players, "seat1", :mana_supply], %{untapped_sources: 1, R: 1})
 
-    assert [] ==
+    assert ActionDedup.estimated_available_mana(no_double_count, "seat1") == 2
+
+    assert [cast_rr] ==
              ActionDedup.prune_unpayable_unsure([cast_rr], [cast_rr], no_double_count, "seat1")
 
-    # 4. Five-color source ("any") + opaque second R source in supply covers {R}{R} but not {R}{R}{R}.
+    # 4. Five-color source ("any") + supply preserves unsure casts without heuristic drops.
     prism =
       card(914, "Prism", zone: :battlefield, types: [:artifact])
       |> Map.put(:repeatable_mana_colors, [:any, :R, :G, :B, :W, :U])
@@ -5578,7 +5576,7 @@ defmodule PremeAgents.ModelEnhancementsTest do
       |> put_in([:players, "seat1", :mana_pool], %{C: 1})
       |> put_in([:players, "seat1", :mana_supply], %{untapped_sources: 2, R: 2, any: 1})
 
-    assert [cast_rr] ==
+    assert [cast_rr, cast_rrr] ==
              ActionDedup.prune_unpayable_unsure(
                [cast_rr, cast_rrr],
                [cast_rr, cast_rrr],

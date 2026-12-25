@@ -1588,7 +1588,7 @@ defmodule PremeAgents.DecisionClient do
     opp_life = if opp_id, do: get_in(proj, [:players, opp_id, :life]), else: nil
 
     opp_untapped =
-      if opp_id, do: StateFormatter.count_untapped_mana_sources(proj, opp_id), else: nil
+      if opp_id, do: ActionDedup.estimated_available_mana(proj, opp_id), else: nil
 
     by_id = StateFormatter.index_objects(proj)
 
@@ -2495,7 +2495,7 @@ defmodule PremeAgents.DecisionClient do
 
     if String.contains?(text, "counter target") and String.contains?(text, "pays {x}") do
       opp_id = Enum.find(Map.get(proj, :turn_order, []), &(&1 != proj.viewer_id))
-      opp_u = if opp_id, do: StateFormatter.count_untapped_mana_sources(proj, opp_id), else: 0
+      opp_u = if opp_id, do: ActionDedup.estimated_available_mana(proj, opp_id), else: 0
       needed = opp_u + 1
 
       if needed <= max_x do
@@ -7332,10 +7332,32 @@ defmodule PremeAgents.DecisionClient do
   defp pretty_legal_action(:pass_priority, _proj), do: "Pass priority"
 
   defp pretty_legal_action({:play_land, oid}, proj),
-    do: "Play #{pretty_obj_name(StateFormatter.find_object(proj, oid), oid)}"
+    do: pretty_legal_action({:play_land, oid, %{}}, proj)
+
+  defp pretty_legal_action({:play_land, oid, opts}, proj) when is_map(opts) do
+    obj = StateFormatter.find_object(proj, oid)
+    name = pretty_obj_name(obj, oid)
+    face_part = pretty_face_label(obj, Map.get(opts, :face), false)
+    with_part = pretty_with_label(proj, Map.get(opts, :with))
+    "Play #{name}#{face_part}#{with_part}"
+  end
 
   defp pretty_legal_action({:play_land, oid, _opts}, proj),
     do: "Play #{pretty_obj_name(StateFormatter.find_object(proj, oid), oid)}"
+
+  defp pretty_legal_action({:cast_spell, oid}, proj),
+    do: pretty_legal_action({:cast_spell, oid, %{}}, proj)
+
+  defp pretty_legal_action({:cast_spell, oid, opts}, proj) when is_map(opts) do
+    obj = StateFormatter.find_object(proj, oid)
+    name = pretty_obj_name(obj, oid)
+    base = format_cast_label(name, cast_method(opts))
+    face_part = pretty_face_label(obj, Map.get(opts, :face), true)
+    extra_part = pretty_extra_label(Map.get(opts, :extra))
+    as_part = if as_val = Map.get(opts, :as), do: " as #{as_val}", else: ""
+    with_part = pretty_with_label(proj, Map.get(opts, :with))
+    "#{base}#{face_part}#{extra_part}#{as_part}#{with_part}"
+  end
 
   defp pretty_legal_action({:cast_spell, oid, opts}, proj) do
     name = pretty_obj_name(StateFormatter.find_object(proj, oid), oid)
@@ -7359,9 +7381,46 @@ defmodule PremeAgents.DecisionClient do
 
   defp format_cast_label(name, :flashback), do: "Flashback #{name}"
   defp format_cast_label(name, :morph), do: "Cast #{name} (Morph {3})"
+  defp format_cast_label(name, :megamorph), do: "Cast #{name} (Megamorph {3})"
+  defp format_cast_label(name, :disguise), do: "Cast #{name} (Disguise {3})"
   defp format_cast_label(name, :alternative), do: "Cast #{name} (alt cost)"
   defp format_cast_label(name, :without_paying), do: "Cast #{name} (free)"
+
+  defp format_cast_label(name, method) when is_atom(method) and method not in [nil, :normal],
+    do: "Cast #{name} (via #{method})"
+
   defp format_cast_label(name, _), do: "Cast #{name}"
+
+  defp pretty_face_label(_obj, faces, true) when is_list(faces) and length(faces) > 1,
+    do: " (fused)"
+
+  defp pretty_face_label(obj, face, _spell?) when is_integer(face) and face > 1 do
+    case obj && is_list(obj[:names]) && Enum.at(obj[:names], face - 1) do
+      fname when is_binary(fname) and fname != "" -> " (face #{face}: #{fname})"
+      _ -> " (face #{face})"
+    end
+  end
+
+  defp pretty_face_label(%{names: [f1, _ | _]}, face, true)
+       when face in [nil, 1] and is_binary(f1) and f1 != "" do
+    " (face 1: #{f1})"
+  end
+
+  defp pretty_face_label(_, _, _), do: ""
+
+  defp pretty_extra_label(list) when is_list(list) and list != [],
+    do: " + #{Enum.join(list, ",")}"
+
+  defp pretty_extra_label(_), do: ""
+
+  defp pretty_with_label(_proj, nil), do: ""
+
+  defp pretty_with_label(proj, with_oid) do
+    case StateFormatter.find_object(proj, with_oid) do
+      %{name: name} when is_binary(name) and name != "" -> " with #{name} [##{with_oid}]"
+      _ -> " with ##{with_oid}"
+    end
+  end
 
   defp find_ability_text(%{abilities: abs}, ab_id) when is_list(abs) do
     Enum.find_value(abs, fn ab -> if Map.get(ab, :id) == ab_id, do: Map.get(ab, :text) end)

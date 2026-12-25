@@ -1379,13 +1379,7 @@ defmodule PremeAgents.Recorder do
 
   defp legal_actions_with_unsure(state, pid) do
     {legal, stats} = Engine.legal_actions_with_stats(state.engine_state, pid)
-    seat_proj = Projection.for_player(state.engine_state, pid)
-
-    filtered =
-      legal
-      |> Enum.reject(&MapSet.member?(state.cancelled_actions, &1))
-      |> PremeAgents.ActionDedup.prune_unpayable_unsure(stats.unsure_actions, seat_proj, pid)
-
+    filtered = Enum.reject(legal, &MapSet.member?(state.cancelled_actions, &1))
     {filtered, stats.unsure_actions}
   end
 
