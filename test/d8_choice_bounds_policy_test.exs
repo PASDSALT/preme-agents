@@ -257,6 +257,13 @@ defmodule PremeAgents.D8ChoiceBoundsPolicyTest do
     assert {:committed, 2} = commit_x_counter(st2, pr2.id, bolt2, 1)
     assert {:error, :insufficient_mana} = commit_x_counter(st2, pr2.id, bolt2, 2)
 
+    policy = PremeAgents.Policy.new_ctx(backend: :heuristic)
+    raw = Projection.describe_prompt(st2, "seat2")
+    prepared = PremeAgents.Policy.prepare_prompt(st2, "seat2", raw, policy)
+    assert prepared.disposition == :decide
+    assert prepared.prompt == pr2
+    assert {1, _} = PremeAgents.Policy.answer_prompt(proj2, prepared.prompt, [], policy)
+
     assert pr2.payment_bounds.reachable_values == [0, 1]
     assert pr2.payment_bounds.upper_bound == 1
     assert pr2.payment_bounds.upper_bound_proof == :payment_bound

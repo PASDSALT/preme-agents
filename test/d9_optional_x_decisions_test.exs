@@ -1426,4 +1426,137 @@ defmodule PremeAgents.D9OptionalXDecisionsTest do
     assert {:optional_x_payment_rejected, {:auto_pay_optional_x, 1, :auto}, :insufficient_mana} =
              runner_res.outcome
   end
+
+  test "prepared Runner limits payment menus per seat and executes the selected policy" do
+    tombs = Enum.map(1..6, &synthetic_tomb/1)
+    surge = optional_x_spell("Tomb Surge", [{:mana, %{X: 1}}])
+    {store, pool, deck} = deck_fixture(tombs, surge, "runner")
+    cards = PremeAgents.Decks.expand_for_engine(deck, pool)
+    decks = %{"seat1" => cards, "seat2" => cards}
+
+    for {sources, pattern, expected} <- [
+          {:auto, ~r/Pay X = 0/, {:auto_pay_optional_x, 0, :auto}},
+          {:lands_only, ~r/Decline payment/, :decline},
+          {:all_sources, ~r/Pay X = 2/, {:auto_pay_optional_x, 2, :all_sources}}
+        ] do
+      scorer = game_numbered_selector("Synthetic Tomb", "Tomb Surge", pattern, self())
+      ctx = Policy.new_ctx(backend: :local, optional_x_sources: sources, local_scorer: scorer)
+      other = Policy.new_ctx(backend: :heuristic, optional_x_sources: :all_sources)
+
+      game =
+        Runner.play_game(%{store: store}, decks,
+          seed: 2,
+          max_turns: 2,
+          turn_order: ["seat1", "seat2"],
+          check_invariants?: false,
+          prepare_prompt: %{
+            "seat1" => &Policy.prepare_prompt/4,
+            "seat2" => &Policy.prepare_prompt/4
+          },
+          policies: %{"seat1" => {Policy, ctx}, "seat2" => {Policy, other}}
+        )
+
+      assert game.status == :turn_limit
+      assert_received {:selector_menu, %{kind: :pay_optional_cost, labels: labels}}
+      if sources == :auto, do: assert(Enum.sort(labels) == ["Decline payment", "Pay X = 0"])
+
+      entry =
+        Enum.find(
+          game.attempts,
+          &(&1.player_id == "seat1" and &1.prompt_kind == :pay_optional_cost)
+        )
+
+      assert entry.outcome == :ok
+
+      if expected == :decline do
+        assert {:respond, _, false} = entry.action
+      else
+        assert entry.action == expected
+      end
+
+      drain_menus()
+
+      {:ok, recording, diagnostics} =
+        Recorder.record_with_diagnostics(deck, deck,
+          seed: 2,
+          max_turns: 2,
+          card_store: store,
+          pool: pool,
+          seat1_backend: :local,
+          seat1_client_opts: [optional_x_sources: sources, local_scorer: scorer],
+          seat2_backend: :heuristic
+        )
+
+      assert_received {:selector_menu, %{kind: :pay_optional_cost, labels: ^labels}}
+
+      recorded =
+        Enum.find(
+          diagnostics.attempts,
+          &(&1.player_id == "seat1" and &1.prompt_kind == :pay_optional_cost)
+        )
+
+      beat = Enum.find(recording.beats, &(&1.decision && &1.decision.id == recorded.decision_ref))
+      assert recorded.action == entry.action
+      assert recorded.outcome == entry.outcome
+      assert beat.decision.attempted_action == entry.action
+      assert beat.decision.applied_action == entry.action
+      drain_menus()
+    end
+
+    exclude = fn state, pid, prompt, ctx ->
+      if prompt.kind == :pay_optional_cost do
+        tomb =
+          Enum.find(
+            Projection.for_player(state, pid).battlefield,
+            &(&1.controller_id == pid and String.starts_with?(&1.name, "Synthetic Tomb"))
+          )
+
+        send(self(), {:excluded, tomb.object_id})
+        Policy.prepare_prompt(state, pid, prompt, %{ctx | manland_exclude_oid: tomb.object_id})
+      else
+        Policy.prepare_prompt(state, pid, prompt, ctx)
+      end
+    end
+
+    ctx =
+      Policy.new_ctx(
+        backend: :local,
+        optional_x_sources: :all_sources,
+        local_scorer:
+          game_numbered_selector("Synthetic Tomb", "Tomb Surge", ~r/Pay X = 0/, self())
+      )
+
+    game =
+      Runner.play_game(%{store: store}, decks,
+        seed: 2,
+        max_turns: 2,
+        turn_order: ["seat1", "seat2"],
+        prepare_prompt: %{"seat1" => exclude},
+        policies: %{
+          "seat1" => {Policy, ctx},
+          "seat2" => {Policy, Policy.new_ctx(backend: :heuristic)}
+        }
+      )
+
+    assert_received {:excluded, oid}
+    assert_received {:selector_menu, %{kind: :pay_optional_cost, labels: labels}}
+    assert Enum.sort(labels) == ["Decline payment", "Pay X = 0"]
+
+    entry =
+      Enum.find(
+        game.attempts,
+        &(&1.player_id == "seat1" and &1.prompt_kind == :pay_optional_cost)
+      )
+
+    assert entry.manland_exclude_oid == oid
+    assert entry.outcome == :ok
+  end
+
+  defp drain_menus do
+    receive do
+      {:selector_menu, _} -> drain_menus()
+    after
+      0 -> :ok
+    end
+  end
 end

@@ -170,3 +170,23 @@ shortened or contain duplicate labels. The separate `chosen_key` records
 the final choice after any decision rules. The `summoning_sick_ids` field
 preserves the public annotations used by the player at decision time.
 Older replays may lack these optional fields.
+
+### Trusted Runner integration
+
+With a PREME version supporting seat preparation, install the host hook
+explicitly for each participating seat. For local development set PREME_PATH
+to the corresponding engine checkout.
+
+```elixir
+ctx = PremeAgents.Policy.new_ctx(backend: :heuristic, optional_x_sources: :auto)
+Preme.Playtest.Runner.play_game(%{store: store}, decks,
+  policies: %{a: {PremeAgents.Policy, ctx}, b: {Preme.Playtest.Policy.Heuristic, %{}}},
+  prepare_prompt: %{a: &PremeAgents.Policy.prepare_prompt/4})
+```
+
+The trusted function receives live state and only its own seat context.
+Keep both away from selectors and logging. The hook adds payment facts to
+the projected offer. Runner skips selection for proven answers and enabled
+strategic shortcuts. Set optional_x_sources per seat to :auto (default),
+:lands_only or explicitly :all_sources. Set manland_exclude_oid in that
+context for optional payments. Without the hook the policy uses estimates.
