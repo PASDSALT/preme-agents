@@ -13,7 +13,6 @@ defmodule PremeAgents.Recorder do
   alias Preme.Engine
   alias Preme.PaymentPlanner
   alias Preme.Playtest.Attempt
-  alias Preme.Playtest.Policy.Heuristic
   alias Preme.Playtest.Session
   alias Preme.Projection
   alias Preme.Prompt
@@ -253,7 +252,7 @@ defmodule PremeAgents.Recorder do
     end
   end
 
-  defp handle_prompt(state, pid, _seat_proj, prompt) do
+  defp handle_prompt(state, pid, seat_proj, prompt) do
     case SmartPass.forced_prompt_answer(prompt) do
       {:ok, ans} ->
         apply_and_commit_auto(state, pid, {:respond, prompt.id, ans}, :auto_prompt)
@@ -264,25 +263,35 @@ defmodule PremeAgents.Recorder do
             card_store: state.card_store
           )
 
-        cond do
-          state.smart_pass? and match?({:ok, _}, SmartPass.strategic_shortcut_answer(prompt)) ->
-            {:ok, ans} = SmartPass.strategic_shortcut_answer(prompt)
+        case PaymentBounds.forced_answer(prompt) do
+          {:ok, :cancel} ->
+            cancel_unpayable_prompt(state, pid, prompt)
+
+          {:ok, ans} ->
             apply_and_commit_auto(state, pid, {:respond, prompt.id, ans}, :auto_prompt)
 
-          prompt.kind == :pay_optional_cost and not optional_cost_payable?(prompt) ->
-            apply_and_commit_auto(state, pid, {:respond, prompt.id, false}, :auto_prompt)
+          :none ->
+            shortcut =
+              if state.smart_pass?,
+                do: SmartPass.strategic_shortcut_answer(prompt),
+                else: :none
 
-          true ->
-            dispatch_model_prompt(state, pid, prompt)
+            case shortcut do
+              {:ok, ans} ->
+                apply_and_commit_auto(state, pid, {:respond, prompt.id, ans}, :auto_prompt)
+
+              :none ->
+                dispatch_model_prompt(state, pid, seat_proj, prompt)
+            end
         end
     end
   end
 
-  defp dispatch_model_prompt(state, pid, prompt) do
+  defp dispatch_model_prompt(state, pid, seat_proj, prompt) do
     case narrow_hybrid_prompt(state, pid, prompt) do
       {:auto, only_alt} -> apply_hybrid_and_drain(state, pid, prompt, only_alt)
-      :cancel -> cancel_unpayable_hybrid_prompt(state, pid, prompt)
-      narrowed_prompt -> decide_and_apply_prompt(state, pid, narrowed_prompt)
+      :cancel -> cancel_unpayable_prompt(state, pid, prompt)
+      narrowed_prompt -> decide_and_apply_prompt(state, pid, seat_proj, narrowed_prompt)
     end
   end
 
@@ -306,8 +315,7 @@ defmodule PremeAgents.Recorder do
     stop_as_draw(state, "stalled")
   end
 
-  defp decide_and_apply_prompt(state, pid, prompt) do
-    seat_proj = Projection.for_player(state.engine_state, pid)
+  defp decide_and_apply_prompt(state, pid, seat_proj, prompt) do
     recent = Map.get(state.recent_events_by_player, pid, [])
 
     ctx =
@@ -336,24 +344,51 @@ defmodule PremeAgents.Recorder do
     if prompt.kind == :pay_optional_cost and answer == true and
          Preme.Prompt.PaymentSpec.from_state(state.engine_state, pid, []) !=
            {:error, :no_pending_payment} do
-      handle_pay_optional_cost(state, pid, prompt, tagged_trace, decision_id, attempted)
-    else
-      candidates = build_prompt_candidates(seat_proj, prompt, answer, state.cancelled_actions)
-
-      try_prompt_candidates(
+      handle_pay_optional_cost(
         state,
         pid,
+        seat_proj,
         prompt,
-        candidates,
         tagged_trace,
         decision_id,
-        attempted,
-        []
+        attempted
       )
+    else
+      if MapSet.member?(state.cancelled_actions, {:prompt_answer, prompt.id, answer}) do
+        fallbacks =
+          DecisionClient.fallback_prompt_candidates(seat_proj, prompt, answer)
+          |> reject_cancelled_prompt_answers(prompt.id, state.cancelled_actions)
+
+        try_prompt_candidates(
+          state,
+          pid,
+          seat_proj,
+          prompt,
+          fallbacks,
+          tagged_trace,
+          decision_id,
+          attempted,
+          [],
+          true
+        )
+      else
+        try_prompt_candidates(
+          state,
+          pid,
+          seat_proj,
+          prompt,
+          [{answer, :model}],
+          tagged_trace,
+          decision_id,
+          attempted,
+          [],
+          false
+        )
+      end
     end
   end
 
-  defp handle_pay_optional_cost(state, pid, prompt, trace, decision_id, attempted) do
+  defp handle_pay_optional_cost(state, pid, seat_proj, prompt, trace, decision_id, attempted) do
     case run_session_action(state, pid, :auto_pay_optional,
            source: :policy,
            decision_ref: decision_id
@@ -368,12 +403,14 @@ defmodule PremeAgents.Recorder do
         try_prompt_candidates(
           state,
           pid,
+          seat_proj,
           prompt,
           [{true, :fallback_true}, {false, :fallback_decline}],
           trace,
           decision_id,
           attempted,
-          [rej]
+          [rej],
+          true
         )
 
       {:crash, state, _reason, _rec} ->
@@ -381,38 +418,23 @@ defmodule PremeAgents.Recorder do
     end
   end
 
-  defp build_prompt_candidates(seat_proj, prompt, answer, cancelled) do
-    {heur_ans, _} = Heuristic.answer_prompt(seat_proj, prompt, [], %{})
-
-    extras =
-      case prompt.kind do
-        :choose_cast_from_exile -> [{heur_ans, :heuristic}, {:done, :empty}]
-        :choose_squad -> [{heur_ans, :heuristic}, {0, :empty}]
-        :pay_optional_cost -> [{heur_ans, :heuristic}, {false, :empty}]
-        :confirm_may -> [{heur_ans, :heuristic}, {false, :empty}]
-        :declare_blockers -> [{heur_ans, :heuristic}, {%{}, :empty}]
-        :declare_attackers -> [{heur_ans, :heuristic}, {%{}, :empty}]
-        _ -> [{heur_ans, :heuristic}]
-      end
-
-    cancel_opt = if engine_prompt_cancellable?(prompt), do: [{:cancel, :cancel}], else: []
-
-    ([{answer, :model}] ++ extras ++ cancel_opt)
-    |> Enum.uniq_by(&elem(&1, 0))
-    |> Enum.reject(fn {ans, _src} ->
-      MapSet.member?(cancelled, {:prompt_answer, prompt.id, ans})
+  defp reject_cancelled_prompt_answers(candidates, prompt_id, cancelled) do
+    Enum.reject(candidates, fn {ans, _src} ->
+      MapSet.member?(cancelled, {:prompt_answer, prompt_id, ans})
     end)
   end
 
   defp try_prompt_candidates(
          state,
          _pid,
+         _seat_proj,
          prompt,
          [],
          trace,
          _decision_id,
          attempted,
-         rejections_rev
+         rejections_rev,
+         _fallbacks_loaded?
        ) do
     rejs = Enum.reverse(rejections_rev)
 
@@ -440,12 +462,14 @@ defmodule PremeAgents.Recorder do
   defp try_prompt_candidates(
          state,
          pid,
+         seat_proj,
          prompt,
          [{ans, cand_source} | rest],
          trace,
          decision_id,
          attempted,
-         rejections_rev
+         rejections_rev,
+         fallbacks_loaded?
        ) do
     state =
       if prompt.kind == :choose_cast_from_exile and ans != :done,
@@ -486,15 +510,28 @@ defmodule PremeAgents.Recorder do
           candidate_source: cand_source
         }
 
+        {next_rest, next_loaded?} =
+          if rest == [] and not fallbacks_loaded? do
+            fallbacks =
+              DecisionClient.fallback_prompt_candidates(seat_proj, prompt, ans)
+              |> reject_cancelled_prompt_answers(prompt.id, state.cancelled_actions)
+
+            {fallbacks, true}
+          else
+            {rest, fallbacks_loaded?}
+          end
+
         try_prompt_candidates(
           state,
           pid,
+          seat_proj,
           prompt,
-          rest,
+          next_rest,
           trace,
           decision_id,
           attempted,
-          [rej | rejections_rev]
+          [rej | rejections_rev],
+          next_loaded?
         )
 
       {:crash, state, _reason, _rec} ->
@@ -1333,10 +1370,6 @@ defmodule PremeAgents.Recorder do
     seat_opts ++ recorder_opts
   end
 
-  defp optional_cost_payable?(prompt) do
-    not PaymentBounds.definitely_unpayable?(Map.get(prompt, :payment_bounds))
-  end
-
   defp narrow_hybrid_prompt(
          state,
          pid,
@@ -1352,7 +1385,7 @@ defmodule PremeAgents.Recorder do
 
   defp narrow_hybrid_prompt(_state, _pid, prompt), do: prompt
 
-  defp cancel_unpayable_hybrid_prompt(state, pid, prompt) do
+  defp cancel_unpayable_prompt(state, pid, prompt) do
     cancelled_action = state.last_decision_action
 
     case run_session_action(state, pid, {:respond, prompt.id, :cancel}, source: :auto_cancel) do
@@ -1361,10 +1394,10 @@ defmodule PremeAgents.Recorder do
         commit_beat(next_state, [frame], logs, nil, events)
 
       {:error, state, reason, _rec} ->
-        stop_as_draw(state, "cancel hybrid error: #{inspect(reason)}")
+        stop_as_draw(state, "cancel #{prompt.kind} error: #{inspect(reason)}")
 
       {:crash, state, reason, _rec} ->
-        stop_as_crash(state, "cancel hybrid crash: #{inspect(reason)}")
+        stop_as_crash(state, "cancel #{prompt.kind} crash: #{inspect(reason)}")
     end
   end
 

@@ -16,6 +16,7 @@ defmodule PremeAgents.DecisionClient do
   alias PremeAgents.ActionDedup
   alias PremeAgents.CoordinatedDecision
   alias PremeAgents.ModelContext
+  alias PremeAgents.PaymentBounds
 
   @gemini_endpoint ~c"https://generativelanguage.googleapis.com/v1beta/decisions"
   @jev_endpoint ~c"https://api.typesafe.ai/v1/systemone"
@@ -454,30 +455,80 @@ defmodule PremeAgents.DecisionClient do
   def answer_prompt(proj, %{kind: kind} = prompt, recent_events, ctx) do
     reject_broadcast_projection!(proj, "DecisionClient.answer_prompt/4")
 
-    if ctx.backend == :heuristic do
-      answer_prompt_heuristic(proj, prompt, recent_events, ctx)
-    else
-      proj = stable_keywords(proj)
-      prompt = sort_single_prompt_keywords(prompt)
-      opts = prompt[:options] || %{}
-      ctx = Map.merge(ctx, %{current_proj: proj, current_kind: kind, current_items: nil})
+    case PaymentBounds.forced_answer(prompt) do
+      {:ok, forced} ->
+        {forced, nil, ctx}
 
-      view_ctx =
-        ctx
-        |> Map.put(:include_my_library?, kind in @library_relevant_prompts)
-        |> Map.put(:include_opp_unseen?, kind in @opp_unseen_relevant_prompts)
+      :none ->
+        if ctx.backend == :heuristic do
+          answer_prompt_heuristic(proj, prompt, recent_events, ctx)
+        else
+          proj = stable_keywords(proj)
+          prompt = sort_single_prompt_keywords(prompt)
+          opts = prompt[:options] || %{}
+          ctx = Map.merge(ctx, %{current_proj: proj, current_kind: kind, current_items: nil})
 
-      input =
-        (ModelContext.format_view(proj, view_ctx, recent_events) <>
-           "\n\nPENDING PROMPT (#{kind}): #{Map.get(prompt, :message, "")}")
-        |> append_earlier_choices(Map.get(opts, :earlier_choices), proj)
+          view_ctx =
+            ctx
+            |> Map.put(:include_my_library?, kind in @library_relevant_prompts)
+            |> Map.put(:include_opp_unseen?, kind in @opp_unseen_relevant_prompts)
 
-      fallback = fn c ->
-        heuristic_prompt(proj, prompt, recent_events, bump_fallback(c))
+          input =
+            (ModelContext.format_view(proj, view_ctx, recent_events) <>
+               "\n\nPENDING PROMPT (#{kind}): #{Map.get(prompt, :message, "")}")
+            |> append_earlier_choices(Map.get(opts, :earlier_choices), proj)
+
+          fallback = fn c ->
+            heuristic_prompt(proj, prompt, recent_events, bump_fallback(c))
+          end
+
+          dispatch_prompt(kind, proj, prompt, opts, input, ctx, fallback)
+        end
+    end
+  end
+
+  @doc false
+  @spec fallback_prompt_candidates(map(), map(), term()) :: [{term(), atom()}]
+  def fallback_prompt_candidates(
+        proj,
+        %{kind: kind, payment_bounds: %{kind: kind} = bounds} = prompt,
+        rejected_answer
+      )
+      when kind in [:choose_x, :choose_squad] do
+    plan = numeric_choice_plan(kind, proj, prompt, bounds)
+    pref = raw_heuristic_preference(proj, prompt)
+    reachable = rank_numeric_values(plan.reachable, pref)
+    unknown = rank_numeric_values(plan.unknown_offered, pref)
+
+    numeric_cands =
+      Enum.map(reachable ++ unknown, fn v -> {v, :heuristic} end)
+
+    cancel_opt = if Map.get(prompt, :cancellable?, false), do: [{:cancel, :cancel}], else: []
+
+    (numeric_cands ++ cancel_opt)
+    |> Enum.uniq_by(&elem(&1, 0))
+    |> Enum.reject(fn {ans, _src} -> ans == rejected_answer end)
+  end
+
+  def fallback_prompt_candidates(proj, prompt, rejected_answer) do
+    {heur_ans, _} = heuristic_prompt(proj, prompt, [], %{})
+
+    extras =
+      case prompt.kind do
+        :choose_cast_from_exile -> [{heur_ans, :heuristic}, {:done, :empty}]
+        :choose_squad -> [{heur_ans, :heuristic}, {0, :empty}]
+        :pay_optional_cost -> [{heur_ans, :heuristic}, {false, :empty}]
+        :confirm_may -> [{heur_ans, :heuristic}, {false, :empty}]
+        :declare_blockers -> [{heur_ans, :heuristic}, {%{}, :empty}]
+        :declare_attackers -> [{heur_ans, :heuristic}, {%{}, :empty}]
+        _ -> [{heur_ans, :heuristic}]
       end
 
-      dispatch_prompt(kind, proj, prompt, opts, input, ctx, fallback)
-    end
+    cancel_opt = if Map.get(prompt, :cancellable?, false), do: [{:cancel, :cancel}], else: []
+
+    (extras ++ cancel_opt)
+    |> Enum.uniq_by(&elem(&1, 0))
+    |> Enum.reject(fn {ans, _src} -> ans == rejected_answer end)
   end
 
   # --- Prompt Dispatch ---
@@ -1294,80 +1345,7 @@ defmodule PremeAgents.DecisionClient do
          ctx,
          fallback
        ) do
-    min_x = bounds.min
-    avail = ActionDedup.estimated_available_mana(proj, proj.viewer_id)
-    {est_max_x, _cost_note} = affordable_x_bounds(proj, opts, min_x, avail)
-
-    unknown_offered =
-      conservative_unknown_values(
-        bounds.unknown_values,
-        bounds.reachable_values,
-        est_max_x,
-        min_x
-      )
-
-    offered =
-      (Enum.map(bounds.reachable_values, &{&1, :reachable}) ++
-         Enum.map(unknown_offered, &{&1, :unknown}))
-      |> Enum.sort_by(&elem(&1, 0))
-
-    question = Map.get(prompt, :message) || "Choose value for X"
-
-    proven_unique? =
-      Map.get(bounds, :proven?, false) and
-        not bounds.has_unknown? and
-        not bounds.truncated? and
-        not bounds.unexamined_above?
-
-    cond do
-      offered == [] ->
-        handle_empty_numeric_menu(
-          proj,
-          prompt,
-          bounds,
-          :choose_x,
-          "x_val",
-          question,
-          min_x,
-          ctx,
-          fallback
-        )
-
-      true ->
-        items =
-          Enum.map(offered, fn
-            {x, :reachable} -> {x, "X = #{x}", "X = #{x}"}
-            {x, :unknown} -> {x, "X = #{x} (unverified)", "X = #{x} (unverified)"}
-          end)
-
-        incomplete_reason =
-          case offered do
-            [{only_x, status}] when not proven_unique? ->
-              incomplete_singleton_reason("X", bounds, only_x, status)
-
-            _ ->
-              nil
-          end
-
-        x_counter_hint =
-          if Map.get(ctx, :tactical_hints?, true) and bounds.exact_max? and
-               is_integer(bounds.max_proven_value),
-             do: soft_x_counter_hint(proj, opts, bounds.max_proven_value),
-             else: ""
-
-        qspec = %{
-          proj: proj,
-          input: input,
-          qkey: "x_val",
-          kind: :choose_x,
-          question: question,
-          incomplete_search_reason: incomplete_reason,
-          instructions:
-            choose_x_bounds_instructions(bounds, unknown_offered, avail) <> x_counter_hint
-        }
-
-        ask_choice(qspec, items, ctx, fallback)
-    end
+    answer_bounded_numeric_model(:choose_x, proj, prompt, opts, bounds, input, ctx, fallback)
   end
 
   defp dispatch_prompt(:choose_x, proj, prompt, opts, input, ctx, fallback) do
@@ -1412,77 +1390,7 @@ defmodule PremeAgents.DecisionClient do
          ctx,
          fallback
        ) do
-    min_s = bounds.min
-    est_max_s = estimate_squad_max(proj, opts, min_s)
-
-    unknown_offered =
-      conservative_unknown_values(
-        bounds.unknown_values,
-        bounds.reachable_values,
-        est_max_s,
-        min_s
-      )
-
-    offered =
-      (Enum.map(bounds.reachable_values, &{&1, :reachable}) ++
-         Enum.map(unknown_offered, &{&1, :unknown}))
-      |> Enum.sort_by(&elem(&1, 0))
-
-    question = Map.get(prompt, :message) || "Choose squad count"
-
-    proven_unique? =
-      Map.get(bounds, :proven?, false) and
-        not bounds.has_unknown? and
-        not bounds.truncated? and
-        not bounds.unexamined_above?
-
-    cond do
-      offered == [] ->
-        handle_empty_numeric_menu(
-          proj,
-          prompt,
-          bounds,
-          :choose_squad,
-          "squad",
-          question,
-          min_s,
-          ctx,
-          fallback
-        )
-
-      true ->
-        items =
-          Enum.map(offered, fn
-            {n, :reachable} ->
-              lbl = format_squad_label(n, false)
-              {n, lbl, lbl}
-
-            {n, :unknown} ->
-              lbl = format_squad_label(n, true)
-              {n, lbl, lbl}
-          end)
-
-        incomplete_reason =
-          case offered do
-            [{only_s, status}] when not proven_unique? ->
-              incomplete_singleton_reason("Squad", bounds, only_s, status)
-
-            _ ->
-              nil
-          end
-
-        qspec = %{
-          proj: proj,
-          input: input,
-          qkey: "squad",
-          kind: :choose_squad,
-          question: question,
-          incomplete_search_reason: incomplete_reason,
-          instructions: choose_squad_bounds_instructions(bounds, unknown_offered, opts)
-        }
-
-        ask_choice(qspec, items, ctx, fallback)
-    end
+    answer_bounded_numeric_model(:choose_squad, proj, prompt, opts, bounds, input, ctx, fallback)
   end
 
   defp dispatch_prompt(:choose_squad, proj, prompt, opts, input, ctx, fallback) do
@@ -1675,16 +1583,295 @@ defmodule PremeAgents.DecisionClient do
   defp format_squad_label(n, false), do: "Squad = #{n} (+#{n} copies)"
   defp format_squad_label(n, true), do: "Squad = #{n} (+#{n} copies, unverified)"
 
+  defp numeric_choice_plan(kind, proj, prompt, bounds) when kind in [:choose_x, :choose_squad] do
+    opts = Map.get(prompt, :options) || %{}
+    prompt_min = Map.get(bounds, :prompt_min, Map.get(bounds, :min, 0)) || 0
+    win_min = Map.get(bounds, :window_min, prompt_min) || prompt_min
+    avail = ActionDedup.estimated_available_mana(proj, proj.viewer_id)
+
+    est_max =
+      case kind do
+        :choose_x -> elem(affordable_x_bounds(proj, opts, win_min, avail), 0)
+        :choose_squad -> estimate_squad_max(proj, opts, win_min)
+      end
+
+    reachable = Map.get(bounds, :reachable_values, [])
+    unknown_all = Map.get(bounds, :unknown_values, [])
+    unknown_offered = conservative_unknown_values(unknown_all, reachable, est_max, win_min)
+
+    offered =
+      (Enum.map(reachable, &{&1, :reachable}) ++ Enum.map(unknown_offered, &{&1, :unknown}))
+      |> Enum.sort_by(&elem(&1, 0))
+
+    items = Enum.map(offered, &format_numeric_item(kind, &1))
+    qkey = if kind == :choose_squad, do: "squad", else: "x_val"
+    tag = if kind == :choose_squad, do: "Squad", else: "X"
+
+    question =
+      Map.get(prompt, :message) ||
+        if(kind == :choose_squad, do: "Choose squad count", else: "Choose value for X")
+
+    proven_unique? = Map.get(bounds, :proven_unique?, false) == true
+
+    outcome =
+      case PaymentBounds.forced_answer(prompt) do
+        {:ok, forced} ->
+          {:forced, forced}
+
+        :none ->
+          case offered do
+            [] ->
+              {action, label, reason} =
+                empty_numeric_fallback(proj, prompt, bounds, kind, tag, prompt_min)
+
+              {:empty, action, label, reason}
+
+            [{only_val, status}] when not proven_unique? ->
+              {_val, _api, pretty} = hd(items)
+              reason = incomplete_singleton_reason(tag, bounds, only_val, status)
+              {:incomplete_singleton, only_val, pretty, reason}
+
+            [{only_val, _status}] ->
+              {:forced, only_val}
+
+            _ ->
+              {:choose, items}
+          end
+      end
+
+    %{
+      kind: kind,
+      qkey: qkey,
+      tag: tag,
+      question: question,
+      avail: avail,
+      prompt_min: prompt_min,
+      window_min: win_min,
+      reachable: reachable,
+      unknown_offered: unknown_offered,
+      offered: offered,
+      items: items,
+      outcome: outcome
+    }
+  end
+
+  defp answer_bounded_numeric_model(kind, proj, prompt, opts, bounds, input, ctx, fallback) do
+    plan = numeric_choice_plan(kind, proj, prompt, bounds)
+
+    case plan.outcome do
+      {:forced, val} ->
+        {val, nil, ctx}
+
+      {:empty, action, label, reason} ->
+        limited_search_fallback_trace(
+          proj,
+          kind,
+          plan.qkey,
+          plan.question,
+          action,
+          label,
+          reason,
+          ctx
+        )
+
+      {:incomplete_singleton, only_val, pretty, reason} ->
+        limited_search_fallback_trace(
+          proj,
+          kind,
+          plan.qkey,
+          plan.question,
+          only_val,
+          pretty,
+          reason,
+          ctx
+        )
+
+      {:choose, items} ->
+        instructions =
+          case kind do
+            :choose_x ->
+              exact_cap = Map.get(bounds, :exact_max) || Map.get(bounds, :max_proven_value)
+
+              x_counter_hint =
+                if Map.get(ctx, :tactical_hints?, true) and Map.get(bounds, :exact_max?, false) and
+                     is_integer(exact_cap),
+                   do: soft_x_counter_hint(proj, opts, exact_cap),
+                   else: ""
+
+              choose_x_bounds_instructions(bounds, plan.unknown_offered, plan.avail) <>
+                x_counter_hint
+
+            :choose_squad ->
+              choose_squad_bounds_instructions(bounds, plan.unknown_offered, opts)
+          end
+
+        qspec = %{
+          proj: proj,
+          input: input,
+          qkey: plan.qkey,
+          kind: kind,
+          question: plan.question,
+          instructions: instructions
+        }
+
+        ask_choice(qspec, items, ctx, fallback)
+    end
+  end
+
+  defp answer_bounded_numeric_heuristic(kind, proj, prompt, bounds, ctx) do
+    plan = numeric_choice_plan(kind, proj, prompt, bounds)
+
+    case plan.outcome do
+      {:forced, val} ->
+        {val, nil, ctx}
+
+      {:empty, action, label, reason} ->
+        limited_search_fallback_trace(
+          proj,
+          kind,
+          plan.qkey,
+          plan.question,
+          action,
+          label,
+          reason,
+          ctx
+        )
+
+      {:incomplete_singleton, only_val, pretty, reason} ->
+        limited_search_fallback_trace(
+          proj,
+          kind,
+          plan.qkey,
+          plan.question,
+          only_val,
+          pretty,
+          reason,
+          ctx
+        )
+
+      {:choose, items} ->
+        pref = raw_heuristic_preference(proj, prompt)
+
+        if plan.reachable != [] do
+          chosen = select_by_heuristic_pref(plan.reachable, pref)
+
+          trace =
+            build_heuristic_choice_trace(proj, kind, plan.question, items, chosen, ctx)
+            |> Map.put(:question_key, plan.qkey)
+
+          {chosen, trace, ctx}
+        else
+          chosen = select_by_heuristic_pref(plan.unknown_offered, pref)
+          reasons = Enum.map_join(Map.get(bounds, :unknown_reasons, []), ", ", &inspect/1)
+          label = format_unverified_numeric_label(kind, chosen)
+
+          reason =
+            "limited_search_unverified_only: no verified #{plan.tag} value in #{bounds_window_text(bounds)}; choosing unverified #{label} (#{reasons})"
+
+          ctx2 = bump_fallback(ctx)
+
+          trace =
+            build_heuristic_choice_trace(proj, kind, plan.question, items, chosen, ctx2)
+            |> Map.put(:question_key, plan.qkey)
+            |> Map.put(:fallback?, true)
+            |> Map.put(:fallback_reason, reason)
+
+          {chosen, trace, ctx2}
+        end
+    end
+  end
+
+  # Shared bounded heuristic selection used by primary :heuristic, scorer-failure
+  # fallback, and Recorder retries:
+  #   1. Preserve legal heuristic preference when verified reachable.
+  #   2. Otherwise choose the closest verified reachable alternative, breaking
+  #      exact-distance ties in favor of the higher integer ({abs(v - pref), -v}).
+  #   3. When no verified reachable value exists, fall back to unverified offered
+  #      values using the same tie rule, or legal cancellation / bounded fallback.
+  defp bounded_heuristic_fallback_answer(kind, proj, prompt, bounds) do
+    plan = numeric_choice_plan(kind, proj, prompt, bounds)
+
+    case plan.outcome do
+      {:forced, val} ->
+        val
+
+      {:empty, action, _label, _reason} ->
+        action
+
+      {:incomplete_singleton, only_val, _pretty, _reason} ->
+        only_val
+
+      {:choose, _items} ->
+        pref = raw_heuristic_preference(proj, prompt)
+
+        cond do
+          plan.reachable != [] -> select_by_heuristic_pref(plan.reachable, pref)
+          plan.unknown_offered != [] -> select_by_heuristic_pref(plan.unknown_offered, pref)
+          Map.get(prompt, :cancellable?, false) -> :cancel
+          true -> plan.prompt_min
+        end
+    end
+  end
+
+  defp raw_heuristic_preference(proj, prompt) do
+    {pref, _} = Heuristic.answer_prompt(proj, prompt, [], %{})
+    pref
+  end
+
+  defp select_by_heuristic_pref(values, pref) when is_list(values) and is_integer(pref) do
+    if pref in values do
+      pref
+    else
+      Enum.min_by(values, fn v -> {abs(v - pref), -v} end)
+    end
+  end
+
+  defp select_by_heuristic_pref([first | _], _pref), do: first
+
+  defp rank_numeric_values(values, pref) when is_list(values) and is_integer(pref) do
+    Enum.sort_by(values, fn v -> {abs(v - pref), -v} end)
+  end
+
+  defp rank_numeric_values(values, _pref) when is_list(values), do: values
+
+  defp format_numeric_item(:choose_x, {x, :reachable}), do: {x, "X = #{x}", "X = #{x}"}
+
+  defp format_numeric_item(:choose_x, {x, :unknown}),
+    do: {x, "X = #{x} (unverified)", "X = #{x} (unverified)"}
+
+  defp format_numeric_item(:choose_squad, {n, :reachable}) do
+    lbl = format_squad_label(n, false)
+    {n, lbl, lbl}
+  end
+
+  defp format_numeric_item(:choose_squad, {n, :unknown}) do
+    lbl = format_squad_label(n, true)
+    {n, lbl, lbl}
+  end
+
+  defp format_unverified_numeric_label(:choose_x, n), do: "X = #{n} (unverified)"
+  defp format_unverified_numeric_label(:choose_squad, n), do: format_squad_label(n, true)
+
+  defp bounds_window_text(bounds) do
+    lo =
+      Map.get(bounds, :examined_min) || Map.get(bounds, :window_min) || Map.get(bounds, :min, 0)
+
+    hi = Map.get(bounds, :examined_max) || Map.get(bounds, :probed_max)
+    if is_integer(hi), do: "#{lo}..#{hi}", else: "empty window (min #{lo})"
+  end
+
   defp choose_x_bounds_instructions(bounds, unknown_offered, avail) do
+    window_str = bounds_window_text(bounds)
+
     proven_part =
       case bounds.reachable_values do
-        [] -> "No X value was engine-verified reachable in #{bounds.min}..#{bounds.probed_max}."
+        [] -> "No X value was engine-verified reachable in #{window_str}."
         vals -> "Engine-verified reachable X values: #{Enum.join(vals, ", ")}."
       end
 
     unknown_part =
-      if bounds.has_unknown? do
-        reasons = Enum.map_join(bounds.unknown_reasons, ", ", &inspect/1)
+      if Map.get(bounds, :has_unknown?, false) do
+        reasons = Enum.map_join(Map.get(bounds, :unknown_reasons, []), ", ", &inspect/1)
         offered_str = Enum.join(unknown_offered, ", ")
 
         " Unverified conservative options (#{offered_str}) could not be proved reachable or unreachable (#{reasons}); do not assume an exact maximum."
@@ -1692,37 +1879,56 @@ defmodule PremeAgents.DecisionClient do
         ""
       end
 
+    below_part =
+      if Map.get(bounds, :unexamined_below?, false) do
+        " Values below #{Map.get(bounds, :window_min)} (down to prompt min #{Map.get(bounds, :prompt_min)}) were not examined."
+      else
+        ""
+      end
+
+    exact_max = Map.get(bounds, :exact_max) || Map.get(bounds, :max_proven_value)
+
     cap_part =
       cond do
-        bounds.exact_max? ->
-          " Exact maximum X is #{bounds.max_proven_value}."
+        Map.get(bounds, :exact_max?, false) and is_integer(exact_max) ->
+          " Exact maximum X is #{exact_max}."
 
-        bounds.truncated? ->
-          " Menu truncated at limit #{bounds.menu_limit} (probed #{bounds.min}..#{bounds.probed_max}; higher values exist or remain unexamined, so no exact maximum is claimed)."
+        Map.get(bounds, :budget_exhausted?, false) ->
+          " Search budget exhausted in #{window_str}; higher values remain unexamined, so no exact maximum is claimed."
 
-        bounds.unexamined_above? ->
-          " Probed window #{bounds.min}..#{bounds.probed_max} (menu limit #{bounds.menu_limit}); higher values were not exhaustively proved unreachable (estimate ~#{avail} mana)."
+        Map.get(bounds, :truncated?, false) ->
+          ub_note =
+            if is_integer(Map.get(bounds, :upper_bound)),
+              do: "engine upper bound is #{bounds.upper_bound}",
+              else: "higher values exist or remain unexamined"
+
+          " Menu truncated at limit #{bounds.menu_limit} (probed #{window_str}; #{ub_note}, so no exact maximum is claimed)."
+
+        Map.get(bounds, :unexamined_above?, false) ->
+          " Probed window #{window_str} (menu limit #{bounds.menu_limit}); higher values were not exhaustively proved unreachable (estimate ~#{avail} mana)."
 
         true ->
           ""
       end
 
-    "What value of X should you choose? #{proven_part}#{unknown_part}#{cap_part}"
+    "What value of X should you choose? #{proven_part}#{unknown_part}#{below_part}#{cap_part}"
   end
 
   defp choose_squad_bounds_instructions(bounds, unknown_offered, _opts) do
+    window_str = bounds_window_text(bounds)
+
     proven_part =
       case bounds.reachable_values do
         [] ->
-          "No squad count was engine-verified reachable in #{bounds.min}..#{bounds.probed_max}."
+          "No squad count was engine-verified reachable in #{window_str}."
 
         vals ->
           "Engine-verified reachable squad counts: #{Enum.join(vals, ", ")}."
       end
 
     unknown_part =
-      if bounds.has_unknown? do
-        reasons = Enum.map_join(bounds.unknown_reasons, ", ", &inspect/1)
+      if Map.get(bounds, :has_unknown?, false) do
+        reasons = Enum.map_join(Map.get(bounds, :unknown_reasons, []), ", ", &inspect/1)
         offered_str = Enum.join(unknown_offered, ", ")
 
         " Unverified conservative options (#{offered_str}) could not be proved reachable or unreachable (#{reasons}); do not assume an exact maximum."
@@ -1730,22 +1936,34 @@ defmodule PremeAgents.DecisionClient do
         ""
       end
 
+    below_part =
+      if Map.get(bounds, :unexamined_below?, false) do
+        " Counts below #{Map.get(bounds, :window_min)} (down to prompt min #{Map.get(bounds, :prompt_min)}) were not examined."
+      else
+        ""
+      end
+
+    exact_max = Map.get(bounds, :exact_max) || Map.get(bounds, :max_proven_value)
+
     cap_part =
       cond do
-        bounds.exact_max? ->
-          " Exact maximum squad count is #{bounds.max_proven_value}."
+        Map.get(bounds, :exact_max?, false) and is_integer(exact_max) ->
+          " Exact maximum squad count is #{exact_max}."
 
-        bounds.truncated? ->
-          " Menu truncated at limit #{bounds.menu_limit} (probed #{bounds.min}..#{bounds.probed_max}; higher counts remain unexamined)."
+        Map.get(bounds, :budget_exhausted?, false) ->
+          " Search budget exhausted in #{window_str}; higher counts remain unexamined."
 
-        bounds.unexamined_above? ->
-          " Probed window #{bounds.min}..#{bounds.probed_max} (menu limit #{bounds.menu_limit}); higher counts were not exhaustively proved unreachable."
+        Map.get(bounds, :truncated?, false) ->
+          " Menu truncated at limit #{bounds.menu_limit} (probed #{window_str}; higher counts remain unexamined)."
+
+        Map.get(bounds, :unexamined_above?, false) ->
+          " Probed window #{window_str} (menu limit #{bounds.menu_limit}); higher counts were not exhaustively proved unreachable."
 
         true ->
           ""
       end
 
-    "Choose how many times to pay the squad cost. #{proven_part}#{unknown_part}#{cap_part}"
+    "Choose how many times to pay the squad cost. #{proven_part}#{unknown_part}#{below_part}#{cap_part}"
   end
 
   defp optional_x_bounds_instructions(bounds, unknown_offered, avail) do
@@ -1795,51 +2013,58 @@ defmodule PremeAgents.DecisionClient do
     "Choose how much X to pay or decline payment. #{proven_part}#{unknown_part}#{manual_part}#{cap_part}"
   end
 
-  defp handle_empty_numeric_menu(
-         proj,
-         prompt,
-         bounds,
-         kind,
-         qkey,
-         question,
-         min_val,
-         ctx,
-         fallback
-       ) do
-    tag = if kind == :choose_squad, do: "Squad", else: "X"
+  defp empty_numeric_fallback(proj, prompt, bounds, kind, tag, min_val) do
     verdicts = Map.get(bounds, :verdicts, %{})
+    error = Map.get(bounds, :error)
     min_disproven? = Map.get(verdicts, min_val) == :unreachable
-    unexamined? = Map.get(bounds, :unexamined_above?, false)
-    probed_max = Map.get(bounds, :probed_max, min_val)
+    unexamined_above? = Map.get(bounds, :unexamined_above?, false)
+    unexamined_below? = Map.get(bounds, :unexamined_below?, false)
+    budget_exhausted? = Map.get(bounds, :budget_exhausted?, false)
+    proven_impossible? = Map.get(bounds, :proven_impossible?, false)
+    probed_max = Map.get(bounds, :examined_max) || Map.get(bounds, :probed_max)
+    window_str = bounds_window_text(bounds)
 
     min_note =
       if min_disproven?,
         do: " (min #{min_val} ruled out by engine)",
         else: ""
 
-    above_note =
-      if unexamined?,
-        do: "; unexamined values remain above #{probed_max}",
-        else: ""
+    extra_notes =
+      []
+      |> then(&if(budget_exhausted?, do: ["search budget exhausted" | &1], else: &1))
+      |> then(
+        &if(unexamined_below?,
+          do: ["unexamined values remain below #{Map.get(bounds, :window_min)}" | &1],
+          else: &1
+        )
+      )
+      |> then(
+        &if(unexamined_above? and is_integer(probed_max),
+          do: ["unexamined values remain above #{probed_max}" | &1],
+          else: &1
+        )
+      )
+      |> Enum.reverse()
+      |> case do
+        [] -> ""
+        list -> "; " <> Enum.join(list, "; ")
+      end
 
     cond do
+      Map.get(prompt, :cancellable?, false) == true and not is_nil(error) ->
+        reason =
+          "choice_bounds_error_cancel: choice_bounds failed (#{inspect(error)}); cancelling"
+
+        {:cancel, "Cancel (bounds query error: #{inspect(error)})", reason}
+
       Map.get(prompt, :cancellable?, false) == true ->
         reason =
-          "limited_search_empty_menu_cancel: probed #{min_val}..#{probed_max} found no reachable #{tag} values#{min_note}#{above_note}; cancelling"
+          "limited_search_empty_menu_cancel: probed #{window_str} found no reachable #{tag} values#{min_note}#{extra_notes}; cancelling"
 
-        limited_search_fallback_trace(
-          proj,
-          kind,
-          qkey,
-          question,
-          :cancel,
-          "Cancel (no reachable #{tag} in #{min_val}..#{probed_max})",
-          reason,
-          ctx
-        )
+        {:cancel, "Cancel (no reachable #{tag} in #{window_str})", reason}
 
       true ->
-        {heur_ans, _} = fallback.(ctx)
+        heur_ans = raw_heuristic_preference(proj, prompt)
         heur_disproven? = Map.get(verdicts, heur_ans) == :unreachable
 
         chosen =
@@ -1847,37 +2072,70 @@ defmodule PremeAgents.DecisionClient do
             is_integer(heur_ans) and not heur_disproven? ->
               heur_ans
 
-            unexamined? ->
+            unexamined_above? and is_integer(probed_max) ->
               probed_max + 1
 
-            true ->
+            unexamined_below? ->
+              min_val
+
+            is_integer(heur_ans) ->
               heur_ans
+
+            true ->
+              min_val
           end
 
-        label =
-          if kind == :choose_squad,
-            do: format_squad_label(chosen, true),
-            else: "X = #{chosen} (unverified)"
+        label = format_unverified_numeric_label(kind, chosen)
 
-        reason =
-          "limited_search_empty_menu_fallback: probed #{min_val}..#{probed_max} found no reachable #{tag} values#{min_note}#{above_note}; non-cancellable fallback #{label}"
+        prefix =
+          cond do
+            not is_nil(error) -> "choice_bounds_error_fallback"
+            proven_impossible? -> "proven_impossible_non_cancellable_fallback"
+            true -> "limited_search_empty_menu_fallback"
+          end
 
-        limited_search_fallback_trace(proj, kind, qkey, question, chosen, label, reason, ctx)
+        detail =
+          if not is_nil(error),
+            do: "choice_bounds failed (#{inspect(error)}); non-cancellable fallback #{label}",
+            else:
+              "probed #{window_str} found no reachable #{tag} values#{min_note}#{extra_notes}; non-cancellable fallback #{label}"
+
+        {chosen, label, "#{prefix}: #{detail}"}
     end
   end
 
   defp incomplete_singleton_reason(tag, bounds, only_val, status) do
+    window_str = bounds_window_text(bounds)
+    probed_max = Map.get(bounds, :examined_max) || Map.get(bounds, :probed_max)
+
     details =
       []
       |> then(fn acc ->
-        if bounds.unexamined_above?,
-          do: ["unexamined values remain above #{bounds.probed_max}" | acc],
+        if Map.get(bounds, :budget_exhausted?, false),
+          do: ["search budget exhausted" | acc],
           else: acc
       end)
       |> then(fn acc ->
-        if bounds.has_unknown?,
+        if Map.get(bounds, :unexamined_below?, false),
+          do: ["unexamined values remain below #{Map.get(bounds, :window_min)}" | acc],
+          else: acc
+      end)
+      |> then(fn acc ->
+        if Map.get(bounds, :unexamined_above?, false) do
+          note =
+            if is_integer(probed_max),
+              do: "unexamined values remain above #{probed_max}",
+              else: "unexamined values remain above window"
+
+          [note | acc]
+        else
+          acc
+        end
+      end)
+      |> then(fn acc ->
+        if Map.get(bounds, :has_unknown?, false),
           do: [
-            "unresolved verdicts (#{Enum.map_join(bounds.unknown_reasons, ", ", &inspect/1)})"
+            "unresolved verdicts (#{Enum.map_join(Map.get(bounds, :unknown_reasons, []), ", ", &inspect/1)})"
             | acc
           ],
           else: acc
@@ -1888,7 +2146,7 @@ defmodule PremeAgents.DecisionClient do
       |> Enum.reverse()
       |> Enum.join("; ")
 
-    "limited_search_incomplete_singleton: probed #{bounds.min}..#{bounds.probed_max} found only #{tag} = #{only_val} (#{details})"
+    "limited_search_incomplete_singleton: probed #{window_str} found only #{tag} = #{only_val} (#{details})"
   end
 
   defp limited_search_fallback_trace(proj, kind, qkey, question, ans, label, reason, ctx) do
@@ -6228,25 +6486,6 @@ defmodule PremeAgents.DecisionClient do
     end
   end
 
-  defp ask_choice(
-         %{incomplete_search_reason: reason} = qspec,
-         [{only, _api, pretty}],
-         ctx,
-         _fallback
-       )
-       when is_binary(reason) do
-    limited_search_fallback_trace(
-      qspec.proj,
-      qspec.kind,
-      qspec.qkey,
-      qspec.question,
-      only,
-      pretty,
-      reason,
-      ctx
-    )
-  end
-
   defp ask_choice(_qspec, [{only, _, _}], ctx, _fallback), do: {only, nil, ctx}
 
   defp ask_choice(%{proj: proj, kind: kind, question: question} = qspec, [], ctx, fallback) do
@@ -7214,6 +7453,16 @@ defmodule PremeAgents.DecisionClient do
 
   # --- Heuristic / Demo Backend ---
 
+  defp heuristic_prompt(
+         proj,
+         %{kind: kind, payment_bounds: %{kind: kind} = bounds} = prompt,
+         _events,
+         ctx
+       )
+       when kind in [:choose_x, :choose_squad] do
+    {bounded_heuristic_fallback_answer(kind, proj, prompt, bounds), ctx}
+  end
+
   defp heuristic_prompt(proj, prompt, events, ctx) do
     {answer, ctx} = Heuristic.answer_prompt(proj, prompt, events, ctx)
 
@@ -7224,6 +7473,16 @@ defmodule PremeAgents.DecisionClient do
       _ ->
         {answer, ctx}
     end
+  end
+
+  defp answer_prompt_heuristic(
+         proj,
+         %{kind: kind, payment_bounds: %{kind: kind} = bounds} = prompt,
+         _recent_events,
+         ctx
+       )
+       when kind in [:choose_x, :choose_squad] do
+    answer_bounded_numeric_heuristic(kind, proj, prompt, bounds, ctx)
   end
 
   defp answer_prompt_heuristic(proj, %{kind: kind} = prompt, recent_events, ctx) do
@@ -8197,6 +8456,13 @@ defmodule PremeAgents.DecisionClient do
       else: "Target " <> Enum.map_join(targets, ", ", &pretty_target(&1, proj))
   end
 
+  defp format_prompt_answer_headline(:choose_x, n, _proj) when is_integer(n), do: "X = #{n}"
+  defp format_prompt_answer_headline(:choose_x, :cancel, _proj), do: "Cancel"
+
+  defp format_prompt_answer_headline(:choose_squad, n, _proj) when is_integer(n),
+    do: format_squad_label(n, false)
+
+  defp format_prompt_answer_headline(:choose_squad, :cancel, _proj), do: "Cancel"
   defp format_prompt_answer_headline(_kind, true, _proj), do: "Yes"
   defp format_prompt_answer_headline(_kind, false, _proj), do: "No"
   defp format_prompt_answer_headline(kind, _ans, _proj), do: format_kind(kind)
