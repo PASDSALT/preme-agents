@@ -70,7 +70,7 @@ Hosted requests can cost money. Each model receives only the acting player's leg
 
 ### Play with real cards and your own decks
 
-To run games with real *Magic: The Gathering* cards, prepare a local PREME checkout at commit `ae2bb8c` or later (the GitHub `ref:` pin in `mix.exs` remains at `2a308c8` until `ae2bb8c` is published; point `PREME_PATH` at your local `ae2bb8c` checkout when compiling and running — `preme-agents` checks at application startup and fails immediately if given an older PREME). Follow PREME's local card import instructions (`scripts/import_patterns.exs` / `scripts/data.sh`), then pass the path to that checkout—which holds `data/` and the expanded `templates/`—via `--preme` or `PREME_ROOT` (and `PREME_PATH` for Mix):
+To run `preme-agents` against PREME P9 (`0066cfe` or later) and real *Magic: The Gathering* cards, prepare a local PREME checkout at commit `0066cfe` or later. The GitHub `ref:` pin in `mix.exs` / `mix.lock` remains at the latest fetchable public commit (`2a308c8`) until PREME P9 is published on GitHub; point `PREME_PATH` at your local P9 checkout when compiling, testing, and running (`PremeAgents.PremeCompat.check!/0` runs at application startup and fails immediately if given an older PREME lacking `Projection.mana_summary/2`, `LegalActions.reachability/3`, `PaymentPlanner.feasibility/3`, projected repeatable-mode `Prompt.Choices.trivial_answer/1`, or P9 `StateFormatter.describe_legal_action/2`). Follow PREME's local card import instructions (`scripts/import_patterns.exs` / `scripts/data.sh`), then pass the path to that checkout—which holds `data/` and the expanded `templates/`—via `--preme` or `PREME_ROOT` (and `PREME_PATH` for Mix):
 
 ```sh
 PREME_PATH=../preme mix preme.play --preme ../preme --deck1 tmp/first.txt --deck2 tmp/second.yaml \
@@ -126,7 +126,7 @@ For live blocker decisions, pass the answering seat's `Preme.Projection.describe
 - [CLI task (`mix preme.play`)](lib/mix/tasks/preme.play.ex) — argument parsing, batch seeding, and summary output.
 - [PremeAgents](lib/preme_agents.ex) and [Recorder](lib/preme_agents/recorder.ex) — top-level API (`load/3`, `play/3`, `record/3`) and game loop.
 - [DecisionClient](lib/preme_agents/decision_client.ex) and [Policy](lib/preme_agents/policy.ex) — Jev, Gemini, and heuristic players plus the `Preme.Playtest.Policy` adapter.
-- [ModelContext](lib/preme_agents/model_context.ex), [ActionDedup](lib/preme_agents/action_dedup.ex), [CoordinatedDecision](lib/preme_agents/coordinated_decision.ex), and [SmartPass](lib/preme_agents/smart_pass.ex) — observation formatting, action deduplication, joint choices, and priority auto-passing.
+- [ModelContext](lib/preme_agents/model_context.ex), [ActionDedup](lib/preme_agents/action_dedup.ex), [CoordinatedDecision](lib/preme_agents/coordinated_decision.ex), [PaymentBounds](lib/preme_agents/payment_bounds.ex), and [SmartPass](lib/preme_agents/smart_pass.ex) — observation formatting, action deduplication, joint choices, engine-verified payment bounds, and priority auto-passing.
 - [Replay](lib/preme_agents/replay.ex), [Codec](lib/preme_agents/replay/codec.ex), and [BroadcastProjection](lib/preme_agents/broadcast_projection.ex) — open-hands broadcast views and `.json.gz` replay persistence.
 - [Decks](lib/preme_agents/decks.ex) and [Demo](lib/preme_agents/demo.ex) — local deck parsing/validation and built-in synthetic 60-card decks.
 - [Decision Model Behavior & Evaluation Findings](docs/DECISION_MODEL_FINDINGS.md) — empirical findings from 3,399+ games on positional bias, binary yes/no framing bias, entropy & vote-splitting, option-attached facts vs. global coaching, and harness benchmarks.
@@ -137,7 +137,7 @@ PREME Agents is an unofficial, independent project. Wizards of the Coast and Scr
 
 The [MIT License](LICENSE) covers the original code, tests, and documentation in this repository. It grants no rights to third-party card data, artwork, rules, or hosted model services, which remain subject to their own terms.
 
-Mix fetches [preme](https://github.com/PASDSALT/preme) (MIT, pinned at `2a308c8`), [yaml_elixir](https://hex.pm/packages/yaml_elixir) (MIT), and its transitive dependency [yamerl](https://hex.pm/packages/yamerl) (BSD 2-Clause) separately. Each dependency carries its own license.
+Mix fetches [preme](https://github.com/PASDSALT/preme) (MIT, pinned at fetchable GitHub commit `2a308c8`; requires local `PREME_PATH` at P9 `0066cfe` or later until P9 is published), [yaml_elixir](https://hex.pm/packages/yaml_elixir) (MIT), and its transitive dependency [yamerl](https://hex.pm/packages/yamerl) (BSD 2-Clause) separately. Each dependency carries its own license.
 
 ### Training from recorded choices
 
