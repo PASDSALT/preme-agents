@@ -17,6 +17,7 @@ defmodule PremeAgents.Recorder do
   alias Preme.Projection
   alias Preme.Prompt
   alias PremeAgents.BroadcastProjection
+  alias PremeAgents.DecisionAttribution
   alias PremeAgents.DecisionClient
   alias PremeAgents.Decks
   alias PremeAgents.Decks.Deck
@@ -141,6 +142,8 @@ defmodule PremeAgents.Recorder do
         unseen_plays_by_player: %{@seat1 => 0, @seat2 => 0},
         cancelled_actions: MapSet.new(),
         last_decision_action: nil,
+        active_continuation: nil,
+        substituted_decision_ids: MapSet.new(),
         next_decision_id: 1,
         session: Session.new(on_attempt: Keyword.get(opts, :on_attempt)),
         attempts_rev: [],
@@ -244,12 +247,36 @@ defmodule PremeAgents.Recorder do
   end
 
   defp handle_prompt(state, pid, _seat_proj, %{kind: :pay_mana} = prompt) do
-    case auto_pay_step(state, pid, prompt, [], [], [], nil) do
-      {:ok, state, frames, logs, events, _pay_meta} ->
+    prev_cont = state.active_continuation
+    cont_id = proven_continuation_decision_id(state, pid, prompt)
+
+    case auto_pay_step(state, pid, prompt, [], [], [], cont_id) do
+      {:ok, state, frames, logs, events, pay_meta} ->
+        state =
+          if pay_meta[:cancelled?] == true do
+            recovery = pay_mana_cancel_recovery([], pay_meta)
+
+            state
+            |> attribute_continuation_recovery(cont_id, recovery.applied_action, recovery)
+            |> clear_continuation()
+          else
+            advance_continuation(state, prev_cont, cont_id, pid, pay_meta[:record])
+          end
+
         commit_beat(state, frames, logs, nil, events)
 
-      {:stalled, state, reason, _rejections} ->
-        stop_as_draw(state, reason)
+      {:stalled, state, reason, rejections} ->
+        recovery = %{
+          path: :terminal_failure,
+          reason: reason,
+          rejections: rejections,
+          applied_action: nil
+        }
+
+        state
+        |> attribute_continuation_recovery(cont_id, nil, recovery)
+        |> clear_continuation()
+        |> stop_as_draw(reason)
     end
   end
 
@@ -265,14 +292,14 @@ defmodule PremeAgents.Recorder do
       ] ++ if(is_integer(exclude_oid), do: [manland_exclude_oid: exclude_oid], else: [])
 
     case PaymentBounds.prepare_prompt(state.engine_state, pid, prompt, prep_opts) do
-      %{disposition: :engine_forced, forced_answer: {:ok, :cancel}, prompt: prepared} ->
-        cancel_unpayable_prompt(state, pid, prepared)
+      %{disposition: :engine_forced, forced_answer: {:ok, :cancel}, prompt: prepared, reason: why} ->
+        cancel_unpayable_prompt(state, pid, prepared, why)
 
       %{disposition: :engine_forced, forced_answer: {:ok, ans}, prompt: prepared} ->
-        apply_and_commit_auto(state, pid, {:respond, prepared.id, ans}, :auto_prompt)
+        apply_and_commit_auto(state, pid, prepared, {:respond, prepared.id, ans}, :auto_prompt)
 
       %{disposition: :strategic_shortcut, forced_answer: {:ok, ans}, prompt: prepared} ->
-        apply_and_commit_auto(state, pid, {:respond, prepared.id, ans}, :auto_prompt)
+        apply_and_commit_auto(state, pid, prepared, {:respond, prepared.id, ans}, :auto_prompt)
 
       %{disposition: :decide, prompt: prepared} ->
         dispatch_model_prompt(state, pid, seat_proj, prepared)
@@ -282,12 +309,13 @@ defmodule PremeAgents.Recorder do
   defp dispatch_model_prompt(state, pid, seat_proj, prompt) do
     case narrow_hybrid_prompt(state, pid, prompt) do
       {:auto, only_alt} -> apply_hybrid_and_drain(state, pid, prompt, only_alt)
-      :cancel -> cancel_unpayable_prompt(state, pid, prompt)
+      :cancel -> cancel_unpayable_prompt(state, pid, prompt, :no_payable_hybrid)
       narrowed_prompt -> decide_and_apply_prompt(state, pid, seat_proj, narrowed_prompt)
     end
   end
 
   defp handle_priority(%{projection: %{priority_player_id: pid}} = state) when is_binary(pid) do
+    state = clear_continuation(state)
     {legal, unsure_actions} = legal_actions_with_unsure(state, pid)
     seat_proj = Projection.for_player(state.engine_state, pid)
 
@@ -304,7 +332,7 @@ defmodule PremeAgents.Recorder do
   end
 
   defp handle_priority(state) do
-    stop_as_draw(state, "stalled")
+    state |> clear_continuation() |> stop_as_draw("stalled")
   end
 
   defp decide_and_apply_prompt(state, pid, seat_proj, prompt) do
@@ -326,9 +354,29 @@ defmodule PremeAgents.Recorder do
       |> put_in([:decision_ctxs, pid], clear_local_determinizer(next_ctx))
       |> maybe_mark_recent_plays_seen(pid, trace)
 
+    prev_cont = state.active_continuation
     {state, tagged_trace} = tag_decision(state, trace)
     emit_progress(state, tagged_trace)
-    decision_id = tagged_trace && tagged_trace[:id]
+    own_decision_id = tagged_trace && tagged_trace[:id]
+
+    {decision_id, inherited_cont?, first_source} =
+      case own_decision_id do
+        id when is_integer(id) ->
+          {id, false, :policy}
+
+        nil ->
+          case proven_continuation_decision_id(state, pid, prompt) do
+            id when is_integer(id) -> {id, true, :auto_prompt}
+            nil -> {nil, false, :auto_prompt}
+          end
+      end
+
+    prompt_ctx = %{
+      prev_cont: prev_cont,
+      inherited_cont?: inherited_cont?,
+      first_source: first_source
+    }
+
     attempted = {:respond, prompt.id, answer}
 
     case PaymentBounds.classify_optional_x_answer(prompt, answer) do
@@ -354,7 +402,8 @@ defmodule PremeAgents.Recorder do
             prompt,
             tagged_trace,
             decision_id,
-            attempted
+            attempted,
+            prompt_ctx
           )
         else
           if MapSet.member?(state.cancelled_actions, {:prompt_answer, prompt.id, answer}) do
@@ -372,7 +421,8 @@ defmodule PremeAgents.Recorder do
               decision_id,
               attempted,
               [],
-              true
+              true,
+              prompt_ctx
             )
           else
             try_prompt_candidates(
@@ -385,7 +435,8 @@ defmodule PremeAgents.Recorder do
               decision_id,
               attempted,
               [],
-              false
+              false,
+              prompt_ctx
             )
           end
         end
@@ -412,6 +463,7 @@ defmodule PremeAgents.Recorder do
     case run_session_action(state, pid, action, action_opts) do
       {:ok, next_state, frame, logs, events, _rec} ->
         final_trace = attach_execution(trace, action, action, nil, nil)
+        next_state = clear_continuation(next_state)
         commit_beat(next_state, [frame], logs, final_trace, events)
 
       {:error, next_state, reason, rec} ->
@@ -430,14 +482,17 @@ defmodule PremeAgents.Recorder do
         }
 
         final_trace = attach_execution(trace, action, nil, nil, recovery)
-        next_state = %{next_state | substitutions: next_state.substitutions + 1}
 
         next_state
+        |> mark_substitution(decision_id)
+        |> clear_continuation()
         |> commit_beat([], [], final_trace, [])
         |> stop_as_draw("optional_x_payment_rejected (#{inspect(action)}): #{inspect(reason)}")
 
       {:crash, next_state, _reason, _rec} ->
-        stop_as_crash(next_state, "payment_planner_crash on optional_x payment")
+        next_state
+        |> clear_continuation()
+        |> stop_as_crash("payment_planner_crash on optional_x payment")
     end
   end
 
@@ -448,6 +503,7 @@ defmodule PremeAgents.Recorder do
     case run_session_action(state, pid, action, source: :policy, decision_ref: decision_id) do
       {:ok, next_state, frame, logs, events, _rec} ->
         final_trace = attach_execution(trace, action, action, nil, nil)
+        next_state = clear_continuation(next_state)
         commit_beat(next_state, [frame], logs, final_trace, events)
 
       {:error, next_state, reason, rec} ->
@@ -466,14 +522,17 @@ defmodule PremeAgents.Recorder do
         }
 
         final_trace = attach_execution(trace, action, nil, nil, recovery)
-        next_state = %{next_state | substitutions: next_state.substitutions + 1}
 
         next_state
+        |> mark_substitution(decision_id)
+        |> clear_continuation()
         |> commit_beat([], [], final_trace, [])
         |> stop_as_draw("optional_x_decline_rejected (#{inspect(action)}): #{inspect(reason)}")
 
       {:crash, next_state, _reason, _rec} ->
-        stop_as_crash(next_state, "engine_crash declining optional_x prompt")
+        next_state
+        |> clear_continuation()
+        |> stop_as_crash("engine_crash declining optional_x prompt")
     end
   end
 
@@ -505,13 +564,23 @@ defmodule PremeAgents.Recorder do
     |> Map.put(:optional_x_decision, DecisionClient.optional_x_decision_summary(action, meta))
   end
 
-  defp handle_pay_optional_cost(state, pid, seat_proj, prompt, trace, decision_id, attempted) do
+  defp handle_pay_optional_cost(
+         state,
+         pid,
+         seat_proj,
+         prompt,
+         trace,
+         decision_id,
+         attempted,
+         prompt_ctx
+       ) do
     case run_session_action(state, pid, :auto_pay_optional,
-           source: :policy,
+           source: prompt_ctx.first_source,
            decision_ref: decision_id
          ) do
       {:ok, state, frame, logs, events, _rec} ->
         final_trace = attach_execution(trace, attempted, :auto_pay_optional, nil, nil)
+        state = clear_continuation(state)
         commit_beat(state, [frame], logs, final_trace, events)
 
       {:error, state, reason, rec} ->
@@ -527,11 +596,14 @@ defmodule PremeAgents.Recorder do
           decision_id,
           attempted,
           [rej],
-          true
+          true,
+          prompt_ctx
         )
 
       {:crash, state, _reason, _rec} ->
-        stop_as_crash(state, "payment_planner_crash on pay_optional_cost")
+        state
+        |> clear_continuation()
+        |> stop_as_crash("payment_planner_crash on pay_optional_cost")
     end
   end
 
@@ -548,10 +620,11 @@ defmodule PremeAgents.Recorder do
          prompt,
          [],
          trace,
-         _decision_id,
+         decision_id,
          attempted,
          rejections_rev,
-         _fallbacks_loaded?
+         _fallbacks_loaded?,
+         prompt_ctx
        ) do
     rejs = Enum.reverse(rejections_rev)
 
@@ -568,12 +641,21 @@ defmodule PremeAgents.Recorder do
       applied_action: nil
     }
 
-    final_trace = attach_execution(trace, attempted, nil, nil, recovery)
-    state = %{state | substitutions: state.substitutions + 1}
+    if prompt_ctx.inherited_cont? do
+      state
+      |> attribute_continuation_recovery(decision_id, nil, recovery)
+      |> clear_continuation()
+      |> commit_beat([], [], nil, [])
+      |> stop_as_draw("all prompt answers rejected (#{prompt.kind})")
+    else
+      final_trace = attach_execution(trace, attempted, nil, nil, recovery)
 
-    state
-    |> commit_beat([], [], final_trace, [])
-    |> stop_as_draw("all prompt answers rejected (#{prompt.kind})")
+      state
+      |> mark_substitution(decision_id)
+      |> clear_continuation()
+      |> commit_beat([], [], final_trace, [])
+      |> stop_as_draw("all prompt answers rejected (#{prompt.kind})")
+    end
   end
 
   defp try_prompt_candidates(
@@ -586,7 +668,8 @@ defmodule PremeAgents.Recorder do
          decision_id,
          attempted,
          rejections_rev,
-         fallbacks_loaded?
+         fallbacks_loaded?,
+         prompt_ctx
        ) do
     state =
       if prompt.kind == :choose_cast_from_exile and ans != :done,
@@ -594,12 +677,18 @@ defmodule PremeAgents.Recorder do
         else: state
 
     action = {:respond, prompt.id, ans}
-    source = if rejections_rev == [] and cand_source == :model, do: :policy, else: :fallback
+
+    source =
+      if rejections_rev == [] and cand_source == :model,
+        do: prompt_ctx.first_source,
+        else: :fallback
 
     case run_session_action(state, pid, action, source: source, decision_ref: decision_id) do
       {:ok, state, frame, logs, events, rec} ->
+        cancelled_self? = match?({:cancelled, _}, rec.outcome) or ans == :cancel
+
         state =
-          if match?({:cancelled, _}, rec.outcome) or ans == :cancel,
+          if cancelled_self?,
             do: remember_cancelled(state, state.last_decision_action),
             else: state
 
@@ -607,15 +696,42 @@ defmodule PremeAgents.Recorder do
           drain_immediate_pay_mana(state, pid, [frame], logs, events, decision_id)
 
         {final_trace, state} =
-          finalize_prompt_trace(
-            state,
-            trace,
-            attempted,
-            action,
-            cand_source,
-            rejections_rev,
-            pay_meta
-          )
+          if prompt_ctx.inherited_cont? do
+            finalize_inherited_prompt_continuation(
+              state,
+              pid,
+              decision_id,
+              attempted,
+              action,
+              cand_source,
+              rejections_rev,
+              pay_meta,
+              rec,
+              cancelled_self?,
+              prompt_ctx.prev_cont
+            )
+          else
+            {final_trace, state} =
+              finalize_prompt_trace(
+                state,
+                trace,
+                decision_id,
+                attempted,
+                action,
+                cand_source,
+                rejections_rev,
+                pay_meta
+              )
+
+            state =
+              if cancelled_self? or pay_meta[:cancelled?] == true or pay_meta[:stalled?] == true do
+                clear_continuation(state)
+              else
+                open_continuation(state, decision_id, pid, pay_meta[:record] || rec)
+              end
+
+            {final_trace, state}
+          end
 
         commit_beat(state, frames, logs, final_trace, events)
 
@@ -648,17 +764,78 @@ defmodule PremeAgents.Recorder do
           decision_id,
           attempted,
           [rej | rejections_rev],
-          next_loaded?
+          next_loaded?,
+          prompt_ctx
         )
 
       {:crash, state, _reason, _rec} ->
-        stop_as_crash(state, "engine_crash answering prompt (#{prompt.kind})")
+        state
+        |> clear_continuation()
+        |> stop_as_crash("engine_crash answering prompt (#{prompt.kind})")
     end
+  end
+
+  defp finalize_inherited_prompt_continuation(
+         state,
+         pid,
+         decision_id,
+         attempted,
+         action,
+         cand_source,
+         rejections_rev,
+         pay_meta,
+         rec,
+         cancelled_self?,
+         prev_cont
+       ) do
+    rejs = Enum.reverse(rejections_rev)
+
+    state =
+      cond do
+        pay_meta[:cancelled?] == true ->
+          recovery = pay_mana_cancel_recovery(rejs, pay_meta)
+
+          state
+          |> attribute_continuation_recovery(decision_id, recovery.applied_action, recovery)
+          |> clear_continuation()
+
+        pay_meta[:stalled?] == true ->
+          recovery = terminal_pay_recovery(rejs, pay_meta)
+
+          state
+          |> attribute_continuation_recovery(decision_id, nil, recovery)
+          |> clear_continuation()
+
+        cancelled_self? ->
+          recovery = %{
+            path: :auto_prompt_cancel,
+            reason: :unpayable_prompt,
+            rejections: rejs,
+            applied_action: action
+          }
+
+          state
+          |> attribute_continuation_recovery(decision_id, action, recovery)
+          |> clear_continuation()
+
+        rejs != [] or action != attempted ->
+          recovery = prompt_fallback_recovery(attempted, action, cand_source, rejs)
+
+          state
+          |> attribute_continuation_recovery(decision_id, action, recovery)
+          |> advance_continuation(prev_cont, decision_id, pid, pay_meta[:record] || rec)
+
+        true ->
+          advance_continuation(state, prev_cont, decision_id, pid, pay_meta[:record] || rec)
+      end
+
+    {nil, state}
   end
 
   defp finalize_prompt_trace(
          state,
          trace,
+         decision_id,
          attempted,
          applied,
          cand_source,
@@ -669,54 +846,66 @@ defmodule PremeAgents.Recorder do
 
     cond do
       pay_meta[:cancelled?] == true ->
-        recovery = %{
-          path: :pay_mana_cancel,
-          reason: pay_meta[:reason] || :insufficient_mana,
-          rejections: rejs ++ (pay_meta[:rejections] || []),
-          applied_action: pay_meta[:applied_action] || :cancel
-        }
+        recovery = pay_mana_cancel_recovery(rejs, pay_meta)
 
         {attach_execution(trace, attempted, recovery.applied_action, nil, recovery),
-         %{state | substitutions: state.substitutions + 1}}
+         mark_substitution(state, decision_id)}
 
       pay_meta[:stalled?] == true ->
-        recovery = %{
-          path: :terminal_failure,
-          reason: pay_meta[:reason] || :payment_stalled,
-          rejections: rejs ++ (pay_meta[:rejections] || []),
-          applied_action: nil
-        }
+        recovery = terminal_pay_recovery(rejs, pay_meta)
 
         {attach_execution(trace, attempted, nil, nil, recovery),
-         %{state | substitutions: state.substitutions + 1}}
+         mark_substitution(state, decision_id)}
 
       rejs != [] or applied != attempted ->
-        path =
-          if match?({:respond, _, true}, attempted) and
-               Enum.any?(rejs, &(&1.attempted == :auto_pay_optional)),
-             do: :optional_cost_fallback,
-             else: :prompt_fallback
-
-        reason =
-          case rejs do
-            [%{reason: r} | _] -> r
-            _ -> :previously_cancelled
-          end
-
-        recovery = %{
-          path: path,
-          reason: reason,
-          rejections: rejs,
-          applied_action: applied,
-          applied_source: cand_source
-        }
+        recovery = prompt_fallback_recovery(attempted, applied, cand_source, rejs)
 
         {attach_execution(trace, attempted, applied, nil, recovery),
-         %{state | substitutions: state.substitutions + 1}}
+         mark_substitution(state, decision_id)}
 
       true ->
         {attach_execution(trace, attempted, applied, nil, nil), state}
     end
+  end
+
+  defp pay_mana_cancel_recovery(rejs, pay_meta) do
+    %{
+      path: :pay_mana_cancel,
+      reason: pay_meta[:reason] || :insufficient_mana,
+      rejections: rejs ++ (pay_meta[:rejections] || []),
+      applied_action: pay_meta[:applied_action] || :cancel
+    }
+  end
+
+  defp terminal_pay_recovery(rejs, pay_meta) do
+    %{
+      path: :terminal_failure,
+      reason: pay_meta[:reason] || :payment_stalled,
+      rejections: rejs ++ (pay_meta[:rejections] || []),
+      applied_action: nil
+    }
+  end
+
+  defp prompt_fallback_recovery(attempted, applied, cand_source, rejs) do
+    path =
+      if match?({:respond, _, true}, attempted) and
+           Enum.any?(rejs, &(&1.attempted == :auto_pay_optional)),
+         do: :optional_cost_fallback,
+         else: :prompt_fallback
+
+    reason =
+      case rejs do
+        [%{reason: r} | _] -> r
+        _ -> :previously_cancelled
+      end
+
+    %{
+      path: path,
+      reason: reason,
+      rejections: rejs,
+      applied_action: applied,
+      applied_source: cand_source
+    }
   end
 
   defp engine_prompt_cancellable?(%{cancellable?: true}), do: true
@@ -781,12 +970,7 @@ defmodule PremeAgents.Recorder do
         {final_trace, state} =
           cond do
             pay_meta[:cancelled?] == true ->
-              recovery = %{
-                path: :pay_mana_cancel,
-                reason: pay_meta[:reason] || :insufficient_mana,
-                rejections: pay_meta[:rejections] || [],
-                applied_action: pay_meta[:applied_action] || :cancel
-              }
+              recovery = pay_mana_cancel_recovery([], pay_meta)
 
               {attach_execution(
                  tagged_trace,
@@ -794,21 +978,21 @@ defmodule PremeAgents.Recorder do
                  recovery.applied_action,
                  confirmed?,
                  recovery
-               ), %{state | substitutions: state.substitutions + 1}}
+               ), state |> mark_substitution(decision_id) |> clear_continuation()}
 
             pay_meta[:stalled?] == true ->
-              recovery = %{
-                path: :terminal_failure,
-                reason: pay_meta[:reason] || :payment_stalled,
-                rejections: pay_meta[:rejections] || [],
-                applied_action: nil
-              }
+              recovery = terminal_pay_recovery([], pay_meta)
 
               {attach_execution(tagged_trace, action, nil, confirmed?, recovery),
-               %{state | substitutions: state.substitutions + 1}}
+               state |> mark_substitution(decision_id) |> clear_continuation()}
+
+            match?({:cancelled, _}, rec.outcome) ->
+              {attach_execution(tagged_trace, action, action, confirmed?, nil),
+               clear_continuation(state)}
 
             true ->
-              {attach_execution(tagged_trace, action, action, confirmed?, nil), state}
+              {attach_execution(tagged_trace, action, action, confirmed?, nil),
+               open_continuation(state, decision_id, pid, pay_meta[:record] || rec)}
           end
 
         commit_beat(state, frames, logs, final_trace, events)
@@ -830,7 +1014,9 @@ defmodule PremeAgents.Recorder do
         apply_fallback_pass(state, pid, tagged_trace, decision_id, action, confirmed?, rej)
 
       {:crash, state, _reason, _rec} ->
-        stop_as_crash(state, "engine_crash on priority action #{inspect(action)}")
+        state
+        |> clear_continuation()
+        |> stop_as_crash("engine_crash on priority action #{inspect(action)}")
     end
   end
 
@@ -849,7 +1035,7 @@ defmodule PremeAgents.Recorder do
         }
 
         final_trace = attach_execution(trace, attempted, :pass_priority, confirmed?, recovery)
-        state = %{state | substitutions: state.substitutions + 1}
+        state = state |> mark_substitution(decision_id) |> clear_continuation()
         commit_beat(state, [frame], logs, final_trace, events)
 
       {:error, state, reason, _rec} ->
@@ -861,27 +1047,64 @@ defmodule PremeAgents.Recorder do
         }
 
         final_trace = attach_execution(trace, attempted, nil, confirmed?, recovery)
-        state = %{state | substitutions: state.substitutions + 1}
 
         state
+        |> mark_substitution(decision_id)
+        |> clear_continuation()
         |> commit_beat([], [], final_trace, [])
         |> stop_as_draw("action error: #{inspect(reason)}")
 
       {:crash, state, _reason, _rec} ->
-        stop_as_crash(state, "engine_crash on fallback :pass_priority")
+        state
+        |> clear_continuation()
+        |> stop_as_crash("engine_crash on fallback :pass_priority")
     end
   end
 
-  defp apply_and_commit_auto(state, pid, action, source) do
-    case run_session_action(state, pid, action, source: source) do
-      {:ok, state, frame, logs, events, _rec} ->
+  defp apply_and_commit_auto(state, pid, prompt, action, source) do
+    prev_cont = state.active_continuation
+    cont_id = proven_continuation_decision_id(state, pid, prompt)
+
+    case run_session_action(state, pid, action, [source: source] ++ decision_ref_opt(cont_id)) do
+      {:ok, state, frame, logs, events, rec} ->
+        state =
+          if match?({:cancelled, _}, rec.outcome) do
+            recovery = %{
+              path: :auto_prompt_cancel,
+              reason: :unpayable_prompt,
+              rejections: [],
+              applied_action: action
+            }
+
+            state
+            |> remember_cancelled(state.last_decision_action)
+            |> attribute_continuation_recovery(cont_id, action, recovery)
+            |> clear_continuation()
+          else
+            advance_continuation(state, prev_cont, cont_id, pid, rec)
+          end
+
         commit_beat(state, [frame], logs, nil, events)
 
-      {:error, state, reason, _rec} ->
-        stop_as_draw(state, "auto error: #{inspect(reason)}")
+      {:error, state, reason, rec} ->
+        rej = %{attempt_index: rec.attempt_index, attempted: action, reason: reason}
+
+        recovery = %{
+          path: :terminal_failure,
+          reason: reason,
+          rejections: [rej],
+          applied_action: nil
+        }
+
+        state
+        |> attribute_continuation_recovery(cont_id, nil, recovery)
+        |> clear_continuation()
+        |> stop_as_draw("auto error: #{inspect(reason)}")
 
       {:crash, state, reason, _rec} ->
-        stop_as_crash(state, "auto crash: #{inspect(reason)}")
+        state
+        |> clear_continuation()
+        |> stop_as_crash("auto crash: #{inspect(reason)}")
     end
   end
 
@@ -985,8 +1208,8 @@ defmodule PremeAgents.Recorder do
         if(is_integer(exclude_oid), do: [manland_exclude_oid: exclude_oid], else: [])
 
     case run_session_action(state, pid, :auto_pay_mana, pay_opts) do
-      {:ok, state, frame, step_logs, step_events, _rec} ->
-        {:ok, state, frames ++ [frame], logs ++ step_logs, events ++ step_events, %{}}
+      {:ok, state, frame, step_logs, step_events, rec} ->
+        {:ok, state, frames ++ [frame], logs ++ step_logs, events ++ step_events, %{record: rec}}
 
       {:error, state, r1, rec1} ->
         rej1 = %{attempt_index: rec1.attempt_index, attempted: :auto_pay_mana, reason: r1}
@@ -995,8 +1218,9 @@ defmodule PremeAgents.Recorder do
                source: :auto_pay,
                decision_ref: decision_id
              ) do
-          {:ok, state, frame, step_logs, step_events, _rec} ->
-            {:ok, state, frames ++ [frame], logs ++ step_logs, events ++ step_events, %{}}
+          {:ok, state, frame, step_logs, step_events, rec} ->
+            {:ok, state, frames ++ [frame], logs ++ step_logs, events ++ step_events,
+             %{record: rec}}
 
           {:error, state, r2, rec2} ->
             rej2 = %{
@@ -1506,19 +1730,52 @@ defmodule PremeAgents.Recorder do
 
   defp narrow_hybrid_prompt(_state, _pid, prompt), do: prompt
 
-  defp cancel_unpayable_prompt(state, pid, prompt) do
+  defp cancel_unpayable_prompt(state, pid, prompt, cancel_reason) do
     cancelled_action = state.last_decision_action
+    cont_id = proven_continuation_decision_id(state, pid, prompt)
+    cancel_action = {:respond, prompt.id, :cancel}
 
-    case run_session_action(state, pid, {:respond, prompt.id, :cancel}, source: :auto_cancel) do
+    case run_session_action(
+           state,
+           pid,
+           cancel_action,
+           [source: :auto_cancel] ++ decision_ref_opt(cont_id)
+         ) do
       {:ok, next_state, frame, logs, events, _rec} ->
-        next_state = remember_cancelled(next_state, cancelled_action)
+        recovery = %{
+          path: :auto_prompt_cancel,
+          reason: cancel_reason,
+          rejections: [],
+          applied_action: cancel_action
+        }
+
+        next_state =
+          next_state
+          |> remember_cancelled(cancelled_action)
+          |> attribute_continuation_recovery(cont_id, cancel_action, recovery)
+          |> clear_continuation()
+
         commit_beat(next_state, [frame], logs, nil, events)
 
-      {:error, state, reason, _rec} ->
-        stop_as_draw(state, "cancel #{prompt.kind} error: #{inspect(reason)}")
+      {:error, state, reason, rec} ->
+        rej = %{attempt_index: rec.attempt_index, attempted: cancel_action, reason: reason}
+
+        recovery = %{
+          path: :terminal_failure,
+          reason: reason,
+          rejections: [rej],
+          applied_action: nil
+        }
+
+        state
+        |> attribute_continuation_recovery(cont_id, nil, recovery)
+        |> clear_continuation()
+        |> stop_as_draw("cancel #{prompt.kind} error: #{inspect(reason)}")
 
       {:crash, state, reason, _rec} ->
-        stop_as_crash(state, "cancel #{prompt.kind} crash: #{inspect(reason)}")
+        state
+        |> clear_continuation()
+        |> stop_as_crash("cancel #{prompt.kind} crash: #{inspect(reason)}")
     end
   end
 
@@ -1554,19 +1811,155 @@ defmodule PremeAgents.Recorder do
   end
 
   defp apply_hybrid_and_drain(state, pid, prompt, alt) do
-    case run_session_action(state, pid, {:respond, prompt.id, alt}, source: :auto_prompt) do
-      {:ok, state, frame, logs, events, _rec} ->
-        {state, frames, logs, events, _pay_meta} =
-          drain_immediate_pay_mana(state, pid, [frame], logs, events, nil)
+    prev_cont = state.active_continuation
+    cont_id = proven_continuation_decision_id(state, pid, prompt)
+    action = {:respond, prompt.id, alt}
+
+    case run_session_action(
+           state,
+           pid,
+           action,
+           [source: :auto_prompt] ++ decision_ref_opt(cont_id)
+         ) do
+      {:ok, state, frame, logs, events, rec} ->
+        {state, frames, logs, events, pay_meta} =
+          drain_immediate_pay_mana(state, pid, [frame], logs, events, cont_id)
+
+        state =
+          cond do
+            pay_meta[:cancelled?] == true ->
+              recovery = pay_mana_cancel_recovery([], pay_meta)
+
+              state
+              |> attribute_continuation_recovery(cont_id, recovery.applied_action, recovery)
+              |> clear_continuation()
+
+            pay_meta[:stalled?] == true ->
+              recovery = terminal_pay_recovery([], pay_meta)
+
+              state
+              |> attribute_continuation_recovery(cont_id, nil, recovery)
+              |> clear_continuation()
+
+            true ->
+              advance_continuation(state, prev_cont, cont_id, pid, pay_meta[:record] || rec)
+          end
 
         commit_beat(state, frames, logs, nil, events)
 
-      {:error, state, reason, _rec} ->
-        stop_as_draw(state, "auto hybrid error: #{inspect(reason)}")
+      {:error, state, reason, rec} ->
+        rej = %{attempt_index: rec.attempt_index, attempted: action, reason: reason}
+
+        recovery = %{
+          path: :terminal_failure,
+          reason: reason,
+          rejections: [rej],
+          applied_action: nil
+        }
+
+        state
+        |> attribute_continuation_recovery(cont_id, nil, recovery)
+        |> clear_continuation()
+        |> stop_as_draw("auto hybrid error: #{inspect(reason)}")
 
       {:crash, state, reason, _rec} ->
-        stop_as_crash(state, "auto hybrid crash: #{inspect(reason)}")
+        state
+        |> clear_continuation()
+        |> stop_as_crash("auto hybrid crash: #{inspect(reason)}")
     end
+  end
+
+  defp proven_continuation_decision_id(state, pid, prompt) do
+    DecisionAttribution.resolve(
+      state.active_continuation,
+      state.engine_state,
+      state.session,
+      pid,
+      prompt
+    )
+  end
+
+  defp open_continuation(state, decision_id, pid, rec) do
+    %{
+      state
+      | active_continuation:
+          DecisionAttribution.open(decision_id, pid, state.engine_state, state.session, rec)
+    }
+  end
+
+  defp advance_continuation(state, prev_cont, cont_id, pid, rec) do
+    %{
+      state
+      | active_continuation:
+          DecisionAttribution.advance(
+            prev_cont,
+            cont_id,
+            pid,
+            state.engine_state,
+            state.session,
+            rec
+          )
+    }
+  end
+
+  defp clear_continuation(state), do: %{state | active_continuation: nil}
+
+  defp decision_ref_opt(id) when is_integer(id), do: [decision_ref: id]
+  defp decision_ref_opt(_), do: []
+
+  defp mark_substitution(state, decision_id) when is_integer(decision_id) do
+    if MapSet.member?(state.substituted_decision_ids, decision_id) do
+      state
+    else
+      %{
+        state
+        | substitutions: state.substitutions + 1,
+          substituted_decision_ids: MapSet.put(state.substituted_decision_ids, decision_id)
+      }
+    end
+  end
+
+  defp mark_substitution(state, _decision_id) do
+    %{state | substitutions: state.substitutions + 1}
+  end
+
+  defp attribute_continuation_recovery(state, nil, _applied_action, _recovery), do: state
+
+  defp attribute_continuation_recovery(state, decision_id, applied_action, recovery)
+       when is_integer(decision_id) and is_map(recovery) do
+    state = mark_substitution(state, decision_id)
+
+    if state.recording? do
+      beats_rev =
+        Enum.map(state.beats_rev, fn
+          %{decision: %{id: ^decision_id} = trace} = beat ->
+            merged_recovery = merge_continuation_recovery(trace[:recovery], recovery)
+
+            updated_trace =
+              trace
+              |> Map.put(:applied_action, applied_action)
+              |> Map.put(:substituted?, true)
+              |> Map.put(:recovery, merged_recovery)
+
+            %{beat | decision: updated_trace}
+
+          beat ->
+            beat
+        end)
+
+      %{state | beats_rev: beats_rev}
+    else
+      state
+    end
+  end
+
+  defp merge_continuation_recovery(nil, recovery), do: recovery
+
+  defp merge_continuation_recovery(existing, recovery)
+       when is_map(existing) and is_map(recovery) do
+    prior_rejs = Map.get(existing, :rejections, [])
+    new_rejs = Map.get(recovery, :rejections, [])
+    Map.put(recovery, :rejections, prior_rejs ++ new_rejs)
   end
 
   defp tag_decision(state, nil), do: {state, nil}
