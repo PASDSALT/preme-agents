@@ -121,6 +121,29 @@ The test saves and reloads each recording, replays successful actions through PR
 
 For live blocker decisions, pass the answering seat's `Preme.Projection.describe_prompt/2` result to `DecisionClient.answer_prompt/4`. The recorder does this automatically. The pinned engine's standalone `Playtest.Runner` callback supplies only a basic prompt, so the client records a heuristic fallback for blockers when the combat offer is absent.
 
+### Interactive players
+
+Use `PremeAgents.Decision.scorer/1` when a player selects a numbered answer.
+The same client that prepares hosted decisions maps the selection back to
+engine terms and records the decision trace. For example, a terminal player
+can supply this context to `PremeAgents.Policy` in the playtest runner.
+
+```elixir
+scorer = PremeAgents.Decision.scorer(fn menu ->
+  IO.puts(menu.observation)
+  IO.puts(menu.question)
+  for {label, i} <- Enum.with_index(menu.labels, 1), do: IO.puts("#{i}. #{label}")
+  IO.gets("> ") |> String.trim() |> String.to_integer()
+end)
+
+ctx = PremeAgents.Policy.new_ctx(backend: :local, local_scorer: scorer)
+```
+
+The selector sees one question at a time. A multi-card score request may ask
+several questions before the engine advances. Return a one-based index, even
+for yes/no and score questions. Invalid responses enter the client's existing
+scorer error and fallback path. Keep the full client context private.
+
 ## Where to start
 
 - [CLI task (`mix preme.play`)](lib/mix/tasks/preme.play.ex) — argument parsing, batch seeding, and summary output.

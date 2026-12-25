@@ -6351,15 +6351,8 @@ defmodule PremeAgents.DecisionClient do
          raw_opts,
          ctx
        ) do
-    {shuffled, rng} = shuffle(raw_opts, ctx.rng)
+    {indexed, rng} = PremeAgents.Decision.index(raw_opts, ctx.rng)
     ctx = %{ctx | rng: rng}
-
-    indexed =
-      shuffled
-      |> Enum.with_index()
-      |> Enum.map(fn {{val, api_desc, pretty_desc}, idx} ->
-        {"o" <> String.pad_leading(Integer.to_string(idx), 3, "0"), val, api_desc, pretty_desc}
-      end)
 
     criteria = Map.new(indexed, fn {k, _v, api_desc, _p} -> {k, api_desc} end)
 
@@ -6499,15 +6492,8 @@ defmodule PremeAgents.DecisionClient do
          ctx,
          fallback
        ) do
-    {shuffled_items, rng} = shuffle(items, ctx.rng)
+    {indexed, rng} = PremeAgents.Decision.index(items, ctx.rng)
     ctx = %{ctx | rng: rng}
-
-    indexed =
-      shuffled_items
-      |> Enum.with_index()
-      |> Enum.map(fn {{val, api_desc, pretty_desc}, idx} ->
-        {"o" <> String.pad_leading(Integer.to_string(idx), 3, "0"), val, api_desc, pretty_desc}
-      end)
 
     criteria = Map.new(indexed, fn {k, _v, api_desc, _pretty} -> {k, api_desc} end)
     by_key = Map.new(indexed, fn {k, v, _api, pretty} -> {k, {v, pretty}} end)
@@ -7918,7 +7904,7 @@ defmodule PremeAgents.DecisionClient do
   # Validate the whole batch before ranking or combining any answers.
   defp validate_answers(questions, answers, meta, ctx) do
     case Enum.find(questions, fn {key, q} ->
-           not (is_map(answers) and valid_answer?(q, answers[key]))
+           not (is_map(answers) and PremeAgents.Decision.valid_answer?(q, answers[key]))
          end) do
       nil ->
         requests =
@@ -7934,25 +7920,6 @@ defmodule PremeAgents.DecisionClient do
         {:error, reason, meta, bump_api_error(ctx, reason)}
     end
   end
-
-  defp valid_answer?(%{"type" => "noul"}, %{"noul" => p}), do: probability?(p)
-
-  defp valid_answer?(%{"type" => "score", "criteria" => levels}, %{"score" => n}),
-    do: is_number(n) and n >= 0 and n <= length(levels) - 1
-
-  defp valid_answer?(
-         %{"type" => "choice", "criteria" => criteria},
-         %{"probabilities" => ps} = answer
-       )
-       when is_map(ps) do
-    map_size(ps) == map_size(criteria) and
-      Enum.all?(criteria, fn {k, _} -> probability?(ps[k]) end) and
-      Enum.any?(ps, fn {_, p} -> p > 0 end) and
-      (not Map.has_key?(answer, "choice") or Map.has_key?(criteria, answer["choice"]))
-  end
-
-  defp valid_answer?(_, _), do: false
-  defp probability?(p), do: is_number(p) and p >= 0 and p <= 1
 
   defp build_api_request(%{backend: :jev} = ctx, input, questions) do
     {@jev_endpoint, %{"model" => ctx.model, "state" => input, "questions" => questions},
@@ -8490,14 +8457,4 @@ defmodule PremeAgents.DecisionClient do
 
   defp plural(1), do: ""
   defp plural(_), do: "s"
-
-  defp shuffle(list, rng) do
-    {keyed, rng} =
-      Enum.map_reduce(list, rng, fn item, r ->
-        {k, r2} = :rand.uniform_s(r)
-        {{k, item}, r2}
-      end)
-
-    {keyed |> Enum.sort_by(&elem(&1, 0)) |> Enum.map(&elem(&1, 1)), rng}
-  end
 end
