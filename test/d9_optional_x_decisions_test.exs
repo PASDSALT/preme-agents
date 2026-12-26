@@ -500,6 +500,63 @@ defmodule PremeAgents.D9OptionalXDecisionsTest do
 
   # --- 2. Four-way distinction, policies, DecisionClient + Decision.scorer + heuristic + scorer failure ---
 
+  test "all-sources permission prefers a verified Tomb payment over auto uncertainty and keeps overlapping unknowns on auto" do
+    {state, _, _} =
+      setup_optional_prompt([%{card_def: optional_well()}, %{card_def: synthetic_tomb()}], [
+        {:mana, %{X: 1}}
+      ])
+
+    pid = "seat1"
+    view = Projection.for_player(state, pid)
+
+    prompt =
+      PaymentBounds.enrich_prompt(state, pid, Projection.describe_prompt(state, pid),
+        optional_x_sources: :all_sources
+      )
+
+    bounds = prompt.payment_bounds
+    assert 2 in bounds.auto_unknown_values
+    assert 2 in bounds.manual_only_values
+    assert 3 in bounds.auto_unknown_values
+    assert 3 in bounds.all_unknown_values
+
+    for {label, x, policy} <- [
+          {"Pay X = 0", 0, :auto},
+          {"Pay X = 2 (all sources / side effects)", 2, :all_sources},
+          {"Pay X = 3 (unverified)", 3, :auto}
+        ] do
+      ctx =
+        DecisionClient.new_ctx(
+          backend: :local,
+          optional_x_sources: :all_sources,
+          local_scorer: label_scorer(self(), label)
+        )
+
+      {action, trace, _} = DecisionClient.answer_prompt(view, prompt, [], ctx)
+      assert_receive {:local_req, req}
+      criteria = req.questions["optional_x"]["criteria"]
+      assert criteria[trace.chosen_key] == label
+
+      assert Enum.count(Map.values(criteria), &Regex.match?(~r/^Pay X = #{x}\b/, &1)) == 1
+      assert action == {:auto_pay_optional_x, x, policy}
+      assert trace.optional_x_decision.permitted_policy == :all_sources
+      assert trace.optional_x_decision.source_policy == policy
+      assert trace.optional_x_decision.explicit_opt_in? == (policy == :all_sources)
+      refute trace.fallback?
+
+      if x == 3 do
+        assert DecisionClient.fallback_prompt_candidates(view, prompt, action) == []
+
+        for source <- [:auto, :all_sources] do
+          assert {:error, {:unsure, :set_aside_sources}} =
+                   Preme.Playtest.Attempt.run(state, pid, {:auto_pay_optional_x, x, source}, [])
+        end
+      else
+        assert {:ok, _, _} = Preme.Playtest.Attempt.run(state, pid, action, [])
+      end
+    end
+  end
+
   test "keeps verified, unknown, excluded, and out-of-window values distinct across local scorer, Decision.scorer, heuristic, scorer failure, and retries" do
     # Board: Mountain (land :auto) + Synthetic Sol (artifact :auto, excluded under :lands_only) +
     # Synthetic Tomb (side-effect :all_sources only) + Optional Well (unknown :set_aside_sources)
@@ -1106,6 +1163,10 @@ defmodule PremeAgents.D9OptionalXDecisionsTest do
     assert w_att.action == {:auto_pay_optional_x, 1, :auto}
     assert w_att.outcome == {:error, {:unsure, :set_aside_sources}}
     w_beat = Enum.find(w_replay.beats, &(&1.decision && &1.decision.id == w_att.decision_ref))
+    assert w_beat.decision.attempted_action == w_att.action
+    assert w_beat.decision.optional_x_decision.permitted_policy == :all_sources
+    assert w_beat.decision.optional_x_decision.source_policy == :auto
+    assert 1 in w_beat.decision.optional_x_decision.unknown_values
     assert w_beat.decision.applied_action == nil
     assert w_beat.decision.recovery.path == :optional_x_payment_rejected
     assert w_beat.decision.recovery.reason == {:unsure, :set_aside_sources}
